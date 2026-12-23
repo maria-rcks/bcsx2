@@ -13,6 +13,8 @@ cd "$(dirname "$0")/.."
 source_now() { { echo package.blood; find src -type f; } | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16; }
 [ "${1:-}" != source ] || { source_now; exit; }
 for x in blood clang ld.lld qemu-aarch64 aarch64-linux-gnu-gcc; do command -v $x >/dev/null || { echo "NOT PASSED: $x is missing, see the top of this script"; exit 1; }; done
+# Without our own programs everything else can still pass, so they have to be there: all that the Makefiles name.
+for t in tests/kernel tests/iop; do make -q -C $t >/dev/null 2>&1 || { echo "NOT PASSED: the programs of $t aren't built, or are older than their source. \`make -C $t\` builds them, see docs/parts.md"; exit 1; }; done
 begun=$(source_now); mkdir -p out; rm -f out/before-push
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 tests=${PS2AUTOTESTS:-$HOME/tests/ps2autotests}; samples=${SAMPLES:-$HOME/samples}
@@ -30,9 +32,6 @@ x64() {
   tail -n 1 "$w/hardware"
   grep -c '^ok' "$w/hardware" | grep -qv '^0$' && diff <(grep '^FAIL' "$w/hardware") "$w/known" || return 1
   # Our own programs say themselves what is wrong. `make -C tests/kernel` and `make -C tests/iop` build them, with ps2dev.
-  # Without them everything else can still pass, so it has to be said.
-  [ -n "$(elfs tests/kernel)" ] || echo "NOT RUN: the programs of tests/kernel, which aren't built"
-  [ -n "$(find tests/iop/out -maxdepth 1 -type f 2>/dev/null)" ] || echo "NOT RUN: the programs of tests/iop, which aren't built"
   for p in $(elfs tests/kernel) $(find tests/iop/out -maxdepth 1 -type f 2>/dev/null | sort); do
     timeout 60 "$w/x64" --seconds 15 --card "$w/card" $([[ $p != *.iso ]] || echo --disc) "$p" > "$w/own" 2>/dev/null; echo "$(basename "$p"): $(grep -c '^ok' "$w/own") right"
     grep '^WRONG' "$w/own" && return 1; grep -q '^done' "$w/own" || { echo "$p didn't come to its end"; return 1; }
