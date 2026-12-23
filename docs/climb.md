@@ -20,6 +20,8 @@ On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217
 | Convert the finished picture line by line, with a way of its own for a single visible circuit | 3.65 to 0.6 ms per picture |
 | Where the scissor ends lower than the picture, claim only the rows that lie apart from the texture and the depths (`settle_fast`) | Freedoom lets the scissor end one row too late and keeps its texture right behind the picture. The main thread waited and drew alone for every picture. A tape of 61 fields: 17 waits to 1, and 215 to 68 ms on one shared virtual core |
 | Claim only the pages that a texture or an upload really reaches (`pages_of`), without one more on the right | doomgl keeps a texture in the last two pages of memory, which counted as going around the end. Each of its triangles waited and was drawn alone. 21 fields: 11 waits to 1, and 69 to 19 ms with 3 workers on shared virtual cores. On the card the tape is a single pass |
+| A rectangle of one color has a single answer to the test of its alpha, so decide it once (`Draw.passes`). libdraw and ps2gl clear the screen with a test that every pixel passes | one shared virtual core: cube 55 to 35 ms, textured cube 59 to 41, teapot 185 to 155 |
+| On the card: join strips of one color into one rectangle, since gsKit clears the screen in strips, and clear the tiles when a pass begins with a rectangle over all of it | pixels shaded, in millions: SuperTux 169.7 to 32.1, `font` 17.5 to 0, Freedoom 22.9 to 18.4. With the row above, cube 23.5 to 0.07 and teapot 16.3 to 6.5. Time on an M2 not measured yet |
 
 On an Apple M2, 3 workers are the best number: a fourth gets a slow core, and everybody waits for it.
 

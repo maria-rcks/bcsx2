@@ -335,7 +335,7 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
         again = true
     }
     c.flat = flat
-    if whole && left <= c.left && top <= c.top && right >= c.right && bottom >= c.bottom && d.replaces() && (!c.deep || d.z_write) {
+    if whole && left <= c.left && top <= c.top && right >= c.right && bottom >= c.bottom && d.replaces(j.shape) && (!c.deep || d.z_write) {
         // Nothing of what was drawn in this pass can be seen any more.
         c.forget(c.prims)
         c.fresh = d.fb.bits != 24 && (!c.deep || d.zb.bits != 24)
