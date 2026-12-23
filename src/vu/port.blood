@@ -27,6 +27,7 @@ const M_PATIENCE: u64 = 4096
 pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
     m.vu.unit[(which & 1).to_u64()].start(pc, m.cpu.cycles)
     if which == 0 { m.vu.native.astray = false }
+    m.vu.native.begins[(which & 1).to_u64()] = true
     if m.trace { m.note("vu$which starts at ${hex(pc)}") }
     m.plan(.Vu, SLICE)
 }
