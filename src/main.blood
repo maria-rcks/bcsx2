@@ -6,7 +6,7 @@ const HELP: str = """
                  [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]...
                  [--png FILE] [--tape FILE] [--wav FILE] [--memory FILE] [--times-to FILE] [--hands N]
                  [FILE.elf | FILE.irx]
-           bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --hands N] [--times N] TAPE
+           bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --card | --hands N] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
       --disc IMAGE the disc to start or to have in the drive
       --list       only print the disc's files, with checksums
@@ -17,7 +17,7 @@ const HELP: str = """
       --png FILE   write the last picture
       --tape FILE  record everything that the graphics chip gets, for `play`
       --times-to FILE  a line per picture with the microseconds of each part
-      --hands N    how many more cores draw. As many as make sense without it
+      --hands N    how many more cores draw. 3 without it
     """
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
@@ -32,8 +32,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let path = ""
     let png = ""
     let tape = ""
-    let asked: u32 = MOST_HANDS
-    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, std.tasks.PoolTasks } { return play(args) } } }
+    let asked: u32 = USUAL_HANDS
+    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, Metal, std.tasks.PoolTasks } { return play(args) } } }
     let disc = ""
     let list = false
     let wav = ""
