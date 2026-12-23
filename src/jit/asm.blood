@@ -2,7 +2,7 @@
 /// is written once. Registers are the processor's own numbers.
 namespace bcsx2
 
-@derive(Copy, Eq) pub enum Cond { Eq, Ne, Lt, Ge, Le, Gt, Below, AtLeast }
+@derive(Copy, Eq) pub enum Cond { Eq, Ne, Lt, Ge, Le, Gt, Below, AtLeast, UpTo }
 
 /// Which registers hold what while translated code runs.
 @derive(Copy) pub struct Plan {
@@ -144,7 +144,7 @@ pub fn Asm.put32(mut a: Asm, s: u32, off: u32) { if a.arm { a.i(0xb9000000 | ((o
 
 @derive(Copy, Eq) pub enum Alu { Add, Sub, And, Or, Xor }
 
-/// d = n op m, on 64 bits.
+/// d = n op m, on 64 bits. A subtraction into its own second operand can't be in t0.
 @overflow(wrap)
 pub fn Asm.alu(mut a: Asm, op: Alu, d: u32, n: u32, m: u32) {
     if a.arm {
@@ -283,8 +283,8 @@ pub fn Asm.compare_imm(mut a: Asm, n: u32, x: u32) {
     a.xi(true, 7, n, x)
 }
 fn code_of(c: Cond, arm: bool) -> u32 {
-    if arm { match c { .Eq => 0, .Ne => 1, .AtLeast => 2, .Below => 3, .Ge => 10, .Lt => 11, .Gt => 12, .Le => 13 } } else {
-        match c { .Below => 2, .AtLeast => 3, .Eq => 4, .Ne => 5, .Lt => 12, .Ge => 13, .Le => 14, .Gt => 15 }
+    if arm { match c { .Eq => 0, .Ne => 1, .AtLeast => 2, .Below => 3, .Ge => 10, .Lt => 11, .Gt => 12, .Le => 13, .UpTo => 9 } } else {
+        match c { .Below => 2, .AtLeast => 3, .Eq => 4, .Ne => 5, .Lt => 12, .Ge => 13, .Le => 14, .Gt => 15, .UpTo => 6 }
     }
 }
 /// d = 1 if the comparison before it came out as `c`, or else 0.
@@ -442,9 +442,11 @@ pub fn Asm.visit(mut a: Asm) -> u32 {
         a.mov(28, 0)
         a.mov(26, 1)
         a.mov(27, 2)
+        a.floats_on()
         a.jump_to_register(3)
         let end = a.here()
         a.mov(0, 16)
+        a.floats_off()
         for x in [0xa94573fbu32, 0xa9446bf9u32, 0xa94363f7u32, 0xa9425bf5u32, 0xa94153f3u32, 0xa8c67bfdu32, 0xd65f03c0u32] { a.i(x) }
         return end
     }
@@ -453,8 +455,10 @@ pub fn Asm.visit(mut a: Asm) -> u32 {
     a.mov(5, 7)
     a.mov(15, 6)
     a.mov(14, 2)
+    a.floats_on()
     a.jump_to_register(1)
     let end = a.here()
+    a.floats_off()
     for x in [0x48u32, 0x83u32, 0xc4u32, 0x08u32, 0x41u32, 0x5fu32, 0x41u32, 0x5eu32, 0x41u32, 0x5du32, 0x41u32, 0x5cu32, 0x5du32, 0x5bu32, 0xc3u32] { a.b(x) }
     end
 }

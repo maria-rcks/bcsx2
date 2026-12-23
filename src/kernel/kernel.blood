@@ -131,6 +131,7 @@ fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.perf_since = m.cpu.perf_since
     saved.tlb = m.cpu.tlb
     saved.table = m.cpu.table
+    saved.host_floats = m.cpu.host_floats
     m.cpu = move saved
 }
 

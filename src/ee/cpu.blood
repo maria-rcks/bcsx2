@@ -25,6 +25,7 @@ pub struct Cpu {
     /// For translated code: the cycles left when it came back, and where it looks up addresses.
     pub left: i64 = 0
     pub table: u64 = 0
+    pub host_floats: u64 = 0
 }
 
 @inline pub fn Cpu.r(c: Cpu, i: u32) -> u64 { c.gpr[((i & 31) * 2).to_u64()] }

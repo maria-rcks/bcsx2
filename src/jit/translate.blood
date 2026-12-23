@@ -20,6 +20,7 @@ const AT_PC: u32 = 692
 const AT_NEXT: u32 = 696
 pub const AT_LEFT: u32 = 1616
 pub const AT_TABLE: u32 = 1624
+pub const AT_HOST_FLOATS: u32 = 1632
 
 /// Which of the console's registers are in which of ours. A copy of it is a point to go back to.
 @derive(Copy) struct Held {
@@ -31,6 +32,11 @@ pub const AT_TABLE: u32 = 1624
     /// The console's register plus one that each place of the pool has, and when it was last used.
     owner: [u8; 22] = [0; 22]
     used: [u32; 22] = [0; 22]
+    /// The same for the float registers, and which flags are known to be clear.
+    f_owner: [u8; 10] = [0; 10]
+    f_used: [u32; 10] = [0; 10]
+    f_dirty: u64 = 0
+    f_clear: u32 = 0
 }
 
 /// Code that is only reached when something unusual happens, written behind the block.
@@ -162,6 +168,7 @@ fn Work.value(w: Work, g: u32) -> u64 { if g == 0 { 0 } else { w.h.value[(g & 31
 /// Writes back what changed.
 @overflow(wrap)
 fn Work.store_all(mut w: Work) {
+    w.f_store_all()
     for g in 1u32..32u32 {
         if (w.h.dirty >> g) & 1 == 0 { continue }
         if w.h.host[g.to_u64()] != 0 { w.a.put64((w.h.host[g.to_u64()] - 1).to_u32(), g * 16) } else {
@@ -233,7 +240,8 @@ fn Work.write_sides(mut w: Work) {
         let s = w.sides[k]
         let stub = w.a.here()
         let index = w.first_site + w.sites.len().to_u32()
-        w.sites.push(Site { at: s.from, stub })
+        if s.faults { w.sites.push(Site { at: s.from, stub }) } else { w.a.aim(s.from, stub) }
+        let reason = if s.faults { SLOW | (index.to_u64() << 8) } else { s.reason }
         w.h = s.held
         w.store_all()
         if s.done > 0 { w.a.spend(s.done) }
@@ -249,10 +257,10 @@ fn Work.write_sides(mut w: Work) {
             w.a.imm(w.a.plan.t1, s.pc.to_u64())
             w.a.put32(w.a.plan.t1, AT_PC)
             w.a.put64(w.a.plan.left, AT_LEFT)
-            w.a.imm(w.a.plan.t0, SLOW | (index.to_u64() << 8))
+            w.a.imm(w.a.plan.t0, reason)
             w.ends.push(w.a.here())
             let _ = w.a.jump()
-        } else { w.leave(SLOW | (index.to_u64() << 8), s.pc, s.next) }
+        } else { w.leave(reason, s.pc, s.next) }
     }
 }
 
@@ -283,7 +291,7 @@ fn can(op: u32) -> bool {
         }
         0x08 | 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x0e | 0x0f | 0x18 | 0x19 | 0x1e | 0x1f | 0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x28 | 0x29 | 0x2b | 0x2f
             | 0x31 | 0x33 | 0x37 | 0x39 | 0x3f => true
-        0x11 => match (op >> 21) & 31 { 0x00 | 0x04 => true, 0x10 => (op & 63) == 6, _ => false }
+        0x11 => can_float(op)
         _ => false
     }
 }
@@ -345,21 +353,7 @@ fn Work.instruction(mut w: Work, op: u32) {
         }
         0x0f => w.set_known(rt, sx(op << 16))
         0x2f | 0x33 => {}
-        0x11 => match rs {
-            0x00 => {
-                let d = w.write(rt)
-                w.a.get32(d, AT_FPR + rd * 4)
-                w.a.sign32(d, d)
-            }
-            0x04 => {
-                let s = w.read(rt)
-                w.a.put32(s, AT_FPR + rd * 4)
-            }
-            _ => {
-                w.a.get32(w.a.plan.t0, AT_FPR + rd * 4)
-                w.a.put32(w.a.plan.t0, AT_FPR + ((op >> 6) & 31) * 4)
-            }
-        }
+        0x11 => w.float(op)
         _ => w.memory(op, rs, rt, imm)
     }
 }
@@ -389,13 +383,15 @@ fn Work.memory(mut w: Work, op: u32, rs: u32, rt: u32, imm: u32) {
         0x3f => w.stored(.Double, from)
         0x1f => w.stored(.Quad, 0)
         0x39 => {
-            w.a.get32(w.a.plan.t1, AT_FPR + rt * 4)
+            let v = w.f_read(rt)
+            w.a.f_to_bits(w.a.plan.t1, v)
             w.stored(.Word, w.a.plan.t1)
         }
         0x31 => {
             let at = w.a.load(.Word, false, w.a.plan.t1)
             w.may_fault(at)
-            w.a.put32(w.a.plan.t1, AT_FPR + rt * 4)
+            let v = w.f_write(rt)
+            w.a.f_from_bits(v, w.a.plan.t1)
         }
         0x1e => {
             let at = w.a.load(.Quad, false, 0)
