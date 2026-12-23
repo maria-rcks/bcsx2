@@ -121,5 +121,8 @@ What was tried to make its translated code faster, and what it brought. Measured
 | Divide with the console's rounding instead of to the nearest | floats, which divides three times in 40 operations | 97.7 on that day | 144.8 | yes: it is slower and right. About 100 cycles more per division. Saving fewer registers around the routine is the first thing to try |
 | Go back over the exact quotient's digits with one jump per digit that nobody can foresee instead of four, take the unsure range as narrow as it really is, half as wide, and save three registers fewer | floats | 146.0, 352.8 million instructions | 123.1, 332.7 million instructions | yes: the same in 30 million random divisions |
 | When a digit is unsure, look whether the ones before it lead to the same answer, before working out all 25 | floats | 123.1 | 126.4, with the older version at 148.4 in the same run | no: nothing beyond the noise |
+| Write VU0's status flags in translated code instead of leaving the block for it | the dungeon game's main processor, ms per picture | 2.42 | 2.29 | yes: it does so for every triangle |
+| Give the main processor's division a routine of its own, with its numbers in registers, the host's quotient cut off to a float, and one added when the digits say so | floats | 112.0 | 101.2 | yes: the same as the interpreter in 16 million divisions |
+| | the dungeon game | 3.39, on a slower day of the machine | 3.12 | |
 
-What the time goes into now: a division takes about 56 cycles, a fifth of the whole benchmark. The rest is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.
+What the time goes into now: in the dungeon game the largest part is the vector unit's instructions in the main processor's code. About 36 of roughly 85 host instructions for each only make flags that the next one overwrites.

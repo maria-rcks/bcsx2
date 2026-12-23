@@ -80,6 +80,8 @@ pub struct Translated {
     pub losts: Vec<u32>
     pub vu_losts: Vec<u32>
     pub vu_divided: Vec<u32>
+    /// Calls of `quotient_routine`.
+    pub divided: Vec<u32>
     pub words: u32
 }
 
@@ -95,6 +97,7 @@ struct Work {
     losts: Vec<u32>
     vu_losts: Vec<u32>
     vu_divided: Vec<u32>
+    divided: Vec<u32>
     /// When a quotient of VU0 arrives, in cycles of this block, or 0. And whether this block has
     /// looked for one from before.
     q_due: u32 = 0
@@ -821,7 +824,7 @@ const LONGEST: u32 = 128
 /// Translates the instructions from `pc` on. `.None` when the first one can't be.
 @overflow(wrap)
 pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: u32, waits: bool) -> Option<Translated> {
-    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], vu_losts: [], vu_divided: [], first_join, first_site, pc, waits }
+    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], vu_losts: [], vu_divided: [], divided: [], first_join, first_site, pc, waits }
     let n = words.len().to_u32()
     let i: u32 = 0
     while true {
@@ -867,6 +870,6 @@ pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: 
     w.write_sides()
     .Some(Translated {
         code: std.mem.take(mut w.a.out), joins: std.mem.take(mut w.joins), sites: std.mem.take(mut w.sites),
-        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), losts: std.mem.take(mut w.losts), vu_losts: std.mem.take(mut w.vu_losts), vu_divided: std.mem.take(mut w.vu_divided), words: i,
+        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), losts: std.mem.take(mut w.losts), vu_losts: std.mem.take(mut w.vu_losts), vu_divided: std.mem.take(mut w.vu_divided), divided: std.mem.take(mut w.divided), words: i,
     })
 }
