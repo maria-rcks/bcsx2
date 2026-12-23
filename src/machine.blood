@@ -124,8 +124,9 @@ fn Machine.prepare(mut m: Machine, end: u64) -> u64 needs { std.Unsafe, Host } {
             }
         }
     }
-    m.interrupts()
+    let waits = m.interrupts()
     let until = if m.queue.first < end { m.queue.first } else { end }
+    if waits { return m.cpu.cycles + 1 }
     if m.kernel.idle() {
         // Every thread waits, so nothing happens before the next event.
         if m.cpu.cycles < until { m.cpu.cycles = until }
