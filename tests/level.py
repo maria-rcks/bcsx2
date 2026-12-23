@@ -19,7 +19,8 @@ WORLD = 0x3FEE08  # World::current_
 
 # How Tux moves, measured in the game. Speeds are in pixels per 10 ms, as the game has them.
 STEP = 1.64  # what a picture takes in the game's time
-GRAVITY, WALK, FAST, PUSH = 0.1, 2.32, 3.35, 0.03
+# At a run he covers 224 pixels in 42 pictures, 3.25 a step, although single steps show up to 3.35.
+GRAVITY, WALK, FAST, PUSH = 0.1, 2.32, 3.25, 0.03
 JUMP_SLOW, JUMP_FAST = -5.2, -6.0
 LIVES = 3
 BOUNCE = -9.6  # in pixels per picture, the coin that leaps
@@ -215,6 +216,13 @@ def forecast(level, x, y, dx, dy, h):
 
 
 PAUSE = 3  # pictures between two decisions
+# Some walls are higher than a jump from standing: that reaches 141 pixels, one at full speed about 180. When
+# he stands before one, he goes back so far for a run-up, which no plan of a single direction does. It takes 110
+# pixels to get to full speed, and a jump is highest 175 pixels after its start.
+RUN_UP = 320
+STANDS = 60  # pictures without getting further, on the ground, until he does that
+WAITS = 300  # the same with an enemy near, since then he may only wait for it to pass
+TRIES = 3  # more than this, and something is wrong
 
 
 def choose(level, tux, foes, plan):
@@ -234,8 +242,9 @@ def choose(level, tux, foes, plan):
         return safe, x - (6 if p[2] else 0)
 
     def sure(p):
-        """Whether it also works when the jump comes a little later than planned."""
-        return not p[2] or p[1] == 999 or (ground and p[1] == 0) or worth((p[0], p[1] + 4, p[2], p[3]))[0] == 0
+        """Whether it also works when the jump comes a little later than planned. The game often takes two
+        steps in one picture and none in the next, so a button may count one or two pictures late."""
+        return not p[2] or p[1] == 999 or (ground and p[1] == 0) or all(worth((p[0], p[1] + n, p[2], p[3]))[0] == 0 for n in (1, 2, 4))
 
     ranked = sorted(((worth(p), p) for p in ((move, *jump) for move in (RIGHT | RUN, RIGHT, 0, LEFT) for jump in jumps)), reverse=True)
     best = next((p for w, p in ranked if w[0] == 0 and sure(p)), ranked[0][1])
@@ -270,6 +279,7 @@ def main():
     game = Game(os.path.abspath(o.exe), image, [x for k in ("png", "wav") if getattr(o, k) for x in ("--" + k, getattr(o, k))])
     before, buttons, begun, plan, stands, through = {}, 0, 0, None, 0, 0
     lost, down, back = [], False, 0
+    furthest, since, target, again, begun_back = 0.0, 0, None, 0, 0
     end = "the run ended"
     while game.next():
         if through:
@@ -294,6 +304,7 @@ def main():
             if not down:
                 lost.append(f"{tux['x']:.0f}, {tux['y']:.0f}")
             down, plan, buttons, before = True, None, 0, {}
+            furthest, target = 0.0, None
             if len(lost) == LIVES:
                 end = "no lives left"
                 break
@@ -325,8 +336,23 @@ def main():
         # The game ignores the button in the moment when he lands, until it is pressed again.
         stands = stands + 1 if tux["vy"] == 0 and level.hits(tux["x"], tux["y"] + 2, tux["h"]) else 0
         tux["ready"] = stands > 2
+        if tux["x"] > furthest + 4 or game.picture < begun + 60 + o.wait:
+            furthest, since = max(furthest, tux["x"]), game.picture
+        patience = WAITS if any(abs(path[0][0] - tux["x"]) < 300 for path, _ in moving) else STANDS
+        if target is None and game.picture > since + patience and stands > 2 and tux["vx"] == 0:
+            again += 1
+            begun_back = game.picture
+            if again > TRIES:
+                end = f"stopped {again} times, the last at {tux['x']:.0f}, {tux['y']:.0f}"
+                break
+            target, plan = tux["x"] - RUN_UP, None
+        if target is not None and (tux["x"] <= target or game.picture > begun_back + 240 or ahead(level, tux, moving, LEFT, 999, 0)[0] < 0):
+            # Far enough, or not further without danger. From here everything is as usual.
+            target, plan, since = None, None, game.picture
         if game.picture < begun + 60 + o.wait:
             buttons = 0
+        elif target is not None:
+            buttons = LEFT
         elif (game.picture - begun) % PAUSE == 0:
             plan, (safe, x), buttons = choose(level, tux, moving, plan)
             if o.talk and (safe < 0 or game.picture % 60 == 0 or o.talk > 1):
@@ -334,7 +360,7 @@ def main():
                       [(round(e[0][0][0] - tux["x"]), round(e[0][0][1])) for e in moving if abs(e[0][0][0] - tux["x"]) < 300], flush=True)
         game.say(f"hold {buttons}")
     game.end()
-    print(f"the level is done, at picture {through}" if not end else f"FAILED: {end}", *(f"(fell or was hit at {at})" for at in lost))
+    print(f"the level is done, at picture {through}" if not end else f"FAILED: {end}", f"(took {again} run-ups)" if again else "", *(f"(fell or was hit at {at})" for at in lost))
     return 1 if end else 0
 
 
