@@ -124,6 +124,10 @@ pub struct Gpu {
     screen: Obj = NOTHING
     fill: Obj = NOTHING
     library: Obj = NOTHING
+    /// The other planes of a higher resolution, or graphics memory again.
+    planes: Obj = NOTHING
+    pub scale: u32 = 1
+    copy: Obj = NOTHING
     /// The pipelines that can draw anything, and triangles in any state.
     any: Obj = NOTHING
     any_triangles: Obj = NOTHING
@@ -243,14 +247,25 @@ fn Builder.save(b: Builder, path: str) -> bool needs { std.Unsafe, Metal } {
 }
 /// What Metal needs to know about the pipeline for `kind` and `key`. `words` is memory for three numbers.
 fn recipe_for(library: Obj, words: u64, key: u64, kind: u32) -> Obj needs { std.Unsafe, Metal } {
+    recipe_with(library, words, key, if kind == 2 { c"tri_v" } else { c"prim_v" }, c"prim_f")
+}
+/// A shader with the two words of `key` as its constants.
+fn function_with(library: Obj, words: u64, key: u64, name: std.ffi.CStr) -> Option<Obj> needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         let values = Metal.new(Metal.constants_class())
         poke64(words, key)
         for i in 0u64..2u64 { Metal.constant(values, words + i * 4, 33, i) }
         let error: u64 = 0
-        let f = Metal.function_for(library, Metal.string(Metal.string_class(), c"prim_f"), values, mut error)
+        let f = Metal.function_for(library, Metal.string(Metal.string_class(), name), values, mut error)
         Metal.drop(values)
-        let v = Metal.function(library, Metal.string(Metal.string_class(), if kind == 2 { c"tri_v" } else { c"prim_v" }))
+        return f
+    }
+    .None
+}
+fn recipe_with(library: Obj, words: u64, key: u64, vertex: std.ffi.CStr, fragment: std.ffi.CStr) -> Obj needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let f = function_with(library, words, key, fragment)
+        let v = Metal.function(library, Metal.string(Metal.string_class(), vertex))
         let made = NOTHING
         if f is .Some(f) && v is .Some(v) { made = recipe_of(v, f) }
         // The recipe holds on to them.
@@ -261,9 +276,9 @@ fn recipe_for(library: Obj, words: u64, key: u64, kind: u32) -> Obj needs { std.
     NOTHING
 }
 
-fn kernel(device: Obj, library: Obj, name: std.ffi.CStr, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
+fn kernel(device: Obj, library: Obj, name: std.ffi.CStr, key: u64, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
-        let .Some(f) = Metal.function(library, Metal.string(Metal.string_class(), name)) else { return .None }
+        let .Some(f) = function_with(library, memory + WORDS_AT, key, name) else { return .None }
         let error: u64 = 0
         let made = Metal.kernel(device, f, mut error)
         if made is .None { say(memory, error) }
@@ -287,7 +302,7 @@ fn say(memory: u64, error: u64) needs { std.Unsafe, Metal } {
 
 /// Opens the card with the graphics memory at `vram` and CARD_MEMORY at `memory`, which it shares.
 /// When that fails, `memory` begins with the reason.
-pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
+pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Host, Metal } {
     if std.os.target() is .MacOs {
         let pool = Metal.pool_push()
         defer Metal.pool_pop(pool)
@@ -297,6 +312,9 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
         Metal.set_fast(options, false)
         let error: u64 = 0
         let library = NOTHING
+        c.scale = peek32(memory + SCALE_AT)
+        // The scale is part of every pipeline.
+        let plain_key = (c.scale - 1).to_u64() << 60
         provide { std.mem.Arena } {
             let source = try { std.ffi.CStr.from_str(SHADER)? } catch { _ => return c }
             let .Some(built) = Metal.library(device, Metal.string(Metal.string_class(), source), options, mut error) else {
@@ -304,10 +322,12 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
                 return c
             }
             library = built
-            let .Some(load) = pipeline(device, library, c"whole_v", c"load_f", memory) else { return c }
-            let .Some(store) = pipeline(device, library, c"whole_v", c"store_f", memory) else { return c }
-            let .Some(fill) = kernel(device, library, c"load_k", memory) else { return c }
-            let .Some(screen) = kernel(device, library, c"picture_k", memory) else { return c }
+            let .Some(load) = pipeline_from(device, recipe_with(library, memory + WORDS_AT, plain_key, c"whole_v", c"load_f"), memory) else { return c }
+            let .Some(store) = pipeline_from(device, recipe_with(library, memory + WORDS_AT, plain_key, c"whole_v", c"store_f"), memory) else { return c }
+            let .Some(fill) = kernel(device, library, c"load_k", plain_key, memory) else { return c }
+            let .Some(screen) = kernel(device, library, c"picture_k", plain_key, memory) else { return c }
+            let .Some(copy) = kernel(device, library, c"spread_k", plain_key, memory) else { return c }
+            c.copy = copy
             c.screen = screen
             c.fill = fill
             let .Some(flat) = pipeline(device, library, c"prim_v", c"flat_f", memory) else { return c }
@@ -320,13 +340,21 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
         c.device = device
         c.library = library
         // Without the pipelines that can draw anything, there is no card.
-        let .Some(any) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, 0, 0), memory) else { return c }
-        let .Some(any_triangles) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, 0, 2), memory) else { return c }
+        let .Some(any) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, plain_key, 0), memory) else { return c }
+        let .Some(any_triangles) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, plain_key, 2), memory) else { return c }
         c.any = any
         c.any_triangles = any_triangles
         c.queue = Metal.queue(device)
         if peek32(memory + NOTING_AT) != 0 { c.watch() }
         c.vram = shared
+        c.planes = shared
+        if c.scale > 1 {
+            let more = (c.scale * c.scale - 1).to_u64() * 0x400000
+            let at = Host.map(0, more, 3, 0x1002, -1, 0)
+            if at == std.u64.MAX { return c }
+            let .Some(planes) = Metal.buffer(device, at, more, 0, 0) else { return c }
+            c.planes = planes
+        }
         c.memory = numbers
         c.memory_at = memory
         c.there = true
@@ -343,6 +371,10 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         defer Metal.pool_pop(pool)
         c.count.passes += 1
         if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
+        let w = w * c.scale
+        let h = h * c.scale
+        let n = c.scale.to_u64()
+        let part = Part { x: part.x * n, y: part.y * n, w: part.w * n, h: part.h * n }
         if c.w != w || c.h != h {
             if c.w != 0 {
                 Metal.drop(c.color)
@@ -390,6 +422,7 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         Metal.fragment_buffer(e, c.memory, pass, 3)
         Metal.fragment_buffer(e, c.memory, places, 4)
         Metal.fragment_buffer(e, c.memory, 0, 5)
+        Metal.fragment_buffer(e, c.planes, 0, 6)
         Metal.scissor(e, part)
         if !fresh {
             Metal.use_pipeline(e, c.load)
@@ -474,16 +507,33 @@ fn Gpu.upload(mut c: Gpu, what: u64, data: u64, places: u64, n: u64) needs { std
         let pool = Metal.pool_push()
         defer Metal.pool_pop(pool)
         c.count.uploads += 1
-        c.compute(c.fill, what, data, places, n, c.note(c.memory_at, 1, n.to_u32()))
+        // Each plane gets the same.
+        for k in 0u64..(c.scale * c.scale).to_u64() { c.compute(c.fill, if k == 0 { c.vram } else { c.planes }, if k == 0 { 0 } else { (k - 1) * 0x400000 }, what, data, places, n, if k == 0 { c.note(c.memory_at, 1, n.to_u32()) } else { .None }) }
     }
 }
 /// Turns graphics memory into the picture for the screen, `n` pixels, at place `to` of the card's memory.
-fn Gpu.picture(mut c: Gpu, what: u64, to: u64, places: u64, n: u64) needs { std.Unsafe, Metal } { c.compute(c.screen, what, to, places, n, .None) }
+fn Gpu.picture(mut c: Gpu, what: u64, to: u64, places: u64, n: u64) needs { std.Unsafe, Metal } { c.compute(c.screen, c.vram, 0, what, to, places, n, .None) }
+/// Copies pages into all other planes, `words` in a row for each. `what` says which.
+fn Gpu.spread(mut c: Gpu, what: u64, words: u64) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        if c.scale < 2 { return }
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
+        let e = Metal.compute(c.commands)
+        Metal.use_kernel(e, c.copy)
+        Metal.compute_buffer(e, c.vram, 0, 0)
+        Metal.compute_buffer(e, c.memory, what, 1)
+        Metal.compute_buffer(e, c.planes, 0, 2)
+        Metal.dispatch(e, Extent { w: words * (c.scale * c.scale - 1).to_u64(), h: 1, d: 1 }, Extent { w: 256, h: 1, d: 1 })
+        Metal.end(e)
+    }
+}
 /// Lets the window show the memory at `at` when the card is done with everything written so far.
 fn Gpu.show_after(c: Gpu, at: u64, w: u32, h: u32, row: u32) needs { std.Unsafe, Window } {
     if std.os.target() is .MacOs { Window.show_after(c.commands.raw, at, w, h, row) }
 }
-fn Gpu.compute(mut c: Gpu, what_runs: Obj, what: u64, data: u64, places: u64, n: u64, note: Option<u64>) needs { std.Unsafe, Metal } {
+fn Gpu.compute(mut c: Gpu, what_runs: Obj, vram: Obj, from: u64, what: u64, data: u64, places: u64, n: u64, note: Option<u64>) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
         let e = if note is .Some(at) {
@@ -495,10 +545,11 @@ fn Gpu.compute(mut c: Gpu, what_runs: Obj, what: u64, data: u64, places: u64, n:
             Metal.compute_with(c.commands, how)
         } else { Metal.compute(c.commands) }
         Metal.use_kernel(e, what_runs)
-        Metal.compute_buffer(e, c.vram, 0, 0)
+        Metal.compute_buffer(e, vram, from, 0)
         Metal.compute_buffer(e, c.memory, what, 1)
         Metal.compute_buffer(e, c.memory, data, 2)
         Metal.compute_buffer(e, c.memory, places, 4)
+        Metal.compute_buffer(e, c.planes, 0, 6)
         Metal.dispatch(e, Extent { w: n, h: 1, d: 1 }, Extent { w: 256, h: 1, d: 1 })
         Metal.end(e)
     }

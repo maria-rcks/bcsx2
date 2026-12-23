@@ -84,7 +84,9 @@ fn builds_begin(memory: u64, folder: str) -> bool needs { std.Unsafe, Host, std.
             for k in 2..n { let _ = build_entry(memory, word_of(data, k * 8).to_u64() | (word_of(data, k * 8 + 4).to_u64() << 32), 2) }
         }
     }
-    for name in COMMON { let _ = build_entry(memory, name, 0) }
+    // The scale is part of a name, and these are from 1x.
+    let scale = (peek32(memory + SCALE_AT) - 1).to_u64() << 60
+    for name in COMMON { let _ = build_entry(memory, name | scale, 0) }
     known
 }
 fn word_of(data: [u8], at: u64) -> u32 { data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24) }

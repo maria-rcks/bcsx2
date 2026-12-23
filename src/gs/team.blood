@@ -224,6 +224,7 @@ pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
     g.count.pixels = g.pixels()
     g.team = 0
     g.card = false
+    g.scale = 1
 }
 
 /// Whether a primitive that is wider than the buffer stays inside of the pages that its state uses.
@@ -245,8 +246,14 @@ fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } 
         g.catch_up()
         g.batched = fits
         g.carry_out(j)
+        if g.scale > 1 {
+            let d = g.draw
+            g.touch(d.fb.pages(d.fb_base, d.bw, d.bottom.to_u32()))
+            if d.z_write { g.touch(d.zb.pages(d.z_base, d.bw, d.bottom.to_u32())) }
+        }
         return
     }
+    g.spread()
     // After a wait, nothing is noted any more, but this state goes on being used.
     if !g.marked { g.claim() }
     if !g.state_known { g.tell_state() }
@@ -356,6 +363,7 @@ fn GsPort.send_upload(mut g: GsPort, from: u64, size: u64) -> bool needs { std.U
     let first = t.at_y.to_u64() * t.w.to_u64() + t.at_x.to_u64()
     let left = t.w.to_u64() * t.h.to_u64() - first
     if n > left { n = left }
+    g.spread()
     // Room for the data: the oldest uploads make way when everybody has them behind.
     let start = g.spool
     if (start & (SPOOL_SIZE - 1)) + size > SPOOL_SIZE { start = (start | (SPOOL_SIZE - 1)) + 1 }

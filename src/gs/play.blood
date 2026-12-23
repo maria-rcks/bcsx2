@@ -9,6 +9,7 @@ const PLAY_HELP: str = """
       --card       let the graphics card draw
       --passes     with --card: print how long the card took for its passes
       --names      with --card: print the names of the pipelines that the tape wants
+      --scale N    with --card: draw N times as fine, 2 or 3
       --cache DIR  with --card: keep pipelines in DIR
       --hands N    let N more cores draw, 0 for none
       --times N    draw the whole tape N times and print the fastest
@@ -24,6 +25,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
     let notes = false
     let names = false
     let cache = ""
+    let scale: u32 = 1
     let asked: u32 = USUAL_HANDS
     let path = ""
     let i: u64 = 1
@@ -31,6 +33,10 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
         let more = i + 1 < args.len()
         if args[i] == "--sums" { sums = true } else if args[i] == "--simple" { simple = true } else if args[i] == "--card" { card = true } else if args[i] == "--passes" { notes = true } else if args[i] == "--names" { names = true } else if args[i] == "--cache" && more {
             cache = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--scale" && more {
+            scale = (std.num.parse_u64(args[i + 1]) ?? 1).to_u32()
+            if scale < 1 || scale > 3 { scale = 1 }
             i += 1
         } else if args[i] == "--png" && more {
             png = args[i + 1].clone()
@@ -65,7 +71,10 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
     let hands = if simple || card { 0 } else { hands_here(asked) }
     let team = if hands == 0 && !card { 0 } else { team_open() }
     let memory = if card { card_memory() } else { 0 }
-    if memory != 0 && notes { card_note(memory) }
+    if memory != 0 {
+        card_scale(memory, scale)
+        if notes { card_note(memory) }
+    }
     scope {
         // Those beyond `hands` go home at once.
         let a = fork { team_work(team, at, 0, hands) }
