@@ -61,6 +61,7 @@ fn GsPort.row(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.U
     g.count.pixels += (to - from + 1).to_u64()
     let down = y.to_f32() - s.y0
     let soft = s.cover != 256
+    let blended = (d.mode & BLENDED) != 0
     if soft { d.mode |= BLENDED }
     for x in from..=to {
         // Depth first: it doesn't depend on the color.
@@ -99,7 +100,6 @@ fn GsPort.row(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.U
             }
             rgba = out
         }
-        if soft { rgba = (rgba & 0xffffff) | (s.cover << 24) }
         let a = rgba >> 24
         let keep = d.keep
         let write_z = d.z_write && !soft
@@ -123,20 +123,22 @@ fn GsPort.row(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.U
         let old = from_frame(d.fb, d.fb.get(vram, at))
         if d.there != 0 && d.fb.bits != 24 && ((old >> 31) + 1) != d.there { continue }
         if write_c {
-            let out = d.finish(rgba, old, x, y)
+            // A soft edge is mixed in as far as it is covered. Its own alpha still counts if it is blended anyway.
+            let weight = if !soft { a } else if blended { (a * s.cover) >> 7 } else { s.cover }
+            let out = d.finish(rgba, weight, old, x, y)
             d.fb.put(vram, at, to_frame(d.fb, (out & ~keep) | (old & keep)))
         }
         if write_z { d.zb.put(vram, z_at, z) }
     }
 }
 
-/// Blending, dithering and the forced alpha bit.
+/// Blending, dithering and the forced alpha bit. `weight` counts as the new color's alpha.
 @overflow(wrap)
-fn Draw.finish(d: Draw, new: u32, old: u32, x: i32, y: i32) -> u32 {
+fn Draw.finish(d: Draw, new: u32, weight: u32, old: u32, x: i32, y: i32) -> u32 {
     let blend = (d.mode & BLENDED) != 0 && (!d.only_high || (new >> 31) != 0)
     let out = (new & 0xff000000) | d.force
     if !blend && !d.dither { return (new & 0xffffff) | out }
-    let c = match d.c { 0 => (new >> 24).to_i32(), 1 => (old >> 24).to_i32(), _ => d.fix }
+    let c = match d.c { 0 => weight.to_i32(), 1 => (old >> 24).to_i32(), _ => d.fix }
     let more = if d.dither { d.dither_by[(((y & 3) * 4) + (x & 3)).to_u64()] } else { 0 }
     for i in 0u32..3u32 {
         let s = ((new >> (i * 8)) & 255).to_i32()

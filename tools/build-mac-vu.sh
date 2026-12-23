@@ -43,6 +43,8 @@ wait
 sum=$(cat out/p* out/i* | awk '/^programs/ {p += $4; b += $5} /^instructions/ {r += $4; d += $13} END {print p + 0, "programs with", b + 0, "blocks,", r + 0, "instructions and", d + 0, "divisions"}')
 if [ -f out/bad ]; then
   grep -h -A 6 WRONG out/seed* out/p* out/i* | head -n 40
+  # A test that ended without a word about a difference says here why.
+  for f in out/seed* out/p* out/i*; do grep -qE "WRONG|^programs|^instructions" "$f" || echo "$f ended early: $(tail -n 3 "$f")"; done
   echo "RESULT: DIFFERENT from the interpreter in $(tr '\n' ',' < out/bad) after $sum ($SECONDS s)"; exit 1
 fi
 echo "RESULT: no difference in $sum, and $(wc -l < seeds | tr -d ' ') old seeds ($SECONDS s)"

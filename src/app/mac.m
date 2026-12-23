@@ -29,6 +29,7 @@ static id<MTLTexture> pages[3];
 static CAMetalLayer *layer;
 static dispatch_queue_t presenter;   // waits for the display, so that the console doesn't
 static _Atomic uint32_t presenting;
+static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
 static _Atomic uint64_t missed;
 
 static NSString *const shader =
@@ -102,6 +103,13 @@ static void choose(NSString *path) {
   panel.allowedContentTypes = types;
   if ([panel runModal] == NSModalResponseOK) choose(panel.URL.path); else stop();
 }
+- (void)drawByCard:(id)sender { atomic_store(&by_card, !atomic_load(&by_card)); }
+- (void)mute:(id)sender { atomic_store(&muted, !atomic_load(&muted)); }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+  if (item.action == @selector(drawByCard:)) { item.state = atomic_load(&by_card) ? NSControlStateValueOn : NSControlStateValueOff; return !atomic_load(&no_card); }
+  if (item.action == @selector(mute:)) item.state = atomic_load(&muted) ? NSControlStateValueOn : NSControlStateValueOff;
+  return YES;
+}
 - (BOOL)application:(NSApplication *)a openFile:(NSString *)path { choose(path); return YES; }
 - (BOOL)windowShouldClose:(NSWindow *)w { stop(); return NO; }
 - (void)windowDidResignKey:(NSNotification *)n { atomic_store(&keys, 0); }
@@ -115,6 +123,8 @@ static OSStatus fill(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
   UInt32 take = have < n ? (UInt32)have : n;
   for (UInt32 i = 0; i < take; i++) memcpy(to + i * 2, ring + ((at + i) % RING) * 2, 4);
   if (take < n) { memset(to + take * 2, 0, (n - take) * 4); atomic_fetch_add(&silent, n - take); }
+  // The samples are used up all the same: they are what the pictures are timed by.
+  if (atomic_load(&muted)) memset(to, 0, n * 4);
   atomic_store(&played, at + take);
   return noErr;
 }
@@ -144,13 +154,16 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
 
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+    Host *host = [Host new];
     NSMenu *bar = [NSMenu new], *menu = [NSMenu new];
     NSMenuItem *item = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
     [menu addItemWithTitle:@"Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    [menu addItemWithTitle:@"Draw with the Graphics Card" action:@selector(drawByCard:) keyEquivalent:@"g"].target = host;
+    [menu addItemWithTitle:@"Mute" action:@selector(mute:) keyEquivalent:@"M"].target = host;
+    [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit bcsx2" action:@selector(terminate:) keyEquivalent:@"q"];
     item.submenu = menu;
     NSApp.mainMenu = bar;
-    Host *host = [Host new];
     NSApp.delegate = host;
 
     AudioComponentDescription want = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0 };
@@ -178,6 +191,12 @@ uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) {
   memcpy(to, disc, n);
   return n;
 }
+// Whether the graphics card should draw, as the menu says now.
+int32_t bcsx2_app_by_card(void) { return atomic_load(&by_card); }
+// Sets that: 1 or 0, or -1 when no card can draw. The menu doesn't offer it then.
+void bcsx2_app_set_card(int32_t on) { if (on < 0) atomic_store(&no_card, true); atomic_store(&by_card, on > 0); }
+// Begins without sound. The menu can turn it on.
+void bcsx2_app_mute(void) { atomic_store(&muted, true); }
 // The console has ended by itself.
 void bcsx2_app_end(void) { dispatch_async(dispatch_get_main_queue(), ^{ stop(); }); }
 
@@ -220,6 +239,31 @@ void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) {
     id<MTLTexture> page = pages[n];
     atomic_fetch_add(&presenting, 1);
     dispatch_async(presenter, ^{ present(page); });
+  }
+}
+// The same for a picture that `commands`, a command buffer of Metal that isn't committed yet, will have
+// written to `at`. That memory is shared with the graphics card, so nothing is copied. `row` pixels lie
+// between the beginnings of two lines.
+void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h, uint32_t row) {
+  static id<MTLBuffer> memory[3];
+  static id<MTLTexture> ready[3];
+  if (!commands || !w || !h || !draw || atomic_load(&closing)) return;
+  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1); return; }
+  @autoreleasepool {
+    int n = 0;
+    while (n < 2 && memory[n] && (uint64_t)memory[n].contents != at) n++;
+    if (!memory[n] || (uint64_t)memory[n].contents != at || ready[n].width != w || ready[n].height != h) {
+      uint64_t size = ((uint64_t)row * 4 * h + 16383) & ~16383ull;
+      memory[n] = [device newBufferWithBytesNoCopy:(void *)at length:size options:MTLResourceStorageModeShared deallocator:nil];
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+      d.storageMode = MTLStorageModeShared;
+      d.usage = MTLTextureUsageShaderRead;
+      ready[n] = [memory[n] newTextureWithDescriptor:d offset:0 bytesPerRow:row * 4];
+    }
+    id<MTLTexture> page = ready[n];
+    if (!page) { atomic_fetch_add(&missed, 1); return; }
+    atomic_fetch_add(&presenting, 1);
+    [(__bridge id<MTLCommandBuffer>)(void *)commands addCompletedHandler:^(id<MTLCommandBuffer> c) { dispatch_async(presenter, ^{ present(page); }); }];
   }
 }
 // Adds `frames` pairs of samples. Returns how many are waiting now.

@@ -5,7 +5,7 @@ const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--within MS]
                  [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]...
                  [--png FILE] [--tape FILE [--tape-from N]] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
-                 [--window | --background] [--hands N]
+                 [--window | --background] [--mute] [--metal | --hands N]
                  [FILE.elf | FILE.irx]
            bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --card | --hands N] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
@@ -22,6 +22,8 @@ const HELP: str = """
       --window     play it: arrows, S D A W for cross, circle, square and triangle, Return for start,
                    Tab for select, Q E 1 3 for the shoulders, or a controller
       --background the same without taking the keyboard, with --press, and sums at the end
+      --mute       begin without sound, which the menu can turn on
+      --metal      let the graphics card draw, on a Mac
       --hands N    how many more cores draw. 3 without it
     """
 
@@ -44,6 +46,8 @@ pub struct Options {
     memory: str = ""
     times: str = ""
     hands: u32 = USUAL_HANDS
+    metal: bool = false
+    mute: bool = false
     cards: Vec<str> = []
     /// From this picture on, these buttons.
     presses: Vec<(u64, u64)> = []
@@ -70,7 +74,7 @@ fn options(args: Vec<str>) -> Options {
             if parts.len() == 3 { o.parts.push((parts[0].clone(), std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0)) }
         } else {
             took = false
-            if args[i] == "--log" { o.log = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
+            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
                 o.window = true
                 o.background = true
             } else { o.path = args[i].clone() }
@@ -85,7 +89,7 @@ fn options(args: Vec<str>) -> Options {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, Metal, std.tasks.PoolTasks } { return play(args) } } }
+    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, Metal, Window, std.tasks.PoolTasks } { return play(args) } } }
     let o = options(args)
     if o.window && !o.background && o.cards.is_empty() && std.os.target() is .MacOs {
         // One card that is always there, where a Mac keeps such things.
@@ -100,7 +104,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         std.sys.Stdio.eprintln(HELP)
         return 2
     }
-    provide { std.Unsafe } { provide { Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, Metal, std.tasks.PoolTasks } {
         if !o.window { return run_console(o) }
         let code: u8 = 0
         let first = if o.path.is_empty() { o.disc.clone() } else { o.path.clone() }
@@ -109,6 +113,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let console = fork { console_beside(o) }
             provide { std.mem.Arena } {
                 let start = try { std.ffi.CStr.from_str(first)? } catch { _ => c"" }
+                if o.mute { Window.mute() }
                 Window.run(start, if o.background { 1 } else { 0 })
             }
             code = console.join_ok()
@@ -117,7 +122,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     } }
 }
 
-fn console_beside(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, std.tasks.Tasks } {
+fn console_beside(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, Metal, std.tasks.Tasks } {
     let code = run_console(o)
     Window.end()
     code
@@ -149,7 +154,7 @@ fn begin(mut m: Machine, o: Options, disc: str, cards: Vec<str>) -> str needs { 
     ""
 }
 
-fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, std.tasks.Tasks } {
+fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, Metal, std.tasks.Tasks } {
     let disc = if o.window && o.path.is_empty() { chosen_disc() } else { o.disc.clone() }
     if o.window && o.path.is_empty() && disc.is_empty() { return 0 }
     let .Some(mem) = Mem.open() else {
@@ -204,14 +209,22 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     let rows: Vec<SpentRow> = []
     let show = Show { on: o.window }
     let hands = hands_here(o.hands)
+    // In a window the menu decides, at any time. So the card has a team of its own there, which sleeps until then.
+    let can = o.metal || (o.window && std.os.target() is .MacOs)
     if o.window {
-        // The window has a thread of its own, so there is one less. Every worker has to get a thread:
-        // the drawing waits for all of them. And three more fast cores are what an M2 has.
+        // The window has a thread of its own, so there is one less, and the card's worker needs one. Every
+        // worker has to get a thread: the drawing waits for all of them. And three more fast cores are what
+        // an M2 has.
         let free = std.tasks.Tasks.width().to_u32()
-        let most = if free < 3 { 0 } else if free > 5 { 3 } else { free - 2 }
+        let own: u32 = if can { 3 } else { 2 }
+        let most = if free <= own { 0 } else if free - own > 3 { 3 } else { free - own }
         if hands > most { hands = most }
     }
+    // Without a window, the card's worker is the only one.
+    if o.metal && !o.window { hands = 0 }
     let team = if hands == 0 { 0 } else { team_open() }
+    let desk = if can { team_open() } else { 0 }
+    let memory = if desk != 0 { card_memory() } else { 0 }
     let vram = m.mem.vram
     scope {
         let a = fork { team_work(team, vram, 0, hands) }
@@ -220,12 +233,18 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let d = fork { team_work(team, vram, 3, hands) }
         let e = fork { team_work(team, vram, 4, hands) }
         let f = fork { team_work(team, vram, 5, hands) }
-        m.gs.hire(team, hands)
+        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory) }
+        if o.metal && memory != 0 && card_there(desk) { m.gs.hire_card(desk, memory) } else { m.gs.hire(team, hands) }
+        if o.metal && o.window { Window.set_card(if m.gs.card { 1 } else { -1 }) }
+        if o.metal && !m.gs.card {
+            std.sys.Stdio.eprintln("bcsx2: no graphics card can draw this, so the processor does. ${reason(memory)}")
+        }
         if !o.times.is_empty() || !o.parts.is_empty() { m.spent_begin() }
         // A window that somebody plays in stays as long as they like.
         while !m.stopped && (fields < o.seconds * 60 || o.window && !o.background) && !out_of_time(begun, o.within) {
             if show.on {
                 if Window.closing() != 0 { break }
+                m.follow_menu(team, hands, desk, memory)
                 m.await_picture(mut show, o.background)
             }
             m.run(4920038)
@@ -245,12 +264,14 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         }
         m.gs.dismiss()
         team_close(team)
+        team_close(desk)
         a.join_ok()
         b.join_ok()
         c.join_ok()
         d.join_ok()
         e.join_ok()
         f.join_ok()
+        g.join_ok()
     }
     let _ = std.sys.Stdio.write_out(m.out) ?? ()
     let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
@@ -308,6 +329,8 @@ fn equip(mut m: Machine, disc: str, path: str) -> bool needs { std.Unsafe, std.s
 
 /// Maps a file and puts it into port `where` for memory cards, or into the disc drive (2).
 fn insert(mut m: Machine, path: str, where: u64) -> bool needs { std.Unsafe, std.sys.Fs, Host, HostFile } {
+    // A link stands for the file that it leads to.
+    let path = std.path.resolve(path) ?? path.clone()
     let size = try { std.sys.Fs.stat(path)?.len } catch { _ => 0 }
     provide { std.mem.Arena } {
         let name = try { std.ffi.CStr.from_str(path)? } catch { _ => return false }

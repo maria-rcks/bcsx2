@@ -1,15 +1,16 @@
 #!/bin/bash
 # bcsx2 for a Mac with Apple silicon, in two halves.
-#   on Linux:   tools/build-mac.sh DIR [--game NAME IMAGE] [FILE.elf...]
-#               compiles it. With --game it also prepares an app that starts that disc by itself.
+#   on Linux:   tools/build-mac.sh DIR [--game NAME IMAGE]... [FILE.elf...]
+#               compiles it. Each --game also prepares an app that starts that disc by itself.
+#               run.sh plays the first one
 #   on the Mac: DIR/build.sh        links it and makes DIR/bcsx2.app, and DIR/NAME.app for the game
 #   on the Mac: DIR/run.sh          builds if needed, then measures and compares for at most 40 s, at low
 #                                   priority and without taking the keyboard. The last line is the result
 # The Mac needs Apple's command line tools. Nothing is installed.
 set -eu
 out=$(realpath -m "$1"); shift
-name=; image=
-[ "${1:-}" = --game ] && { name=$2; image=$(realpath "$3"); shift 3; }
+games=()
+while [ "${1:-}" = --game ]; do games+=("$2" "$(realpath "$3")"); shift 3; done
 files=(); for f in "$@"; do files+=("$(realpath "$f")"); done
 cd "$(dirname "$0")/.."
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
@@ -18,7 +19,9 @@ blood --db "${MAC_STORE:-/tmp/bcsx2-mac-store}" build --target macos-arm64 --emi
 tools/mac-objects.sh "$w/ir" "$out/parts"
 cp src/app/mac.m LICENSE THIRD-PARTY.md "$out/"
 for x in "${files[@]}"; do cp "$x" "$out/programs/$(basename "$(dirname "$x")")-$(basename "$x")"; done
-[ -z "$name" ] || { cp "$image" "$out/game.iso"; echo "$name" > "$out/game.name"; }
+mkdir "$out/games"
+for ((i = 0; i < ${#games[@]}; i += 2)); do cp "${games[i + 1]}" "$out/games/${games[i]}.iso"; done
+[ ${#games[@]} = 0 ] || ln -s "games/${games[0]}.iso" "$out/game.iso"
 
 cat > "$out/Info.plist" <<'END'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,7 +57,10 @@ app() {
   sed "s/@NAME@/$1/; s/@ID@/$2/" Info.plist > "$1.app/Contents/Info.plist"
 }
 app bcsx2 dev.bcsx2.app
-if [ -f game.iso ]; then n=$(cat game.name); app "$n" dev.bcsx2.game; cp game.iso "$n.app/Contents/Resources/start.iso"; fi
+for g in games/*.iso; do
+  [ -f "$g" ] || continue
+  n=$(basename "$g" .iso); app "$n" "dev.bcsx2.$n"; cp "$g" "$n.app/Contents/Resources/start.iso"
+done
 END
 
 cat > "$out/run.sh" <<'END'
@@ -67,10 +73,9 @@ if [ -f game.iso ]; then
   echo "== the game as fast as it goes, from its start into the first level"
   nice -n 10 ./bcsx2 --press 1500:64 --press 1506:0 --press 1600:16384 --press 1606:0 --press 1680:16384 --press 1686:0 \
     --press 4900:64 --press 4920:0 --press 5000:16384 --press 5006:0 --seconds 90 --within 14000 --log \
-    --part title:901:1490 --part map:4301:4890 --part level:5061:9999 --disc game.iso 2>&1 | grep -E "^(ms,|title|map|level)|thousand instr"
+    --part title:901:1490 --part map:4301:4890 --part level:5061:9999 --disc game.iso 2>&1 | grep -E "^(ms,|title|map|level)|thousand instr|^bcsx2:" || echo "FAIL the game didn't run"
   echo "== the same at its own speed, in a window without focus, for 15 s"
-  ./bcsx2 --background --seconds 15 --part start:120:900 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in"
-  closed=$?
+  ./bcsx2 --background --seconds 15 --part start:120:900 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in|^bcsx2:" || echo "FAIL the window didn't run"
 fi
 for p in int mem float; do
   [ -f programs/bench-ee-$p.elf ] && nice -n 10 ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p: /"

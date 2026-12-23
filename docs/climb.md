@@ -15,8 +15,29 @@ On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217
 | The same blocks for 16-bit pictures and depth, whose words hold two blocks each, so the row path is gone. Mipmaps with a single level count as none | `clut` 3771 to 764, `textures` 1479 to 544, `font` 393 to 172, `fb` 1283 to 803, others 1 to 10% less |
 | More cores draw, each its own strips of 16 rows (`src/gs/team.blood`) | Time for a tape in ms with 0, 1, 2 and 3 workers, best of 6 on 4 shared virtual cores: teapot 109, 85, 53, 58. Cube 33, 35, 22, 19. `clut` 135, 177, 122, 96. `fb` 108, 131, 98, 78. `textures` 64, 78, 86, 61. Small plain sprites 46, 59, 40, 25. The first worker only replaces the thread that prepares |
 | Upload a row at a time, with the format chosen once per row | cycles without workers: `clut` -14%, `fb` -12% |
+| Uploads over memory in use go onto the ring with their data, and the workers write them together. They meet on the ring, instead of the main thread waiting, when a new picture becomes a texture | SuperTux uploads its whole picture as a texture (`bench/game.sh`): 1 wait of the main thread in 90 seconds instead of 2,119 |
+| Rectangles that take nothing but writing are written block by block | with the row above, the drawing of that game's 90 seconds takes 3.0 s instead of 11.2 with 3 workers |
+| Convert the finished picture line by line, with a way of its own for a single visible circuit | 3.65 to 0.6 ms per picture |
 
-Races are tested with 16 more tapes, which draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits, all 16 come out wrong. The 40 other tapes had not noticed that.
+On an Apple M2, 3 workers are the best number: a fourth gets a slow core, and everybody waits for it.
+
+On the graphics card, measured on an M2 in ms per tape, best of 5, next to 3 workers in the same run:
+
+| Tape | First version | Edges, lines, points, uploads and palettes on the card too | 3 workers |
+|---|---|---|---|
+| teapot | 18.8 | 27.2 | 38.3 |
+| textured cube | 11.2 | 11.3 | 19.7 |
+| cube | 79.9 | 20.1 | 17.0 |
+| gsKit basic | 64.0 | 16.8 | 25.0 |
+| `clut` | 71.5 | 42.7 | 79.6 |
+| `fb` | 81.9 | 38.0 | 43.7 |
+| `font` | 11.6 | 10.4 | 1.6 |
+| small plain sprites | 131.0 | 18.4 | 26.0 |
+| SuperTux, 2 s of a level | | 101.9 | 67.3 |
+
+The teapot got slower. That version gives the card its work in many more command buffers, 36 for the tape, which may be why.
+
+`tests/graphics/random_tape.py` makes the random tapes. With `--races` they draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits that the first version had, all of them came out wrong. The other tapes had not noticed that.
 
 ## Tried and undone
 
@@ -66,5 +87,7 @@ What was tried to make its translated code faster, and what it brought. Measured
 | Cut the operands of a sum without a branch, both alike, instead of finding the smaller one first | floats | 85.8 | 78.5 | yes |
 | Test a result for "too large" and "too small" with one comparison | floats | 78.5, 279.8 million instructions | 78.6, 262.1 million instructions | yes: no faster, but less code |
 | Divide with the console's rounding instead of to the nearest | floats, which divides three times in 40 operations | 97.7 on that day | 144.8 | yes: it is slower and right. About 100 cycles more per division. Saving fewer registers around the routine is the first thing to try |
+| Go back over the exact quotient's digits with one jump per digit that nobody can foresee instead of four, take the unsure range as narrow as it really is, half as wide, and save three registers fewer | floats | 146.0, 352.8 million instructions | 123.1, 332.7 million instructions | yes: the same in 30 million random divisions |
+| When a digit is unsure, look whether the ones before it lead to the same answer, before working out all 25 | floats | 123.1 | 126.4, with the older version at 148.4 in the same run | no: nothing beyond the noise |
 
-What the time goes into now: it is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.
+What the time goes into now: a division takes about 56 cycles, a fifth of the whole benchmark. The rest is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.

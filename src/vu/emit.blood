@@ -737,23 +737,6 @@ fn Asm.long_at(mut a: Asm, store: bool, r: u32, base: u32, off: u32) {
 /// A whole number in register `x` as a double.
 fn Asm.f_int_to_double(mut a: Asm, d: u32, x: u32) { if a.arm { a.i(0x9e620000 | (x << 5) | d) } else { a.sse(0xf2, 0x2a, true, d, x) } }
 
-/// Puts nine whole-number registers away for the routine below, or back. arm64 does it in pairs on the
-/// stack, x86-64 in the state.
-@overflow(wrap)
-fn Asm.vu_lend(mut a: Asm, away: bool, state: u32) {
-    if !a.arm {
-        for i in 0u32..9u32 { a.long_at(away, a.pool(i), state, VU_SPARE + i * 8) }
-        return
-    }
-    // sub or add sp, sp, #80
-    if away { a.i(0xd10143ff) }
-    for i in 0u32..5u32 {
-        let second = if i == 4 { 31 } else { a.pool(i * 2 + 1) }
-        a.i((if away { 0xa9000000u32 } else { 0xa9400000 }) | ((i * 2) << 15) | (second << 10) | (31u32 << 5) | a.pool(i * 2))
-    }
-    if !away { a.i(0x910143ff) }
-}
-
 /// The routine for quotients: `f_quotient` for the numbers at `VU_DIVIDE`. The result goes to
 /// `VU_Q_NEW` and `VU_Q_FLAGS`. The state is in t1. Keeps all registers but t0 to t2 and vector
 /// registers 0 and 1.
@@ -763,13 +746,12 @@ fn Asm.vu_lend(mut a: Asm, away: bool, state: u32) {
 /// way: with bit 0 of the exact quotient a doubled rest from 3/8 on makes it negative, with bit 1 one
 /// that is more than 1/4 below the divisor makes it positive again. Every second step decides, so the
 /// host divides and this goes back from the end. Only near those limits, where the divider's rough
-/// look at the rest counts, the digits are really worked out: 1 in 11.
+/// look at the rest counts, the digits are really worked out.
 @overflow(wrap)
 pub fn Asm.vu_quotient_routine(mut a: Asm) {
     let t0 = a.plan.t0
     let t1 = a.plan.t1
     let t2 = a.plan.t2
-    a.vu_lend(true, t1)
     let state = a.pool(0)
     let d = a.pool(1)
     let less = a.pool(2)
@@ -779,6 +761,10 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     let upper = a.pool(6)
     let n = a.pool(7)
     let u = a.pool(8)
+    // What most divisions need. Roots and those with all digits save three more.
+    let usual = [0u32, 1, 3, 4, 5, 8]
+    let rare = [2u32, 6, 7]
+    for i in usual { a.long_at(true, a.pool(i), t1, VU_SPARE + i * 8) }
     a.mov(state, t1)
     a.word_at(false, t2, state, VU_WANTS_ROOT)
     a.compare_imm(t2, 0)
@@ -799,10 +785,10 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     a.shift(.Right, true, u, u, 56)
     a.compare_imm(u, 0)
     let zero = a.jump_if(.Eq)
-    // n = the exponent if the quotient is below 1, and both are kept until the end.
-    a.alu(.Sub, n, u, t0)
-    a.alu_imm(.Add, n, n, 126)
-    a.word_at(true, n, state, VU_DIVIDE)
+    // The exponent if the quotient is below 1, and the sign, are kept until the end.
+    a.alu(.Sub, u, u, t0)
+    a.alu_imm(.Add, u, u, 126)
+    a.word_at(true, u, state, VU_DIVIDE)
     a.word_at(true, q, state, VU_DIVIDE + 4)
     for v in [d, s] {
         a.shift(.Left, true, v, v, 41)
@@ -825,35 +811,88 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     a.alu(.Sub, u, t2, u)
     a.mov(c, q)
     a.alu_imm(.Add, c, c, 0x2000000)
+    // Back over the digits, 1.6 on average, to the last one that decides alone. Where the bit is 0, the
+    // console is one too high from there on if the rest was large enough for a 1. Where it is 1, it was
+    // one too high and isn't any more if the rest was far enough below zero for a -1. Moved by five
+    // units of 2^19, the second limit is the same as the first, so only the end of the loop is a jump
+    // that nobody can foresee.
     let back = a.here()
     a.compare_imm(c, 1)
     let first = a.jump_if(.Eq)
-    a.alu_imm(.And, t2, c, 1)
-    a.compare_imm(t2, 0)
-    let odd = a.jump_if(.Ne)
-    a.compare_imm(u, 0x600000)
-    let on = a.jump_if(.Lt)
-    a.compare_imm(u, 0x700000)
-    let unsure = a.jump_if(.Lt)
-    a.alu_imm(.Add, q, q, 1)
-    let up = a.jump()
-    let here_odd = a.here()
-    a.aim(odd, here_odd)
+    a.alu_imm(.And, t0, c, 1)
     a.alu(.Sub, t2, d, u)
-    a.compare_imm(t2, 0x400000)
-    let down = a.jump_if(.Gt)
-    a.compare_imm(t2, 0x300000)
-    let unsure_too = a.jump_if(.Gt)
-    a.alu(.Add, u, u, d)
-    let here_on = a.here()
-    a.aim(on, here_on)
-    a.shift(.Right, true, u, u, 1)
+    a.alu_imm(.Add, t2, t2, 0x27ffff)
+    a.alu(.Add, t1, u, d)
+    a.compare_imm(t0, 0)
+    a.move_if(.Eq, t2, u)
+    a.move_if(.Eq, t1, u)
+    a.compare_imm(t2, 0x600000)
+    let decides = a.jump_if(.Ge)
+    a.shift(.Right, true, u, t1, 1)
     a.shift(.Right, true, c, c, 1)
     let round = a.jump()
     a.aim(round, back)
+    let here_decides = a.here()
+    a.aim(decides, here_decides)
+    // The console adds two numbers that are cut to whole units. So its sum is at most one unit too low,
+    // and only within one unit of the limit all digits have to be worked out.
+    a.compare_imm(t2, 0x680000)
+    let unsure = a.jump_if(.Lt)
+    a.alu_imm(.Add, q, q, 1)
+    a.alu(.Sub, q, q, t0)
+    let found = a.here()
+    a.aim(first, found)
+    // 24 bits of the quotient. It has 24 or 25.
+    a.word_at(false, u, state, VU_DIVIDE)
+    a.sign32(u, u)
+    a.shift(.Right, true, t2, q, 24)
+    a.alu(.Add, u, u, t2)
+    a.shift(.Right, true, t1, q, 1)
+    a.compare_imm(t2, 0)
+    a.move_if(.Ne, q, t1)
+    a.word_at(false, c, state, VU_DIVIDE + 4)
+    a.imm(t2, 0)
+    a.compare_imm(u, 255)
+    let large = a.jump_if(.Gt)
+    a.compare_imm(u, 0)
+    let small = a.jump_if(.Le)
+    a.shift(.Left, true, u, u, 23)
+    a.shift(.Left, true, q, q, 41)
+    a.shift(.Right, true, q, q, 41)
+    a.alu(.Or, q, q, u)
+    a.alu(.Or, q, q, c)
+    let end = a.here()
+    a.aim(zero, end)
+    a.word_at(true, q, state, VU_Q_NEW)
+    a.word_at(true, t2, state, VU_Q_FLAGS)
+    a.mov(t1, state)
+    for i in usual { a.long_at(false, a.pool(i), t1, VU_SPARE + i * 8) }
+    a.back()
+    // By zero, or zero by zero.
+    let divided = a.here()
+    a.aim(by_zero, divided)
+    a.shift(.Left, true, u, s, 33)
+    a.shift(.Right, true, u, u, 56)
+    a.imm(t2, 0x10)
+    a.imm(t0, 0x20)
+    a.compare_imm(u, 0)
+    a.move_if(.Ne, t2, t0)
+    a.mov(c, q)
+    let limit = a.here()
+    a.aim(large, limit)
+    a.imm(q, 0x7fffffff)
+    a.alu(.Or, q, q, c)
+    let also = a.jump()
+    a.aim(also, end)
+    let nothing = a.here()
+    a.aim(small, nothing)
+    a.mov(q, c)
+    let to_end = a.jump()
+    a.aim(to_end, end)
+    // All 25 digits.
     let digits = a.here()
     a.aim(unsure, digits)
-    a.aim(unsure_too, digits)
+    for i in rare { a.long_at(true, a.pool(i), state, VU_SPARE + i * 8) }
     // Everything stands at the upper end of 64 bits, with 30 empty ones below, so that what goes
     // beyond is lost by itself. The divisor has its first one at bit 55.
     for (v, by) in [(d, 9u32), (s, 8u32)] { a.shift(.Left, true, v, v, by + 23) }
@@ -895,68 +934,16 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     a.compare_imm(n, 0)
     let more = a.jump_if(.Ne)
     a.aim(more, again)
-    let found = a.here()
-    for from in [first, up, down] { a.aim(from, found) }
-    // 24 bits of the quotient. It has 23 to 26.
-    a.word_at(false, n, state, VU_DIVIDE)
-    a.sign32(n, n)
-    a.shift(.Right, true, t2, q, 23)
-    a.compare_imm(t2, 0)
-    let enough = a.jump_if(.Ne)
-    a.shift(.Left, true, q, q, 1)
-    a.alu_imm(.Add, n, n, 0xffffffff)
-    let here = a.here()
-    a.aim(enough, here)
-    for _i in 0..2 {
-        a.shift(.Right, true, t2, q, 24)
-        a.compare_imm(t2, 0)
-        let fits = a.jump_if(.Eq)
-        a.shift(.Right, true, q, q, 1)
-        a.alu_imm(.Add, n, n, 1)
-        let there = a.here()
-        a.aim(fits, there)
-    }
-    a.word_at(false, u, state, VU_DIVIDE + 4)
-    a.imm(t2, 0)
-    a.compare_imm(n, 255)
-    let large = a.jump_if(.Gt)
-    a.compare_imm(n, 0)
-    let small = a.jump_if(.Le)
-    a.shift(.Left, true, n, n, 23)
-    a.shift(.Left, true, q, q, 41)
-    a.shift(.Right, true, q, q, 41)
-    a.alu(.Or, q, q, n)
-    a.alu(.Or, q, q, u)
-    let done = a.jump()
-    // By zero, or zero by zero.
-    let divided = a.here()
-    a.aim(by_zero, divided)
-    a.shift(.Left, true, u, s, 33)
-    a.shift(.Right, true, u, u, 56)
-    a.imm(t2, 0x10)
-    a.imm(t0, 0x20)
-    a.compare_imm(u, 0)
-    a.move_if(.Ne, t2, t0)
-    a.mov(u, q)
-    let limit = a.here()
-    a.aim(large, limit)
-    a.imm(q, 0x7fffffff)
-    a.alu(.Or, q, q, u)
-    let also = a.jump()
-    let nothing = a.here()
-    a.aim(small, nothing)
-    a.mov(q, u)
-    let to_end = a.jump()
+    for i in rare { a.long_at(false, a.pool(i), state, VU_SPARE + i * 8) }
+    let worked_out = a.jump()
+    a.aim(worked_out, found)
     let is_root = a.here()
     a.aim(root, is_root)
+    for i in rare { a.long_at(true, a.pool(i), state, VU_SPARE + i * 8) }
     a.vu_root_part(state)
-    let end = a.here()
-    for from in [zero, done, also, to_end] { a.aim(from, end) }
-    a.word_at(true, q, state, VU_Q_NEW)
-    a.word_at(true, t2, state, VU_Q_FLAGS)
-    a.mov(t1, state)
-    a.vu_lend(false, t1)
-    a.back()
+    for i in rare { a.long_at(false, a.pool(i), state, VU_SPARE + i * 8) }
+    let with_root = a.jump()
+    a.aim(with_root, end)
 }
 
 /// The part of the routine for roots: `f_root`. Leaves the result where the quotient would be, and the

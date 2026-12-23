@@ -7,8 +7,16 @@ pub shareable extern service Window {
     fn run(path: std.ffi.CStr, without_focus: i32) = "bcsx2_app_run"
     fn closing() -> i32 = "bcsx2_app_closing"
     fn disc(@ptr mut to: [u8], most: u64) -> u64 = "bcsx2_app_disc"
+    /// Whether the graphics card should draw, as the menu says now.
+    fn by_card() -> i32 = "bcsx2_app_by_card"
+    /// Sets that: 1 or 0, or -1 when no card can draw.
+    fn set_card(on: i32) = "bcsx2_app_set_card"
+    /// Begins without sound. The menu can turn it on.
+    fn mute() = "bcsx2_app_mute"
     fn end() = "bcsx2_app_end"
     fn show(@ptr rgba: [u8], w: u32, h: u32) = "bcsx2_app_show"
+    /// The same for a picture that `commands`, a command buffer of Metal, will have written to `at`.
+    fn show_after(commands: u64, at: u64, w: u32, h: u32, row: u32) = "bcsx2_app_show_after"
     fn sound(@ptr samples: [u8], frames: u64) -> u64 = "bcsx2_app_sound"
     fn silent() -> u64 = "bcsx2_app_silent"
     fn missed() -> u64 = "bcsx2_app_missed"
@@ -50,12 +58,40 @@ pub fn Machine.show(mut m: Machine, mut s: Show) needs { std.Unsafe, Host, Windo
     m.spu_catch_up()
     let waiting = Window.sound(m.iop.spu.out, m.iop.spu.out.len() / 4)
     m.iop.spu.out.clear()
-    let p = m.gs.picture()
-    if p.w > 0 { Window.show(p.rgba, p.w, p.h) }
+    // The card puts its picture into the window by itself.
+    if !m.gs.show_by_card() {
+        // Waiting for what is still being drawn is the graphics' time, not the window's.
+        let _ = m.spend(SPENT_GS)
+        m.gs.catch_up()
+        let _ = m.spend(SPENT_SHOW)
+        let p = m.gs.picture()
+        if p.w > 0 { Window.show(p.rgba, p.w, p.h) }
+    }
     s.pictures += 1
     // The sound card's clock isn't ours. A picture is a little longer or shorter to stay beside it.
     s.due += if waiting > SOUND_HIGH { PICTURE_NS + PICTURE_NS / 400 } else if waiting < SOUND_LOW { PICTURE_NS - PICTURE_NS / 400 } else { PICTURE_NS }
     let _ = m.spend(was)
+}
+
+/// Changes who draws when the menu says so: the workers of `team`, or the card behind `card`. Between
+/// two pictures nothing is lost, since both draw into the same memory.
+pub fn Machine.follow_menu(mut m: Machine, team: u64, hands: u32, card: u64, memory: u64) needs { std.Unsafe, std.sys.Stdio, Host, Window } {
+    let wanted = Window.by_card() != 0
+    if wanted == m.gs.card { return }
+    if !wanted {
+        m.gs.dismiss()
+        m.gs.hire(team, hands)
+        return
+    }
+    // Opening the card takes a while, and the game goes on until then.
+    let state = if memory == 0 { 2 } else { card_state(card) }
+    if state == 1 {
+        m.gs.dismiss()
+        m.gs.hire_card(card, memory)
+    } else if state == 2 {
+        std.sys.Stdio.eprintln("bcsx2: no graphics card can draw this, so the processor does. ${reason(memory)}")
+        Window.set_card(-1)
+    }
 }
 
 /// Waits for the time of the next picture, then takes the buttons as they are now.
