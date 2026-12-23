@@ -434,32 +434,39 @@ pub fn aimed(old: u32, from: u32, to: u32) -> u32 {
     if (old >> 24) == 0x54 { (old & 0xff00001f) | ((steps & 0x7ffff) << 5) } else { (old & 0xfc000000) | (steps & 0x3ffffff) }
 }
 
-/// Entry and end of every visit: `u64 enter(cpu, memory, left, code)` keeps the caller's registers,
-/// sets ours and goes to `code`. Whatever jumps to the end returns t0.
+/// Entry and end of every visit: `u64 enter(state, memory, left, code)` keeps the caller's registers
+/// and float setting, sets ours and goes to `code`. `state` arrives in the register for the console's
+/// registers and may be any block of state. Whatever jumps to the end returns t0.
 pub fn Asm.visit(mut a: Asm) -> u32 {
     if a.arm {
-        // stp x29,x30,[sp,#-96]! and x19 to x28
-        for x in [0xa9ba7bfdu32, 0xa90153f3u32, 0xa9025bf5u32, 0xa90363f7u32, 0xa9046bf9u32, 0xa90573fbu32] { a.i(x) }
+        // stp x29,x30,[sp,#-112]! and x19 to x28
+        for x in [0xa9b97bfdu32, 0xa90153f3u32, 0xa9025bf5u32, 0xa90363f7u32, 0xa9046bf9u32, 0xa90573fbu32] { a.i(x) }
         a.mov(28, 0)
         a.mov(26, 1)
         a.mov(27, 2)
-        a.floats_on()
+        // The old float setting to [sp,#96]. Then: round toward zero and take tiny numbers as zero.
+        a.i(0xd53b4410)
+        a.i(0xf90033f0)
+        a.imm(16, 0x1c00000)
+        a.i(0xd51b4410)
         a.jump_to_register(3)
         let end = a.here()
         a.mov(0, 16)
-        a.floats_off()
-        for x in [0xa94573fbu32, 0xa9446bf9u32, 0xa94363f7u32, 0xa9425bf5u32, 0xa94153f3u32, 0xa8c67bfdu32, 0xd65f03c0u32] { a.i(x) }
+        a.i(0xf94033f1)
+        a.i(0xd51b4411)
+        for x in [0xa94573fbu32, 0xa9446bf9u32, 0xa94363f7u32, 0xa9425bf5u32, 0xa94153f3u32, 0xa8c77bfdu32, 0xd65f03c0u32] { a.i(x) }
         return end
     }
-    // push rbx, rbp, r12 to r15; sub rsp, 8
-    for x in [0x53u32, 0x55u32, 0x41u32, 0x54u32, 0x41u32, 0x55u32, 0x41u32, 0x56u32, 0x41u32, 0x57u32, 0x48u32, 0x83u32, 0xecu32, 0x08u32] { a.b(x) }
+    // push rbx, rbp, r12 to r15; sub rsp, 24
+    for x in [0x53u32, 0x55u32, 0x41u32, 0x54u32, 0x41u32, 0x55u32, 0x41u32, 0x56u32, 0x41u32, 0x57u32, 0x48u32, 0x83u32, 0xecu32, 0x18u32] { a.b(x) }
     a.mov(5, 7)
     a.mov(15, 6)
     a.mov(14, 2)
-    a.floats_on()
+    // stmxcsr [rsp + 8]; mov dword [rsp + 12], 0xffc0; ldmxcsr [rsp + 12]
+    for x in [0x0fu32, 0xaeu32, 0x5cu32, 0x24u32, 0x08u32, 0xc7u32, 0x44u32, 0x24u32, 0x0cu32, 0xc0u32, 0xffu32, 0u32, 0u32, 0x0fu32, 0xaeu32, 0x54u32, 0x24u32, 0x0cu32] { a.b(x) }
     a.jump_to_register(1)
     let end = a.here()
-    a.floats_off()
-    for x in [0x48u32, 0x83u32, 0xc4u32, 0x08u32, 0x41u32, 0x5fu32, 0x41u32, 0x5eu32, 0x41u32, 0x5du32, 0x41u32, 0x5cu32, 0x5du32, 0x5bu32, 0xc3u32] { a.b(x) }
+    // ldmxcsr [rsp + 8]; add rsp, 24; and back
+    for x in [0x0fu32, 0xaeu32, 0x54u32, 0x24u32, 0x08u32, 0x48u32, 0x83u32, 0xc4u32, 0x18u32, 0x41u32, 0x5fu32, 0x41u32, 0x5eu32, 0x41u32, 0x5du32, 0x41u32, 0x5cu32, 0x5du32, 0x5bu32, 0xc3u32] { a.b(x) }
     end
 }

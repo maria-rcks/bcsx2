@@ -5,7 +5,7 @@ const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--within MS]
                  [--disc IMAGE] [--card FILE]... [--press N:BUTTONS]...
                  [--png FILE] [--tape FILE] [--wav FILE] [FILE.elf | FILE.irx]
-           bcsx2 play [--png DIR] [--field N] [--sums] [--times N] TAPE
+           bcsx2 play [--png DIR] [--field N] [--sums] [--simple] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
       --disc IMAGE the disc to start or to have in the drive
       --card FILE  a memory card, made if it isn't there

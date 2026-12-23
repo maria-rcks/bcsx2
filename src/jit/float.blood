@@ -488,27 +488,3 @@ fn Work.f_order(mut w: Work, d: u32, v: u32) {
 }
 fn Asm.bits_of_double(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e660000 | (s << 5) | d) } else { a.sse(0x66, 0x7e, true, s, d) } }
 fn Asm.double_of_bits(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e670000 | (s << 5) | d) } else { a.sse(0x66, 0x6e, true, d, s) } }
-
-/// Switches the host's floats to the console's way and back. Room for the old setting is in the
-/// console's registers.
-fn Asm.floats_on(mut a: Asm) {
-    if a.arm {
-        // mrs x16, fpcr; keep it; round toward zero and take tiny numbers as zero
-        a.i(0xd53b4410)
-        a.put64(16, AT_HOST_FLOATS)
-        a.imm(16, 0x1c00000)
-        a.i(0xd51b4410)
-    } else {
-        // stmxcsr; ldmxcsr of the setting behind it
-        a.xs(false, 0x0fae, 3, AT_HOST_FLOATS)
-        a.imm(0, 0xffc0)
-        a.put32(0, AT_HOST_FLOATS + 4)
-        a.xs(false, 0x0fae, 2, AT_HOST_FLOATS + 4)
-    }
-}
-fn Asm.floats_off(mut a: Asm) {
-    if a.arm {
-        a.get64(17, AT_HOST_FLOATS)
-        a.i(0xd51b4411)
-    } else { a.xs(false, 0x0fae, 2, AT_HOST_FLOATS) }
-}

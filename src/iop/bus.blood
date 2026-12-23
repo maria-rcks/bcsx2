@@ -94,12 +94,18 @@ const TURN: u64 = 256
 @overflow(wrap)
 pub fn Machine.sif_due(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop_catch_up()
+}
+
+/// Has the main loop come here when this processor next has something to do. Every catch-up ends with
+/// this, because what was planned meanwhile isn't known outside yet.
+@overflow(wrap)
+fn Machine.iop_plan_turn(mut m: Machine) {
     if m.iop.first == NEVER && m.iop_idle() { return }
     let next = if m.iop_idle() { m.iop.first } else { m.iop.now + TURN }
     if m.iop.first < next { next = m.iop.first }
     let at = next * 8
     if at <= m.cpu.cycles { at = m.cpu.cycles + 8 }
-    m.plan_at(.Iop, at)
+    if at < m.queue.due[Event.Iop.slot()] { m.plan_at(.Iop, at) }
 }
 
 @overflow(wrap)
@@ -127,6 +133,7 @@ pub fn Machine.iop_catch_up(mut m: Machine) needs { std.Unsafe, Host } {
         m.iop_interpret()
     }
     m.iop.turning = false
+    m.iop_plan_turn()
 }
 
 /// EE cycles of a line and a field, in cycles of this processor.
