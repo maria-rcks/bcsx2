@@ -1,0 +1,164 @@
+/// The link to the second processor. Until that processor is written, the far end is answered here:
+/// the calls that a program needs to start and to print.
+namespace bcsx2
+
+/// A message for the main processor: 16 words, and what goes with it.
+pub struct Message { words: [u32; 16], to: u32 = 0, data: Vec<u8> }
+
+pub struct Sif {
+    pub regs: [u32; 8] = [0; 8]
+    pub kernel_regs: [u32; 8] = [0; 8]
+    waiting: Vec<Message>
+    /// Where the main processor reads messages.
+    inbox: u32 = 0
+    /// Services that a program asked for, by number. A service's buffer comes from its place.
+    open: Vec<u32>
+    pub smflag: u32 = 0x70000
+}
+
+/// In the second processor's memory: where commands arrive, and where call data does.
+const COMMANDS: u32 = 0x1e0000
+const BUFFERS: u32 = 0x1e1000
+
+pub fn Machine.sif_reg(m: Machine, r: u32) -> u32 {
+    match r { 0xf230 => m.sif.smflag, _ => m.sif.regs[((r >> 4) & 7).to_u64()] }
+}
+pub fn Machine.sif_set_reg(mut m: Machine, r: u32, x: u32) {
+    match r {
+        0xf230 => m.sif.smflag &= ~x
+        0xf220 => m.sif.regs[2] |= x
+        _ => m.sif.regs[((r >> 4) & 7).to_u64()] = x
+    }
+}
+pub fn Machine.sif_kernel_reg(m: Machine, which: u32) -> u32 {
+    match which {
+        1 => m.sif.regs[0]
+        2 => COMMANDS
+        3 => m.sif.regs[2]
+        4 => m.sif.smflag
+        _ => if (which >> 31) != 0 { m.sif.kernel_regs[(which & 7).to_u64()] } else { 0 }
+    }
+}
+pub fn Machine.sif_set_kernel_reg(mut m: Machine, which: u32, x: u32) -> u32 {
+    match which {
+        1 => m.sif.regs[0] = x
+        3 => m.sif.regs[2] |= x
+        4 => m.sif.smflag &= ~x
+        _ => if (which >> 31) != 0 { m.sif.kernel_regs[(which & 7).to_u64()] = x }
+    }
+    0
+}
+
+/// `count` transfers to the second processor: from, to, size, attributes.
+@overflow(wrap)
+pub fn Machine.sif_set_dma(mut m: Machine, list: u32, count: u32) needs { std.Unsafe, Host } {
+    for i in 0u32..count {
+        let from = m.mem.word(list + i * 16) & 0x1ffffff
+        let to = m.mem.word(list + i * 16 + 4) & 0x1fffff
+        let size = (m.mem.word(list + i * 16 + 8) + 15) & 0x1ffff0
+        if from.to_u64() + size.to_u64() > RAM_SIZE || to.to_u64() + size.to_u64() > IOP_RAM_SIZE { continue }
+        let _ = Host.copy(m.mem.iop + to.to_u64(), m.mem.ram + from.to_u64(), size.to_u64())
+        if to == COMMANDS { m.sif_command() }
+    }
+    m.answer(1)
+}
+
+/// A transfer that the program started at the DMA channel itself.
+pub fn Machine.sif_from_ee(mut m: Machine, from: u32, n: u32) {
+    let _ = from
+    let _ = n
+    m.miss("sif.channel6")
+}
+
+fn Machine.send(mut m: Machine, move x: Message) {
+    m.sif.waiting.push(move x)
+    m.sif_ready()
+}
+/// The main processor can take a message now, or a message is there: deliver soon.
+pub fn Machine.sif_ready(mut m: Machine) {
+    if !m.sif.waiting.is_empty() && !m.planned(.Iop) { m.plan(.Iop, 3000) }
+}
+
+@overflow(wrap)
+pub fn Machine.sif_due(mut m: Machine) needs { std.Unsafe, Host } {
+    m.sif.smflag |= 0x70000
+    if m.sif.waiting.is_empty() || (m.dmac.ch[SIF0].chcr & 0x100) == 0 || m.sif.inbox == 0 { return }
+    m.sif.waiting.reverse()
+    let next = (try m.sif.waiting.pop()).ok()
+    m.sif.waiting.reverse()
+    let .Some(x) = next else { return }
+    if x.data.len() > 0 { let _ = Host.copy_in(m.mem.ram + (x.to & 0x1ffffff).to_u64(), x.data, x.data.len()) }
+    for i in 0u32..16u32 { m.mem.set_word(m.sif.inbox + i * 4, x.words[i.to_u64()]) }
+    m.dma_done(SIF0)
+}
+
+@overflow(wrap)
+fn Machine.sif_command(mut m: Machine) needs { std.Unsafe, Host } {
+    let w: [u32; 16] = [0; 16]
+    for i in 0u32..16u32 { w[i.to_u64()] = m.mem.word(0x1c000000 + COMMANDS + i * 4) }
+    if m.trace { m.note("message ${hex(w[2])} (${hex(w[3])}, ${hex(w[4])}, ${hex(w[8])}, ${hex(w[13])})") }
+    match w[2] {
+        0x80000000 => m.sif.inbox = w[4] & 0x1ffffff
+        0x80000002 => {
+            if w[3] == 0 { m.sif.inbox = w[4] & 0x1ffffff } else {
+                // Tell it that calls are possible: set its register 0 to 1.
+                let r: [u32; 16] = [0; 16]
+                r[0] = 24
+                r[2] = 0x80000001
+                r[5] = 1
+                m.send(Message { words: r, data: [] })
+            }
+        }
+        0x80000001 => {}
+        0x80000003 => m.plan(.Iop, 300000)
+        0x80000009 => {
+            let r = reply(w, 0x80000009)
+            let place = m.sif.place_of(w[8])
+            if place == m.sif.open.len() { m.sif.open.push(w[8]) }
+            r[9] = place.to_u32() + 1
+            r[10] = BUFFERS + place.to_u32() * 0x1000
+            r[11] = r[10]
+            m.send(Message { words: r, data: [] })
+        }
+        0x8000000a => {
+            let service = m.sif.open.get_cloned((w[13] - 1).to_u64()) ?? 0
+            let at = 0x1c000000 + BUFFERS + (w[13] - 1) * 0x1000
+            let result = m.sif_call(service, w[8], at)
+            let data: Vec<u8> = []
+            for i in 0u32..w[11] { data.push(if i < 4 { (result >> (i * 8)).to_u8() } else { 0 }) }
+            m.send(Message { words: reply(w, 0x8000000a), to: w[10], data: move data })
+        }
+        _ => m.miss("sif.command ${hex(w[2])}")
+    }
+}
+
+fn Sif.place_of(s: Sif, service: u32) -> u64 { s.open.find_index({ x => x == service }) ?? s.open.len() }
+
+/// The end of a call: the same names that the call came with.
+fn reply(w: [u32; 16], of: u32) -> [u32; 16] {
+    let r: [u32; 16] = [0; 16]
+    r[0] = 64
+    r[2] = 0x80000008
+    r[4] = w[4]
+    r[5] = w[5]
+    r[6] = w[6]
+    r[7] = w[7]
+    r[8] = of
+    r
+}
+
+@overflow(wrap)
+fn Machine.sif_call(mut m: Machine, service: u32, number: u32, at: u32) -> u32 needs { std.Unsafe } {
+    if service == 0x80000001 && number == 3 {
+        // write(fd, from, size, ...): the text still lies in the main processor's memory.
+        let fd = m.mem.word(at)
+        let from = m.mem.word(at + 4) & 0x1ffffff
+        let size = m.mem.word(at + 8)
+        if fd == 1 || fd == 2 {
+            for i in 0u32..size { m.out.push_byte(m.mem.byte(from + i)) }
+            return size
+        }
+    }
+    m.miss("iop.call ${hex(service)} $number")
+    0
+}

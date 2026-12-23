@@ -1,0 +1,136 @@
+/// The whole console, and the loop that runs it.
+namespace bcsx2
+
+/// Something that will happen at a time that is already known. `Machine.happen` says what each does.
+@derive(Copy, Eq) pub enum Event { VblankOn, VblankOff, Timer, Dma, Iop, Alarm }
+const EVENTS: u64 = 6
+pub const NEVER: u64 = 0xffffffffffffffff
+
+/// The next time of each kind of event, in EE cycles.
+pub struct Queue { pub due: [u64; 6] = [NEVER; 6], pub first: u64 = NEVER }
+
+fn Event.slot(e: Event) -> u64 {
+    match e { .VblankOn => 0, .VblankOff => 1, .Timer => 2, .Dma => 3, .Iop => 4, .Alarm => 5 }
+}
+const KINDS: [Event; 6] = [Event.VblankOn, Event.VblankOff, Event.Timer, Event.Dma, Event.Iop, Event.Alarm]
+
+fn Queue.settle(mut q: Queue) {
+    let first = NEVER
+    for i in 0..EVENTS { if q.due[i] < first { first = q.due[i] } }
+    q.first = first
+}
+
+pub struct Machine {
+    pub cpu: Cpu = Cpu {}
+    pub mem: Mem
+    pub queue: Queue = Queue {}
+    /// The interpreter runs until here. Whatever needs the main loop sooner lowers it.
+    pub limit: u64 = 0
+    pub io: Vec<u32>
+    pub intc_stat: u32 = 0
+    pub intc_mask: u32 = 0
+    pub timers: Timers = Timers {}
+    pub dmac: Dmac = Dmac {}
+    pub gs: GsPort = GsPort {}
+    pub kernel: Kernel
+    pub sif: Sif
+    pub frames: u64 = 0
+    pub stopped: bool = false
+    pub exit_code: u32 = 0
+    /// What the program used that isn't there yet, and how often. Only names, never its data.
+    pub missing: Map<str, u64>
+    /// Write down every kernel call, message and interrupt.
+    pub trace: bool = false
+    pub traced: std.bytes.Bytes
+    /// What the program printed.
+    pub out: std.bytes.Bytes
+}
+
+pub fn Machine.new(mem: Mem) -> Machine {
+    let io: Vec<u32> = []
+    for _i in 0..16384 { io.push(0) }
+    Machine {
+        mem, io: move io, kernel: Kernel.new(), sif: Sif { waiting: [], open: [] },
+        missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Machine.miss(mut m: Machine, what: str) {
+    let n = m.missing.get(what) ?? 0
+    m.missing.insert(what.clone(), n + 1)
+}
+
+pub fn Machine.note(mut m: Machine, what: str) {
+    if !m.trace { return }
+    m.traced.push_str("${m.cpu.cycles} thread ${m.kernel.current}: $what\n")
+}
+
+/// Lets `e` happen `cycles` from now, in place of any earlier plan for it.
+@overflow(wrap)
+pub fn Machine.plan(mut m: Machine, e: Event, cycles: u64) { m.plan_at(e, m.cpu.cycles + cycles) }
+pub fn Machine.plan_at(mut m: Machine, e: Event, at: u64) {
+    m.queue.due[e.slot()] = at
+    m.queue.settle()
+    if m.queue.first < m.limit { m.limit = m.queue.first }
+}
+pub fn Machine.planned(m: Machine, e: Event) -> bool { m.queue.due[e.slot()] != NEVER }
+
+/// Returns to the main loop after this instruction, to look at interrupts and events.
+@inline pub fn Machine.look(mut m: Machine) { m.limit = 0 }
+
+/// EE cycles in one line of the picture and in a field of 262.5 lines (NTSC).
+pub const LINE: u64 = 18743
+const FIELD: u64 = 4920038
+const SHOWN: u64 = LINE * 240
+
+fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
+    match e {
+        .VblankOn => {
+            m.frames += 1
+            m.gs.field(m.frames)
+            m.kernel_vblank()
+            m.raise(2)
+            m.plan(.VblankOff, FIELD - SHOWN)
+            m.plan(.VblankOn, FIELD)
+        }
+        .VblankOff => m.raise(3)
+        .Timer => m.timers_due()
+        .Dma => m.dma_due()
+        .Iop => m.sif_due()
+        .Alarm => m.alarms_due()
+    }
+}
+
+/// Runs until the program ends or `cycles` have passed.
+@overflow(wrap)
+pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host } {
+    let end = m.cpu.cycles + cycles
+    if !m.planned(.VblankOn) { m.plan(.VblankOn, SHOWN) }
+    while !m.stopped && m.cpu.cycles < end {
+        while m.queue.first <= m.cpu.cycles {
+            for e in KINDS {
+                let at = m.queue.due[e.slot()]
+                if at <= m.cpu.cycles {
+                    m.queue.due[e.slot()] = NEVER
+                    m.queue.settle()
+                    m.happen(e)
+                }
+            }
+        }
+        m.interrupts()
+        let until = if m.queue.first < end { m.queue.first } else { end }
+        if m.kernel.idle() {
+            // Every thread waits, so nothing happens before the next event.
+            if m.cpu.cycles < until { m.cpu.cycles = until }
+            continue
+        }
+        m.limit = until
+        m.interpret()
+    }
+}
+
+/// Raises interrupt `cause` of the interrupt controller.
+pub fn Machine.raise(mut m: Machine, cause: u32) {
+    m.intc_stat |= 1u32 << cause
+    m.look()
+}

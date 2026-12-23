@@ -1,0 +1,82 @@
+/// The main processor's registers, laid out so that machine code can use them too.
+namespace bcsx2
+
+@repr(C)
+pub struct Cpu {
+    /// Register `i` is the pair at `2 * i`: low half, high half.
+    pub gpr: [u64; 64] = [0; 64]
+    pub lo: [u64; 2] = [0; 2]
+    pub hi: [u64; 2] = [0; 2]
+    pub cycles: u64 = 0
+    pub fpr: [u32; 32] = [0; 32]
+    pub acc: u32 = 0
+    pub fcr31: u32 = 0x01000001
+    /// Bytes that QFSRV shifts by.
+    pub sa: u32 = 0
+    /// The instruction to run now, and the one after it: a branch changes only the second.
+    pub pc: u32 = 0
+    pub next: u32 = 4
+    pub cop0: [u32; 32] = [0; 32]
+}
+
+@inline pub fn Cpu.r(c: Cpu, i: u32) -> u64 { c.gpr[((i & 31) * 2).to_u64()] }
+@inline pub fn Cpu.w(c: Cpu, i: u32) -> u32 { c.gpr[((i & 31) * 2).to_u64()].to_u32() }
+@inline pub fn Cpu.q(c: Cpu, i: u32) -> Q {
+    let at = ((i & 31) * 2).to_u64()
+    Q { lo: c.gpr[at], hi: c.gpr[at + 1] }
+}
+@inline pub fn Cpu.set(mut c: Cpu, i: u32, x: u64) {
+    if (i & 31) != 0 { c.gpr[((i & 31) * 2).to_u64()] = x }
+}
+@inline pub fn Cpu.set_q(mut c: Cpu, i: u32, x: Q) {
+    if (i & 31) != 0 {
+        let at = ((i & 31) * 2).to_u64()
+        c.gpr[at] = x.lo
+        c.gpr[at + 1] = x.hi
+    }
+}
+@inline pub fn Cpu.lo_q(c: Cpu) -> Q { Q { lo: c.lo[0], hi: c.lo[1] } }
+@inline pub fn Cpu.hi_q(c: Cpu) -> Q { Q { lo: c.hi[0], hi: c.hi[1] } }
+@inline pub fn Cpu.set_lo(mut c: Cpu, q: Q) {
+    c.lo[0] = q.lo
+    c.lo[1] = q.hi
+}
+@inline pub fn Cpu.set_hi(mut c: Cpu, q: Q) {
+    c.hi[0] = q.lo
+    c.hi[1] = q.hi
+}
+@inline pub fn Cpu.f(c: Cpu, i: u32) -> u32 { c.fpr[(i & 31).to_u64()] }
+@inline pub fn Cpu.set_f(mut c: Cpu, i: u32, x: u32) { c.fpr[(i & 31).to_u64()] = x }
+
+/// Continues at `address`, with no branch pending.
+@overflow(wrap)
+pub fn Cpu.jump(mut c: Cpu, address: u32) {
+    c.pc = address
+    c.next = address + 4
+}
+
+/// MULT and DIV in their lower (`k` 0) and upper (`k` 1) pair of result registers.
+@overflow(wrap)
+pub fn Cpu.multiply(mut c: Cpu, k: u64, rd: u32, a: u32, b: u32, signed: bool, add: bool) {
+    let p = if signed { (a.to_i32().to_i64() * b.to_i32().to_i64()).to_u64() } else { a.to_u64() * b.to_u64() }
+    if add { p += dw(c.lo[k & 1].to_u32(), c.hi[k & 1].to_u32()) }
+    c.lo[k & 1] = sx(p.to_u32())
+    c.hi[k & 1] = sx((p >> 32).to_u32())
+    c.set(rd, c.lo[k & 1])
+}
+
+/// Quotient and remainder. Dividing by zero has a result too.
+@overflow(wrap)
+pub fn divide(a: u32, b: u32, signed: bool) -> (u32, u32) {
+    if b == 0 { return (if signed && (a >> 31) != 0 { 1u32 } else { 0xffffffffu32 }, a) }
+    if !signed { return (a / b, a % b) }
+    if a == 0x80000000 && b == 0xffffffff { return (a, 0u32) }
+    ((a.to_i32() / b.to_i32()).to_u32(), (a.to_i32() % b.to_i32()).to_u32())
+}
+
+@overflow(wrap)
+pub fn Cpu.divide_into(mut c: Cpu, k: u64, a: u32, b: u32, signed: bool) {
+    let (quotient, rest) = divide(a, b, signed)
+    c.lo[k & 1] = sx(quotient)
+    c.hi[k & 1] = sx(rest)
+}

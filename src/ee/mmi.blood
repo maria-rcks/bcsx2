@@ -1,0 +1,335 @@
+/// The 128-bit whole-number instructions.
+namespace bcsx2
+
+@inline fn all_w(yes: bool) -> u32 { if yes { 0xffffffff } else { 0 } }
+@inline fn all_h(yes: bool) -> u16 { if yes { 0xffff } else { 0 } }
+@inline fn all_b(yes: bool) -> u8 { if yes { 0xff } else { 0 } }
+@inline fn i16_of(x: u16) -> i32 { x.to_i16().to_i32() }
+@inline fn i8_of(x: u8) -> i32 { x.to_i8().to_i32() }
+@inline fn i64_of(x: u32) -> i64 { x.to_i32().to_i64() }
+
+/// Runs an MMI instruction. False when there is no such instruction.
+@overflow(wrap)
+pub fn Cpu.mmi(mut c: Cpu, op: u32) -> bool {
+    let rs = (op >> 21) & 31
+    let rt = (op >> 16) & 31
+    let rd = (op >> 11) & 31
+    let sa = (op >> 6) & 31
+    let s = c.q(rs)
+    let t = c.q(rt)
+    match op & 63 {
+        0x00 => c.multiply(0, rd, s.lo.to_u32(), t.lo.to_u32(), true, true)
+        0x01 => c.multiply(0, rd, s.lo.to_u32(), t.lo.to_u32(), false, true)
+        0x20 => c.multiply(1, rd, s.lo.to_u32(), t.lo.to_u32(), true, true)
+        0x21 => c.multiply(1, rd, s.lo.to_u32(), t.lo.to_u32(), false, true)
+        0x18 => c.multiply(1, rd, s.lo.to_u32(), t.lo.to_u32(), true, false)
+        0x19 => c.multiply(1, rd, s.lo.to_u32(), t.lo.to_u32(), false, false)
+        0x1a => c.divide_into(1, s.lo.to_u32(), t.lo.to_u32(), true)
+        0x1b => c.divide_into(1, s.lo.to_u32(), t.lo.to_u32(), false)
+        0x10 => c.set(rd, c.hi[1])
+        0x11 => c.hi[1] = s.lo
+        0x12 => c.set(rd, c.lo[1])
+        0x13 => c.lo[1] = s.lo
+        0x04 => c.set(rd, dw(same_as_sign(s.w(0)), same_as_sign(s.w(1))))
+        0x30 => return c.pmfhl(rd, sa)
+        0x31 => {
+            if sa != 0 { return false }
+            let lo = c.lo_q()
+            let hi = c.hi_q()
+            c.set_lo(qw(s.w(0), lo.w(1), s.w(2), lo.w(3)))
+            c.set_hi(qw(s.w(1), hi.w(1), s.w(3), hi.w(3)))
+        }
+        0x34 => c.set_q(rd, each_h(t, t) { x, _ => (x.to_u32() << (sa & 15)).to_u16() })
+        0x36 => c.set_q(rd, each_h(t, t) { x, _ => x >> (sa & 15).to_u16() })
+        0x37 => c.set_q(rd, each_h(t, t) { x, _ => (i16_of(x) >> (sa & 15).to_i32()).to_u16() })
+        0x3c => c.set_q(rd, each_w(t, t) { x, _ => x << sa })
+        0x3e => c.set_q(rd, each_w(t, t) { x, _ => x >> sa })
+        0x3f => c.set_q(rd, each_w(t, t) { x, _ => (x.to_i32() >> sa.to_i32()).to_u32() })
+        0x08 => return c.mmi0(sa, rd, s, t)
+        0x28 => return c.mmi1(sa, rd, s, t)
+        0x09 => return c.mmi2(sa, rd, s, t)
+        0x29 => return c.mmi3(sa, rd, s, t)
+        _ => return false
+    }
+    true
+}
+
+/// How many bits after the first are equal to it.
+fn same_as_sign(x: u32) -> u32 { (if (x >> 31) != 0 { ~x } else { x }).leading_zeros() - 1 }
+
+fn Cpu.pmfhl(mut c: Cpu, rd: u32, how: u32) -> bool {
+    let lo = c.lo_q()
+    let hi = c.hi_q()
+    match how {
+        0 => c.set_q(rd, qw(lo.w(0), hi.w(0), lo.w(2), hi.w(2)))
+        1 => c.set_q(rd, qw(lo.w(1), hi.w(1), lo.w(3), hi.w(3)))
+        2 => c.set_q(rd, Q { lo: sx(sat32(dw(lo.w(0), hi.w(0)).to_i64())), hi: sx(sat32(dw(lo.w(2), hi.w(2)).to_i64())) })
+        3 => c.set_q(rd, qh(lo.h(0), lo.h(2), hi.h(0), hi.h(2), lo.h(4), lo.h(6), hi.h(4), hi.h(6)))
+        4 => c.set_q(rd, qh(sat16(lo.w(0).to_i32()), sat16(lo.w(1).to_i32()), sat16(hi.w(0).to_i32()), sat16(hi.w(1).to_i32()),
+            sat16(lo.w(2).to_i32()), sat16(lo.w(3).to_i32()), sat16(hi.w(2).to_i32()), sat16(hi.w(3).to_i32())))
+        _ => return false
+    }
+    true
+}
+
+@overflow(wrap)
+fn Cpu.mmi0(mut c: Cpu, which: u32, rd: u32, s: Q, t: Q) -> bool {
+    let out: Q = match which {
+        0x00 => each_w(s, t) { x, y => x.wrapping_add(y) }
+        0x01 => each_w(s, t) { x, y => x.wrapping_sub(y) }
+        0x02 => each_w(s, t) { x, y => all_w(x.to_i32() > y.to_i32()) }
+        0x03 => each_w(s, t) { x, y => if x.to_i32() > y.to_i32() { x } else { y } }
+        0x04 => each_h(s, t) { x, y => x.wrapping_add(y) }
+        0x05 => each_h(s, t) { x, y => x.wrapping_sub(y) }
+        0x06 => each_h(s, t) { x, y => all_h(x.to_i16() > y.to_i16()) }
+        0x07 => each_h(s, t) { x, y => if x.to_i16() > y.to_i16() { x } else { y } }
+        0x08 => each_b(s, t) { x, y => x.wrapping_add(y) }
+        0x09 => each_b(s, t) { x, y => x.wrapping_sub(y) }
+        0x0a => each_b(s, t) { x, y => all_b(x.to_i8() > y.to_i8()) }
+        0x10 => each_w(s, t) { x, y => sat32(i64_of(x) + i64_of(y)) }
+        0x11 => each_w(s, t) { x, y => sat32(i64_of(x) - i64_of(y)) }
+        0x12 => qw(t.w(0), s.w(0), t.w(1), s.w(1))
+        0x13 => qw(t.w(0), t.w(2), s.w(0), s.w(2))
+        0x14 => each_h(s, t) { x, y => sat16(i16_of(x) + i16_of(y)) }
+        0x15 => each_h(s, t) { x, y => sat16(i16_of(x) - i16_of(y)) }
+        0x16 => qh(t.h(0), s.h(0), t.h(1), s.h(1), t.h(2), s.h(2), t.h(3), s.h(3))
+        0x17 => qh(t.h(0), t.h(2), t.h(4), t.h(6), s.h(0), s.h(2), s.h(4), s.h(6))
+        0x18 => each_b(s, t) { x, y => sat8(i8_of(x) + i8_of(y)) }
+        0x19 => each_b(s, t) { x, y => sat8(i8_of(x) - i8_of(y)) }
+        0x1a => Q { lo: weave(t.lo.to_u32(), s.lo.to_u32()), hi: weave((t.lo >> 32).to_u32(), (s.lo >> 32).to_u32()) }
+        0x1b => Q { lo: even_bytes(t), hi: even_bytes(s) }
+        0x1e => each_w(t, t) { x, _ => ((x & 0x1f) << 3) | ((x & 0x3e0) << 6) | ((x & 0x7c00) << 9) | ((x & 0x8000) << 16) }
+        0x1f => each_w(t, t) { x, _ => ((x >> 3) & 0x1f) | ((x >> 6) & 0x3e0) | ((x >> 9) & 0x7c00) | ((x >> 16) & 0x8000) }
+        _ => return false
+    }
+    c.set_q(rd, out)
+    true
+}
+
+/// The four bytes of `a` and `b` in turn, `a` first.
+@overflow(wrap)
+fn weave(a: u32, b: u32) -> u64 {
+    let out: u64 = 0
+    for i in 0u32..4u32 {
+        out |= ((a >> (i * 8)) & 0xff).to_u64() << (i * 16)
+        out |= ((b >> (i * 8)) & 0xff).to_u64() << (i * 16 + 8)
+    }
+    out
+}
+@overflow(wrap)
+fn even_bytes(q: Q) -> u64 {
+    let out: u64 = 0
+    for i in 0u32..8u32 { out |= q.b(i * 2).to_u64() << (i * 8) }
+    out
+}
+
+@overflow(wrap)
+fn Cpu.mmi1(mut c: Cpu, which: u32, rd: u32, s: Q, t: Q) -> bool {
+    let out: Q = match which {
+        0x01 => each_w(t, t) { x, _ => if x == 0x80000000 { 0x7fffffff } else if (x >> 31) != 0 { 0u32.wrapping_sub(x) } else { x } }
+        0x02 => each_w(s, t) { x, y => all_w(x == y) }
+        0x03 => each_w(s, t) { x, y => if x.to_i32() < y.to_i32() { x } else { y } }
+        0x04 => {
+            let less = each_h(s, t) { x, y => x.wrapping_sub(y) }
+            let more = each_h(s, t) { x, y => x.wrapping_add(y) }
+            Q { lo: less.lo, hi: more.hi }
+        }
+        0x05 => each_h(t, t) { x, _ => if x == 0x8000 { 0x7fff } else if (x >> 15) != 0 { 0u16.wrapping_sub(x) } else { x } }
+        0x06 => each_h(s, t) { x, y => all_h(x == y) }
+        0x07 => each_h(s, t) { x, y => if x.to_i16() < y.to_i16() { x } else { y } }
+        0x0a => each_b(s, t) { x, y => all_b(x == y) }
+        0x10 => each_w(s, t) { x, y => if x.wrapping_add(y) < x { 0xffffffff } else { x.wrapping_add(y) } }
+        0x11 => each_w(s, t) { x, y => if x < y { 0 } else { x.wrapping_sub(y) } }
+        0x12 => qw(t.w(2), s.w(2), t.w(3), s.w(3))
+        0x14 => each_h(s, t) { x, y => if x.wrapping_add(y) < x { 0xffff } else { x.wrapping_add(y) } }
+        0x15 => each_h(s, t) { x, y => if x < y { 0 } else { x.wrapping_sub(y) } }
+        0x16 => qh(t.h(4), s.h(4), t.h(5), s.h(5), t.h(6), s.h(6), t.h(7), s.h(7))
+        0x18 => each_b(s, t) { x, y => if x.wrapping_add(y) < x { 0xff } else { x.wrapping_add(y) } }
+        0x19 => each_b(s, t) { x, y => if x < y { 0 } else { x.wrapping_sub(y) } }
+        0x1a => Q { lo: weave(t.hi.to_u32(), s.hi.to_u32()), hi: weave((t.hi >> 32).to_u32(), (s.hi >> 32).to_u32()) }
+        0x1b => funnel(s, t, c.sa)
+        _ => return false
+    }
+    c.set_q(rd, out)
+    true
+}
+
+/// `s` above `t`, moved down by `bytes`.
+@overflow(wrap)
+fn funnel(s: Q, t: Q, bytes: u32) -> Q {
+    let by = (bytes & 7) * 8
+    let parts: [u64; 4] = [t.lo, t.hi, s.lo, s.hi]
+    let first = ((bytes >> 3) & 1).to_u64()
+    if by == 0 { return Q { lo: parts[first], hi: parts[first + 1] } }
+    Q {
+        lo: (parts[first] >> by) | (parts[first + 1] << (64 - by)),
+        hi: (parts[first + 1] >> by) | (parts[first + 2] << (64 - by)),
+    }
+}
+
+/// Multiplies words 0 and 2, adds or subtracts them from HI:LO, and keeps the result there.
+@overflow(wrap)
+fn Cpu.wide_product(mut c: Cpu, rd: u32, s: Q, t: Q, signed: bool, sum: i64) {
+    let out: [u64; 2] = [0; 2]
+    for k in 0u64..2u64 {
+        let i = (k * 2).to_u32()
+        let p = if signed { (i64_of(s.w(i)) * i64_of(t.w(i))).to_u64() } else { s.w(i).to_u64() * t.w(i).to_u64() }
+        if sum != 0 {
+            let old = dw(c.lo[k].to_u32(), c.hi[k].to_u32())
+            p = if sum > 0 { old + p } else { old - p }
+        }
+        c.lo[k] = sx(p.to_u32())
+        c.hi[k] = sx((p >> 32).to_u32())
+        out[k] = p
+    }
+    c.set_q(rd, Q { lo: out[0], hi: out[1] })
+}
+
+@overflow(wrap)
+fn Cpu.divide_words(mut c: Cpu, s: Q, t: Q, signed: bool) {
+    c.divide_into(0, s.w(0), t.w(0), signed)
+    c.divide_into(1, s.w(2), t.w(2), signed)
+}
+
+/// The eight products of halves, added to (`sum` 1), taken from (-1) or replacing (0) HI and LO.
+@overflow(wrap)
+fn Cpu.half_products(mut c: Cpu, rd: u32, s: Q, t: Q, sum: i32) {
+    let lo = c.lo_q()
+    let hi = c.hi_q()
+    let old: [u32; 8] = [lo.w(0), lo.w(1), hi.w(0), hi.w(1), lo.w(2), lo.w(3), hi.w(2), hi.w(3)]
+    let p: [u32; 8] = [0; 8]
+    for i in 0u32..8u32 {
+        let x = (i16_of(s.h(i)) * i16_of(t.h(i))).to_u32()
+        let was = old[i.to_u64()]
+        p[i.to_u64()] = if sum == 0 { x } else if sum > 0 { was + x } else { was - x }
+    }
+    c.set_lo(qw(p[0], p[1], p[4], p[5]))
+    c.set_hi(qw(p[2], p[3], p[6], p[7]))
+    c.set_q(rd, qw(p[0], p[2], p[4], p[6]))
+}
+
+/// Pairs of neighbouring products, added or subtracted.
+@overflow(wrap)
+fn Cpu.pair_products(mut c: Cpu, rd: u32, s: Q, t: Q, minus: bool) {
+    let sums: [u32; 4] = [0; 4]
+    let odd: [u32; 4] = [0; 4]
+    for i in 0u32..4u32 {
+        let a = (i16_of(s.h(i * 2)) * i16_of(t.h(i * 2))).to_u32()
+        let b = (i16_of(s.h(i * 2 + 1)) * i16_of(t.h(i * 2 + 1))).to_u32()
+        sums[i.to_u64()] = if minus { b - a } else { b + a }
+        odd[i.to_u64()] = if minus { ~a } else { b }
+    }
+    c.set_lo(qw(sums[0], odd[0], sums[2], odd[2]))
+    c.set_hi(qw(sums[1], odd[1], sums[3], odd[3]))
+    c.set_q(rd, qw(sums[0], sums[1], sums[2], sums[3]))
+}
+
+@overflow(wrap)
+fn Cpu.mmi2(mut c: Cpu, which: u32, rd: u32, s: Q, t: Q) -> bool {
+    let out: Q = match which {
+        0x00 => {
+            c.wide_product(rd, s, t, true, 1)
+            return true
+        }
+        0x04 => {
+            c.wide_product(rd, s, t, true, -1)
+            return true
+        }
+        0x0c => {
+            c.wide_product(rd, s, t, true, 0)
+            return true
+        }
+        0x0d => {
+            c.divide_words(s, t, true)
+            return true
+        }
+        0x10 => {
+            c.half_products(rd, s, t, 1)
+            return true
+        }
+        0x14 => {
+            c.half_products(rd, s, t, -1)
+            return true
+        }
+        0x1c => {
+            c.half_products(rd, s, t, 0)
+            return true
+        }
+        0x11 => {
+            c.pair_products(rd, s, t, false)
+            return true
+        }
+        0x15 => {
+            c.pair_products(rd, s, t, true)
+            return true
+        }
+        0x1d => {
+            let b = sx16(t.h(0))
+            let quotient: [u32; 4] = [0; 4]
+            let rest: [u32; 4] = [0; 4]
+            for i in 0u32..4u32 {
+                let (q, r) = divide(s.w(i), b, true)
+                quotient[i.to_u64()] = q
+                rest[i.to_u64()] = sx16(r.to_u16())
+            }
+            c.set_lo(qw(quotient[0], quotient[1], quotient[2], quotient[3]))
+            c.set_hi(qw(rest[0], rest[1], rest[2], rest[3]))
+            return true
+        }
+        0x02 => Q { lo: sx(t.w(0) << (s.w(0) & 31)), hi: sx(t.w(2) << (s.w(2) & 31)) }
+        0x03 => Q { lo: sx(t.w(0) >> (s.w(0) & 31)), hi: sx(t.w(2) >> (s.w(2) & 31)) }
+        0x08 => c.hi_q()
+        0x09 => c.lo_q()
+        0x0a => qh(t.h(0), s.h(4), t.h(1), s.h(5), t.h(2), s.h(6), t.h(3), s.h(7))
+        0x0e => Q { lo: t.lo, hi: s.lo }
+        0x12 => Q { lo: s.lo & t.lo, hi: s.hi & t.hi }
+        0x13 => Q { lo: s.lo ^ t.lo, hi: s.hi ^ t.hi }
+        0x1a => qh(t.h(2), t.h(1), t.h(0), t.h(3), t.h(6), t.h(5), t.h(4), t.h(7))
+        0x1b => qh(t.h(3), t.h(2), t.h(1), t.h(0), t.h(7), t.h(6), t.h(5), t.h(4))
+        0x1e => qw(t.w(2), t.w(1), t.w(0), t.w(3))
+        0x1f => qw(t.w(1), t.w(2), t.w(0), t.w(3))
+        _ => return false
+    }
+    c.set_q(rd, out)
+    true
+}
+
+@overflow(wrap)
+fn Cpu.mmi3(mut c: Cpu, which: u32, rd: u32, s: Q, t: Q) -> bool {
+    let out: Q = match which {
+        0x00 => {
+            c.wide_product(rd, s, t, false, 1)
+            return true
+        }
+        0x0c => {
+            c.wide_product(rd, s, t, false, 0)
+            return true
+        }
+        0x0d => {
+            c.divide_words(s, t, false)
+            return true
+        }
+        0x08 => {
+            c.set_hi(s)
+            return true
+        }
+        0x09 => {
+            c.set_lo(s)
+            return true
+        }
+        0x03 => Q {
+            lo: sx((t.w(0).to_i32() >> (s.w(0) & 31).to_i32()).to_u32()),
+            hi: sx((t.w(2).to_i32() >> (s.w(2) & 31).to_i32()).to_u32()),
+        }
+        0x0a => qh(t.h(0), s.h(0), t.h(2), s.h(2), t.h(4), s.h(4), t.h(6), s.h(6))
+        0x0e => Q { lo: s.hi, hi: t.hi }
+        0x12 => Q { lo: s.lo | t.lo, hi: s.hi | t.hi }
+        0x13 => Q { lo: ~(s.lo | t.lo), hi: ~(s.hi | t.hi) }
+        0x1a => qh(t.h(0), t.h(2), t.h(1), t.h(3), t.h(4), t.h(6), t.h(5), t.h(7))
+        0x1b => qh(t.h(0), t.h(0), t.h(0), t.h(0), t.h(4), t.h(4), t.h(4), t.h(4))
+        0x1e => qw(t.w(0), t.w(2), t.w(1), t.w(3))
+        _ => return false
+    }
+    c.set_q(rd, out)
+    true
+}

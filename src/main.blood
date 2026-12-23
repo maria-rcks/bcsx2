@@ -1,0 +1,60 @@
+/// Runs a program file for the console and passes on what it prints.
+namespace bcsx2
+
+const HELP: str = "usage: bcsx2 [--seconds N] [--log] [--trace] FILE.elf"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let seconds: u64 = 20
+    let log = false
+    let trace = false
+    let path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--seconds" && i + 1 < args.len() {
+            seconds = std.num.parse_u64(args[i + 1]) ?? 20
+            i += 1
+        } else if args[i] == "--log" { log = true } else if args[i] == "--trace" { trace = true } else { path = args[i].clone() }
+        i += 1
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    let file: Vec<u8> = std.sys.Fs.read(path) ?? []
+    provide { std.Unsafe } { provide { Host, HostLinux, HostMac } {
+        let .Some(mem) = Mem.open() else {
+            std.sys.Stdio.eprintln("bcsx2: the system gave no memory")
+            return 1
+        }
+        let m = Machine.new(mem)
+        m.trace = trace
+        let .Some(entry) = m.load_elf(file) else {
+            std.sys.Stdio.eprintln("bcsx2: $path isn't a program for this console")
+            return 1
+        }
+        m.start(entry)
+        let begun = std.perf.now_ns()
+        let fields: u64 = 0
+        while !m.stopped && fields < seconds * 60 {
+            m.run(4920038)
+            fields += 1
+            if m.traced.len() > 0 {
+                let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
+                m.traced.clear()
+            }
+            if m.out.len() > 0 {
+                let _ = std.sys.Stdio.write_out(m.out) ?? ()
+                m.out.clear()
+            }
+        }
+        let _ = std.sys.Stdio.write_out(m.out) ?? ()
+        let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
+        if log {
+            let took = std.perf.now_ns() - begun
+            std.sys.Stdio.eprintln("${m.cpu.cycles / 1000} thousand instructions and waits in ${took / 1000000} ms, at ${hex(m.cpu.pc)}")
+            for (what, n) in m.missing.entries() { std.sys.Stdio.eprintln("not there yet: $what ($n)") }
+        }
+        if m.stopped { 0 } else { 3 }
+    } }
+}

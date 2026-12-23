@@ -1,0 +1,118 @@
+/// The console's memory: one 4 GiB range of the host's addresses, with RAM at each of its mirrors.
+/// Everything here takes an address that was checked by the caller or is masked to its region, so no
+/// console program can reach anything else of the host.
+namespace bcsx2
+
+pub const RAM_SIZE: u64 = 0x2000000
+pub const PAD_SIZE: u64 = 0x4000
+pub const IOP_RAM_SIZE: u64 = 0x200000
+
+pub extern service Host {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn truncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn copy(to: u64, from: u64, len: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    fn fill(to: u64, byte: i32, len: u64) -> u64 = "memset"
+}
+
+@target(os: "linux")
+pub extern service HostLinux {
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+}
+
+@target(os: "macos")
+pub extern service HostMac {
+    fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "shm_open"
+    fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+}
+
+/// Where each part of the memory begins, in the host's addresses.
+@derive(Copy) pub struct Mem {
+    pub base: u64
+    pub ram: u64
+    pub pad: u64
+    pub iop: u64
+    pub vu: u64
+    pub vram: u64
+}
+
+/// Maps everything. `.None` when the system refuses.
+pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
+    let mac = std.os.target() is .MacOs
+    let quiet: i32 = if mac { 0x1002 } else { 0x4022 }
+    let base = Host.map(0, 0x100000000, 0, quiet, -1, 0)
+    if base == 0 || base == std.u64.MAX { return .None }
+    let fd: i32 = -1
+    if std.os.target() is .MacOs {
+        let _ = HostMac.shm_unlink(c"/bcsx2-memory")
+        fd = HostMac.shm_open(c"/bcsx2-memory", 0xa02, 0o600u32)
+        let _ = HostMac.shm_unlink(c"/bcsx2-memory")
+    } else {
+        fd = HostLinux.memfd(c"bcsx2", 0)
+    }
+    // In the file: RAM, scratchpad, IOP RAM, VU memory (64 KiB), graphics memory (4 MiB).
+    let pad_at = RAM_SIZE
+    let iop_at = pad_at + PAD_SIZE
+    let vu_at = iop_at + IOP_RAM_SIZE
+    let vram_at = vu_at + 0x10000
+    let whole = vram_at + 0x410000
+    if fd < 0 || Host.truncate(fd, whole.to_i64()) != 0 { return .None }
+    for place in [0u64, 0x20000000u64, 0x30000000u64, 0x80000000u64, 0xa0000000u64] {
+        if Host.map(base + place, RAM_SIZE, 3, 0x11, fd, 0) != base + place { return .None }
+    }
+    if Host.map(base + 0x70000000, PAD_SIZE, 3, 0x11, fd, pad_at.to_i64()) != base + 0x70000000 { return .None }
+    for place in [0x1c000000u64, 0xbc000000u64] {
+        if Host.map(base + place, IOP_RAM_SIZE, 3, 0x11, fd, iop_at.to_i64()) != base + place { return .None }
+    }
+    let rest = Host.map(0, 0x420000, 3, 1, fd, vu_at.to_i64())
+    if rest == std.u64.MAX { return .None }
+    .Some(Mem { base, ram: base, pad: base + 0x70000000, iop: base + 0x1c000000, vu: rest, vram: rest + 0x10000 })
+}
+
+@inline pub fn peek8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+@inline pub fn peek16(at: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read() }
+@inline pub fn peek32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read() }
+@inline pub fn peek64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+@inline pub fn poke8(at: u64, x: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(x) }
+@inline pub fn poke16(at: u64, x: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).write(x) }
+@inline pub fn poke32(at: u64, x: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(x) }
+@inline pub fn poke64(at: u64, x: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(x) }
+
+/// The host address of a console address in RAM, IOP RAM or the scratchpad, for an access of `size`
+/// bytes (a power of two) that is aligned to it. 0 for a device or nothing.
+@inline pub fn Mem.at(m: Mem, address: u32) -> u64 {
+    let physical = address & 0x1fffffff
+    if physical < 0x2000000 && (address >> 28) != 7 { return m.ram + physical.to_u64() }
+    if (address >> 28) == 7 { return m.pad + (address & 0x3fff).to_u64() }
+    if (physical >> 21) == 0xe0 { return m.iop + (physical & 0x1fffff).to_u64() }
+    0
+}
+
+/// Memory as the DMA controller names it: bit 31 is the scratchpad.
+@inline pub fn Mem.dma(m: Mem, address: u32) -> u64 {
+    if (address >> 31) != 0 || (address >> 28) == 7 { m.pad + (address & 0x3ff0).to_u64() } else { m.ram + (address & 0x1fffff0).to_u64() }
+}
+
+pub fn Mem.word(m: Mem, address: u32) -> u32 needs { std.Unsafe } {
+    let at = m.at(address & 0xfffffffc)
+    if at == 0 { 0 } else { peek32(at) }
+}
+pub fn Mem.set_word(m: Mem, address: u32, x: u32) needs { std.Unsafe } {
+    let at = m.at(address & 0xfffffffc)
+    if at != 0 { poke32(at, x) }
+}
+pub fn Mem.byte(m: Mem, address: u32) -> u8 needs { std.Unsafe } {
+    let at = m.at(address)
+    if at == 0 { 0 } else { peek8(at) }
+}
+
+/// Text up to its zero byte, at most `most` bytes.
+pub fn Mem.text(m: Mem, address: u32, most: u32) -> str needs { std.Unsafe } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u32..most {
+        let c = m.byte(address.wrapping_add(i))
+        if c == 0 { break }
+        out.push_byte(c)
+    }
+    std.text.from_utf8_lossy(out)
+}

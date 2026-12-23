@@ -1,0 +1,649 @@
+/// Our own kernel for the main processor, in place of the one in the BIOS. Programs ask for its
+/// functions with SYSCALL. Threads, semaphores and handlers live here and not in the console's memory.
+namespace bcsx2
+
+const RUN: u32 = 1
+const READY: u32 = 2
+const WAIT: u32 = 4
+const SUSPEND: u32 = 8
+const DORMANT: u32 = 16
+const ON_SLEEP: u32 = 1
+const ON_SEMA: u32 = 2
+
+/// Small programs in the part of memory that belongs to the kernel: they end a thread and an
+/// interrupt handler that return.
+pub const END_THREAD: u32 = 0x80000400
+const END_HANDLER: u32 = 0x80000410
+const HANDLER_STACK: u32 = 0x80007f00
+const END_HANDLER_CALL: u32 = 0x7f0
+
+pub struct Thread {
+    status: u32 = 0
+    entry: u32 = 0
+    stack: u32 = 0
+    stack_size: u32 = 0
+    gp: u32 = 0
+    first_priority: u32 = 0
+    priority: u32 = 0
+    attr: u32 = 0
+    option: u32 = 0
+    waits_on: u32 = 0
+    wait_id: u32 = 0
+    wakeups: u32 = 0
+    /// Who runs first among equals: the lower one.
+    turn: i64 = 0
+    saved: Cpu = Cpu {}
+}
+
+pub struct Sema { used: bool = false, count: i32 = 0, most: i32 = 0, first: i32 = 0, attr: u32 = 0, option: u32 = 0, waiting: Vec<u32> }
+
+@derive(Copy) pub struct Handler { id: u32, cause: u32, dma: bool, entry: u32, arg: u32, gp: u32, on: bool = true }
+@derive(Copy) pub struct Call { entry: u32, a0: u32, a1: u32, a2: u32, gp: u32 }
+@derive(Copy) pub struct Alarm { id: u32, at: u64, time: u32, entry: u32, arg: u32, gp: u32 }
+
+pub struct Kernel {
+    threads: Vec<Thread>
+    semas: Vec<Sema>
+    handlers: Vec<Handler>
+    alarms: Vec<Alarm>
+    pub current: u32 = 0
+    next_id: u32 = 1
+    turns: i64 = 0
+    /// Handlers still to run in this interrupt, last first, and the registers from before it.
+    calls: Vec<Call>
+    pub in_handler: bool = false
+    before: Cpu = Cpu {}
+    heap_end: u32 = 0
+    vsync_flag: u32 = 0
+    vsync_csr: u32 = 0
+    /// Functions of the program that replace ours, by number.
+    replaced: Map<u32, u32>
+    config: u32 = 0
+}
+
+pub fn Kernel.new() -> Kernel {
+    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], replaced: Map.new() }
+}
+
+/// No thread can run and no handler does.
+pub fn Kernel.idle(k: Kernel) -> bool { k.current == 0 && !k.in_handler }
+
+/// Writes the kernel's own little programs and makes the first thread.
+pub fn Machine.start(mut m: Machine, entry: u32) needs { std.Unsafe } {
+    // addiu v1, zero, n; syscall; nop
+    m.mem.set_word(END_THREAD, 0x24030023)
+    m.mem.set_word(END_THREAD + 4, 0x0000000c)
+    m.mem.set_word(END_HANDLER, 0x24030000 | END_HANDLER_CALL)
+    m.mem.set_word(END_HANDLER + 4, 0x0000000c)
+    m.kernel.threads.push(Thread { status: RUN, entry, stack: 0x1f00000, stack_size: 0xf0000, first_priority: 0, priority: 0 })
+    m.kernel.current = 1
+    m.cpu.cop0[12] = 0x70030c11
+    m.cpu.set(29, 0x1fefff0)
+    m.cpu.set(31, END_THREAD.to_u64())
+    m.cpu.jump(entry)
+}
+
+// ---- Threads
+
+/// Gives the processor to the first ready thread if it comes before the running one.
+fn Machine.schedule(mut m: Machine) {
+    if m.kernel.in_handler { return }
+    let best: u64 = 0
+    for i in 1..m.kernel.threads.len() {
+        if m.kernel.threads[i].status != READY { continue }
+        if best == 0 || m.kernel.threads[i].priority < m.kernel.threads[best].priority
+            || (m.kernel.threads[i].priority == m.kernel.threads[best].priority && m.kernel.threads[i].turn < m.kernel.threads[best].turn) { best = i }
+    }
+    let now = m.kernel.current.to_u64()
+    if now != 0 && m.kernel.threads[now].status == RUN {
+        if best == 0 || m.kernel.threads[best].priority >= m.kernel.threads[now].priority { return }
+        m.kernel.threads[now].status = READY
+        // It was interrupted, so it stays first among its equals.
+        m.kernel.turns += 1
+        m.kernel.threads[now].turn = -m.kernel.turns
+    }
+    if now != 0 { m.kernel.threads[now].saved = m.cpu.clone() }
+    m.kernel.current = best.to_u32()
+    if best == 0 {
+        m.look()
+        return
+    }
+    m.kernel.threads[best].status = RUN
+    let saved = m.kernel.threads[best].saved.clone()
+    m.resume(move saved)
+}
+
+/// Takes over registers that were put aside. The clock and the system registers go on.
+fn Machine.resume(mut m: Machine, move saved: Cpu) {
+    saved.cycles = m.cpu.cycles
+    saved.cop0 = m.cpu.cop0
+    m.cpu = move saved
+}
+
+fn Kernel.make_ready(mut k: Kernel, id: u64) {
+    k.turns += 1
+    k.threads[id].turn = k.turns
+    k.threads[id].status = if (k.threads[id].status & SUSPEND) != 0 { SUSPEND } else { READY }
+    k.threads[id].waits_on = 0
+    k.threads[id].wait_id = 0
+}
+
+/// The thread with this number, or 0. Number 0 means the running one where `own` allows it.
+fn Kernel.find(k: Kernel, id: u32, own: bool) -> u64 {
+    let i = if id == 0 && own { k.current } else { id }
+    if i == 0 || i.to_u64() >= k.threads.len() || k.threads[i.to_u64()].status == 0 { 0 } else { i.to_u64() }
+}
+
+const FAILED: u64 = 0xffffffffffffffff
+
+fn Machine.answer(mut m: Machine, x: u64) { m.cpu.set(2, x) }
+
+/// The answer of a waiting thread, which it finds when it goes on.
+fn Kernel.answer_to(mut k: Kernel, id: u64, x: u64) { k.threads[id].saved.set(2, x) }
+
+fn Machine.block(mut m: Machine, on: u32, id: u32) {
+    let now = m.kernel.current.to_u64()
+    if now == 0 { return }
+    m.kernel.threads[now].status = WAIT
+    m.kernel.threads[now].waits_on = on
+    m.kernel.threads[now].wait_id = id
+    m.schedule()
+}
+
+fn Machine.create_thread(mut m: Machine, at: u32) -> u64 needs { std.Unsafe } {
+    let t = Thread {
+        status: DORMANT, entry: m.mem.word(at + 4), stack: m.mem.word(at + 8), stack_size: m.mem.word(at + 12),
+        gp: m.mem.word(at + 16), first_priority: m.mem.word(at + 20), priority: m.mem.word(at + 20),
+        attr: m.mem.word(at + 28), option: m.mem.word(at + 32),
+    }
+    for i in 1..m.kernel.threads.len() {
+        if m.kernel.threads[i].status == 0 {
+            m.kernel.threads[i] = move t
+            return i
+        }
+    }
+    if m.kernel.threads.len() >= 256 { return FAILED }
+    m.kernel.threads.push(move t)
+    m.kernel.threads.len() - 1
+}
+
+@overflow(wrap)
+fn Machine.start_thread(mut m: Machine, id: u32, arg: u32) {
+    let i = m.kernel.find(id, false)
+    if i == 0 || m.kernel.threads[i].status != DORMANT { return m.answer(FAILED) }
+    let c = Cpu {}
+    c.jump(m.kernel.threads[i].entry)
+    c.set(4, sx(arg))
+    c.set(28, sx(m.kernel.threads[i].gp))
+    c.set(29, sx(m.kernel.threads[i].stack + m.kernel.threads[i].stack_size - 0x2a0))
+    c.set(31, sx(END_THREAD))
+    m.kernel.threads[i].saved = move c
+    m.kernel.threads[i].priority = m.kernel.threads[i].first_priority
+    m.kernel.threads[i].wakeups = 0
+    m.kernel.make_ready(i)
+    m.answer(i)
+    m.schedule()
+}
+
+fn Kernel.leave_queue(mut k: Kernel, i: u64) {
+    if k.threads[i].waits_on == ON_SEMA {
+        let s = k.threads[i].wait_id.to_u64()
+        let me = i.to_u32()
+        if s < k.semas.len() { k.semas[s].drop_waiting(me) }
+    }
+}
+
+fn Machine.end_thread(mut m: Machine, i: u64, delete: bool) {
+    m.kernel.leave_queue(i)
+    m.kernel.threads[i].status = if delete { 0 } else { DORMANT }
+    m.kernel.threads[i].waits_on = 0
+    m.schedule()
+}
+
+fn Machine.thread_status(mut m: Machine, id: u32, at: u32) needs { std.Unsafe } {
+    let i = m.kernel.find(id, true)
+    if i == 0 { return m.answer(FAILED) }
+    if at != 0 {
+        let t = m.kernel.threads.get_view(i)
+        if t is .Some(t) {
+            let words: [u32; 12] = [
+                t.status, t.entry, t.stack, t.stack_size, t.gp, t.first_priority, t.priority, t.attr, t.option, t.waits_on, t.wait_id, t.wakeups,
+            ]
+            for k in 0u32..12u32 { m.mem.set_word(at + k * 4, words[k.to_u64()]) }
+        }
+    }
+    m.answer(m.kernel.threads[i].status.to_u64())
+}
+
+fn Machine.wakeup(mut m: Machine, id: u32) {
+    let i = m.kernel.find(id, false)
+    if i == 0 || m.kernel.threads[i].status == DORMANT || (i == m.kernel.current.to_u64() && !m.kernel.in_handler) { return m.answer(FAILED) }
+    if (m.kernel.threads[i].status & WAIT) != 0 && m.kernel.threads[i].waits_on == ON_SLEEP {
+        m.kernel.answer_to(i, i)
+        m.kernel.make_ready(i)
+    } else { m.kernel.threads[i].wakeups += 1 }
+    m.answer(i)
+    m.schedule()
+}
+
+fn Machine.set_priority(mut m: Machine, id: u32, priority: u32) {
+    let i = m.kernel.find(id, true)
+    if i == 0 || priority > 127 || m.kernel.threads[i].status == DORMANT { return m.answer(FAILED) }
+    m.answer(m.kernel.threads[i].priority.to_u64())
+    m.kernel.threads[i].priority = priority
+    if m.kernel.threads[i].status == READY || i == m.kernel.current.to_u64() {
+        m.kernel.turns += 1
+        m.kernel.threads[i].turn = m.kernel.turns
+    }
+    m.schedule()
+}
+
+/// The running thread, or the first ready one of `priority`, goes behind its equals.
+fn Machine.rotate(mut m: Machine, priority: u32) {
+    if priority > 127 { return m.answer(FAILED) }
+    m.answer(priority.to_u64())
+    let now = m.kernel.current.to_u64()
+    if now != 0 && m.kernel.threads[now].priority == priority {
+        let others = false
+        for i in 1..m.kernel.threads.len() {
+            if m.kernel.threads[i].status == READY && m.kernel.threads[i].priority == priority { others = true }
+        }
+        if !others { return }
+        m.kernel.make_ready(now)
+        m.kernel.threads[now].saved = m.cpu.clone()
+        if !m.kernel.in_handler { m.kernel.current = 0 }
+        m.schedule()
+        return
+    }
+    let first: u64 = 0
+    for i in 1..m.kernel.threads.len() {
+        if m.kernel.threads[i].status == READY && m.kernel.threads[i].priority == priority
+            && (first == 0 || m.kernel.threads[i].turn < m.kernel.threads[first].turn) { first = i }
+    }
+    if first != 0 { m.kernel.make_ready(first) }
+}
+
+// ---- Semaphores
+
+fn Sema.drop_waiting(mut s: Sema, thread: u32) { s.waiting.retain({ x => x != thread }) }
+fn Kernel.drop_alarm(mut k: Kernel, id: u32) { k.alarms.retain({ a => a.id != id }) }
+
+fn Machine.create_sema(mut m: Machine, at: u32) -> u64 needs { std.Unsafe } {
+    let first = m.mem.word(at + 8).to_i32()
+    let s = Sema {
+        used: true, count: first, most: m.mem.word(at + 4).to_i32(), first,
+        attr: m.mem.word(at + 16), option: m.mem.word(at + 20), waiting: [],
+    }
+    for i in 1..m.kernel.semas.len() {
+        if !m.kernel.semas[i].used {
+            m.kernel.semas[i] = move s
+            return i
+        }
+    }
+    if m.kernel.semas.len() >= 256 { return FAILED }
+    m.kernel.semas.push(move s)
+    m.kernel.semas.len() - 1
+}
+
+fn Kernel.find_sema(k: Kernel, id: u32) -> u64 {
+    if id == 0 || id.to_u64() >= k.semas.len() || !k.semas[id.to_u64()].used { 0 } else { id.to_u64() }
+}
+
+fn Machine.signal(mut m: Machine, id: u32) {
+    let i = m.kernel.find_sema(id)
+    if i == 0 { return m.answer(FAILED) }
+    m.answer(i)
+    if m.kernel.semas[i].waiting.is_empty() {
+        m.kernel.semas[i].count += 1
+        return
+    }
+    let first = m.kernel.semas[i].waiting[0]
+    m.kernel.semas[i].drop_waiting(first)
+    m.kernel.answer_to(first.to_u64(), i)
+    m.kernel.make_ready(first.to_u64())
+    m.schedule()
+}
+
+fn Machine.wait_sema(mut m: Machine, id: u32, may_wait: bool) {
+    let i = m.kernel.find_sema(id)
+    if i == 0 { return m.answer(FAILED) }
+    if m.kernel.semas[i].count > 0 {
+        m.kernel.semas[i].count -= 1
+        return m.answer(i)
+    }
+    if !may_wait { return m.answer(FAILED) }
+    m.answer(i)
+    m.kernel.semas[i].waiting.push(m.kernel.current)
+    m.block(ON_SEMA, id)
+}
+
+fn Machine.delete_sema(mut m: Machine, id: u32) {
+    let i = m.kernel.find_sema(id)
+    if i == 0 { return m.answer(FAILED) }
+    m.answer(i)
+    let waiting = m.kernel.semas[i].waiting.clone()
+    m.kernel.semas[i] = Sema { waiting: [] }
+    for t in waiting {
+        m.kernel.answer_to(t.to_u64(), FAILED)
+        m.kernel.make_ready(t.to_u64())
+    }
+    m.schedule()
+}
+
+fn Machine.sema_status(mut m: Machine, id: u32, at: u32) needs { std.Unsafe } {
+    let i = m.kernel.find_sema(id)
+    if i == 0 { return m.answer(FAILED) }
+    let words: [u32; 6] = [
+        m.kernel.semas[i].count.to_u32(), m.kernel.semas[i].most.to_u32(), m.kernel.semas[i].first.to_u32(),
+        m.kernel.semas[i].waiting.len().to_u32(), m.kernel.semas[i].attr, m.kernel.semas[i].option,
+    ]
+    for k in 0u32..6u32 { m.mem.set_word(at + k * 4, words[k.to_u64()]) }
+    m.answer(i)
+}
+
+// ---- Interrupts
+
+fn Machine.add_handler(mut m: Machine, dma: bool, cause: u32, entry: u32, next: u32, arg: u32) {
+    let id = m.kernel.next_id
+    m.kernel.next_id += 1
+    let h = Handler { id, cause, dma, entry, arg, gp: m.cpu.w(28) }
+    // With 0 it goes before the others.
+    if next == 0 {
+        let rest = std.mem.take(mut m.kernel.handlers)
+        m.kernel.handlers.push(h)
+        for old in rest { m.kernel.handlers.push(old) }
+    } else { m.kernel.handlers.push(h) }
+    m.answer(id.to_u64())
+}
+
+fn Machine.remove_handler(mut m: Machine, dma: bool, cause: u32, id: u32) {
+    let left: u64 = 0
+    m.kernel.handlers.retain({ h => !(h.id == id && h.dma == dma && h.cause == cause) })
+    for h in m.kernel.handlers { if h.dma == dma && h.cause == cause { left += 1 } }
+    m.answer(left)
+}
+
+fn Machine.switch_handlers(mut m: Machine, dma: bool, cause: u32, on: bool) {
+    for h in mut m.kernel.handlers { if h.dma == dma && h.cause == cause { h.on = on } }
+}
+
+/// Starts the handlers of whatever is pending, if interrupts are allowed now.
+@overflow(wrap)
+pub fn Machine.interrupts(mut m: Machine) {
+    if m.kernel.in_handler { return }
+    let status = m.cpu.cop0[12]
+    let idle = m.kernel.idle()
+    if !idle && (status & 0x10007) != 0x10001 { return }
+    // Between a branch and the instruction after it, wait one more.
+    if !idle && m.cpu.next != m.cpu.pc + 4 { return }
+    let intc = m.intc_stat & m.intc_mask
+    let dma = m.dmac.stat & (m.dmac.stat >> 16) & 0x3ff
+    if intc == 0 && dma == 0 { return }
+    let calls: Vec<Call> = []
+    if intc != 0 {
+        let cause = intc.trailing_zeros()
+        m.intc_stat &= ~(1u32 << cause)
+        for h in m.kernel.handlers { if h.on && !h.dma && h.cause == cause { calls.push(Call { entry: h.entry, a0: cause, a1: h.arg, a2: 0, gp: h.gp }) } }
+    } else {
+        let cause = dma.trailing_zeros()
+        m.dmac.stat &= ~(1u32 << cause)
+        for h in m.kernel.handlers { if h.on && h.dma && h.cause == cause { calls.push(Call { entry: h.entry, a0: cause, a1: h.arg, a2: 0, gp: h.gp }) } }
+    }
+    m.run_calls(move calls)
+}
+
+fn Machine.run_calls(mut m: Machine, move calls: Vec<Call>) {
+    if calls.is_empty() { return m.look() }
+    calls.reverse()
+    if m.trace { m.note("interrupt, first handler ${hex(calls[calls.len() - 1].entry)}") }
+    m.kernel.calls = move calls
+    m.kernel.before = m.cpu.clone()
+    m.kernel.in_handler = true
+    m.next_call()
+}
+
+fn Machine.next_call(mut m: Machine) {
+    if (try m.kernel.calls.pop()).ok() is .Some(c) {
+        m.cpu.jump(c.entry)
+        m.cpu.set(4, sx(c.a0))
+        m.cpu.set(5, sx(c.a1))
+        m.cpu.set(6, sx(c.a2))
+        m.cpu.set(28, sx(c.gp))
+        m.cpu.set(29, sx(HANDLER_STACK))
+        m.cpu.set(31, sx(END_HANDLER))
+        return
+    }
+    m.kernel.in_handler = false
+    let before = m.kernel.before.clone()
+    m.resume(move before)
+    m.schedule()
+    m.look()
+}
+
+pub fn Machine.kernel_vblank(mut m: Machine) needs { std.Unsafe } {
+    if m.kernel.vsync_flag != 0 { m.mem.set_word(m.kernel.vsync_flag, 1) }
+    if m.kernel.vsync_csr != 0 {
+        m.mem.set_word(m.kernel.vsync_csr, m.gs.csr.to_u32())
+        m.mem.set_word(m.kernel.vsync_csr + 4, (m.gs.csr >> 32).to_u32())
+    }
+    m.kernel.vsync_flag = 0
+    m.kernel.vsync_csr = 0
+}
+
+fn Machine.plan_alarms(mut m: Machine) {
+    let first = NEVER
+    for a in m.kernel.alarms { if a.at < first { first = a.at } }
+    m.plan_at(.Alarm, first)
+}
+pub fn Machine.alarms_due(mut m: Machine) {
+    if m.kernel.in_handler || (m.cpu.cop0[12] & 0x10007) != 0x10001 && !m.kernel.idle() { return m.plan(.Alarm, 64) }
+    let calls: Vec<Call> = []
+    let now = m.cpu.cycles
+    for a in m.kernel.alarms { if a.at <= now { calls.push(Call { entry: a.entry, a0: a.id, a1: a.time, a2: a.arg, gp: a.gp }) } }
+    m.kernel.alarms.retain({ a => a.at > now })
+    m.plan_alarms()
+    m.run_calls(move calls)
+}
+
+// ---- The table
+
+@overflow(wrap)
+pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
+    let raw = m.cpu.w(3).to_i32()
+    let n = (if raw < 0 { -raw } else { raw }).to_u32()
+    let a0 = m.cpu.w(4)
+    let a1 = m.cpu.w(5)
+    let a2 = m.cpu.w(6)
+    let a3 = m.cpu.w(7)
+    if m.kernel.replaced.get_cloned(n) is .Some(entry) {
+        // The program's own version runs as a function that returns behind the SYSCALL.
+        m.cpu.set(31, sx(m.cpu.pc))
+        m.cpu.jump(entry)
+        return
+    }
+    if m.trace && n != END_HANDLER_CALL { m.note("call ${hex(n)} (${hex(a0)}, ${hex(a1)}, ${hex(a2)}, ${hex(a3)}) from ${hex(m.cpu.pc)}") }
+    let now = m.kernel.current.to_u64()
+    match n {
+        END_HANDLER_CALL => m.next_call()
+        0x02 => m.answer(0)
+        0x04 | 0x06 | 0x7b => {
+            m.exit_code = a0
+            m.stopped = true
+            m.look()
+        }
+        0x07 => {
+            m.cpu.set(4, sx(a2))
+            m.cpu.set(5, sx(a3))
+            m.cpu.set(28, sx(a1))
+            m.cpu.jump(a0)
+        }
+        0x10 => m.add_handler(false, a0, a1, a2, a3)
+        0x11 => m.remove_handler(false, a0, a1)
+        0x12 => m.add_handler(true, a0, a1, a2, a3)
+        0x13 => m.remove_handler(true, a0, a1)
+        0x14 | 0x1a => {
+            let was = (m.intc_mask >> (a0 & 31)) & 1
+            m.intc_mask |= 1u32 << (a0 & 31)
+            m.answer((was ^ 1).to_u64())
+            m.look()
+        }
+        0x15 | 0x1b => {
+            m.answer(((m.intc_mask >> (a0 & 31)) & 1).to_u64())
+            m.intc_mask &= ~(1u32 << (a0 & 31))
+        }
+        0x16 | 0x1c => {
+            let was = (m.dmac.stat >> ((a0 & 15) + 16)) & 1
+            m.dmac.stat |= 1u32 << ((a0 & 15) + 16)
+            m.answer((was ^ 1).to_u64())
+            m.look()
+        }
+        0x17 | 0x1d => {
+            m.answer(((m.dmac.stat >> ((a0 & 15) + 16)) & 1).to_u64())
+            m.dmac.stat &= ~(1u32 << ((a0 & 15) + 16))
+        }
+        0x18 | 0x1e | 0xfc | 0xfd => {
+            let id = m.kernel.next_id
+            m.kernel.next_id += 1
+            m.kernel.alarms.push(Alarm { id, at: m.cpu.cycles + (a0 & 0xffff).to_u64() * LINE, time: a0 & 0xffff, entry: a1, arg: a2, gp: m.cpu.w(28) })
+            m.plan_alarms()
+            m.answer(id.to_u64())
+        }
+        0x19 | 0x1f | 0xfe | 0xff => {
+            m.kernel.drop_alarm(a0)
+            m.plan_alarms()
+            m.answer(0)
+        }
+        0x20 => m.answer(m.create_thread(a0))
+        0x21 => {
+            let i = m.kernel.find(a0, false)
+            if i == 0 || m.kernel.threads[i].status != DORMANT { m.answer(FAILED) } else {
+                m.kernel.threads[i].status = 0
+                m.answer(i)
+            }
+        }
+        0x22 => m.start_thread(a0, a1)
+        0x23 => m.end_thread(now, false)
+        0x24 => m.end_thread(now, true)
+        0x25 | 0x26 => {
+            let i = m.kernel.find(a0, false)
+            if i == 0 || i == now || m.kernel.threads[i].status == DORMANT { m.answer(FAILED) } else {
+                m.answer(i)
+                m.end_thread(i, false)
+            }
+        }
+        0x29 | 0x2a => m.set_priority(a0, a1)
+        0x2b | 0x2c => m.rotate(a0)
+        0x2d | 0x2e => {
+            let i = m.kernel.find(a0, false)
+            if i == 0 || (m.kernel.threads[i].status & WAIT) == 0 { m.answer(FAILED) } else {
+                m.answer(i)
+                m.kernel.leave_queue(i)
+                m.kernel.answer_to(i, FAILED)
+                m.kernel.make_ready(i)
+                m.schedule()
+            }
+        }
+        0x2f => m.answer(m.kernel.current.to_u64())
+        0x30 | 0x31 => m.thread_status(a0, a1)
+        0x32 => {
+            m.answer(now)
+            if m.kernel.threads[now].wakeups > 0 { m.kernel.threads[now].wakeups -= 1 } else { m.block(ON_SLEEP, 0) }
+        }
+        0x33 | 0x34 => m.wakeup(a0)
+        0x35 | 0x36 => {
+            let i = m.kernel.find(a0, true)
+            if i == 0 { m.answer(FAILED) } else {
+                m.answer(m.kernel.threads[i].wakeups.to_u64())
+                m.kernel.threads[i].wakeups = 0
+            }
+        }
+        0x37 | 0x38 => {
+            let i = m.kernel.find(a0, false)
+            if i == 0 || m.kernel.threads[i].status == DORMANT || (m.kernel.threads[i].status & SUSPEND) != 0 { m.answer(FAILED) } else {
+                m.answer(i)
+                m.kernel.threads[i].status = if (m.kernel.threads[i].status & WAIT) != 0 { WAIT | SUSPEND } else { SUSPEND }
+                m.schedule()
+            }
+        }
+        0x39 | 0x3a => {
+            let i = m.kernel.find(a0, false)
+            if i == 0 || (m.kernel.threads[i].status & SUSPEND) == 0 { m.answer(FAILED) } else {
+                m.answer(i)
+                if m.kernel.threads[i].status == SUSPEND {
+                    m.kernel.threads[i].status = 0x40
+                    m.kernel.make_ready(i)
+                } else { m.kernel.threads[i].status = WAIT }
+                m.schedule()
+            }
+        }
+        0x3c => {
+            let size = a2
+            let base = if a1 == 0xffffffff { 0x2000000 - size } else { a1 }
+            let top = base + size - 0x2a0
+            m.kernel.threads[now].stack = base
+            m.kernel.threads[now].stack_size = size
+            m.kernel.threads[now].gp = a0
+            m.cpu.set(31, sx(m.cpu.w(8)))
+            // No arguments but the program's name.
+            m.mem.set_word(a3, 1)
+            m.mem.set_word(a3 + 4, a3 + 68)
+            m.mem.set_word(a3 + 68, 0x676f7270)
+            m.mem.set_word(a3 + 72, 0)
+            m.answer(sx(top))
+        }
+        0x3d => {
+            m.kernel.heap_end = if a1 == 0xffffffff { m.kernel.threads[now].stack } else { a0 + a1 }
+            m.answer(sx(m.kernel.heap_end))
+        }
+        0x3e => m.answer(sx(m.kernel.heap_end))
+        0x40 => m.answer(m.create_sema(a0))
+        0x41 | 0x49 => m.delete_sema(a0)
+        0x42 | 0x43 => m.signal(a0)
+        0x44 => m.wait_sema(a0, true)
+        0x45 | 0x46 => m.wait_sema(a0, false)
+        0x47 | 0x48 => m.sema_status(a0, a1)
+        0x4a => m.kernel.config = m.mem.word(a0)
+        0x4b => m.mem.set_word(a0, m.kernel.config)
+        0x5a => {
+            for i in 0u32..a2 / 4 { m.mem.set_word(a0 + i * 4, m.mem.word(a1 + i * 4)) }
+            m.answer(sx(a0))
+        }
+        0x5b => m.answer(0)
+        0x5c => m.switch_handlers(false, a0, true)
+        0x5d => m.switch_handlers(false, a0, false)
+        0x5e => m.switch_handlers(true, a0, true)
+        0x5f => m.switch_handlers(true, a0, false)
+        0x61 | 0x62 | 0x64 | 0x68 | 0x66 | 0x6a => m.answer(0)
+        0x63 | 0x67 => m.answer(sx(m.cpu.cop0[(a0 & 31).to_u64()]))
+        0x70 => m.answer(m.gs.imr)
+        0x71 => {
+            m.answer(m.gs.imr)
+            m.gs.imr = m.cpu.r(4)
+        }
+        0x73 => {
+            m.kernel.vsync_flag = a0
+            m.kernel.vsync_csr = a1
+        }
+        0x74 => if a1 != 0 { m.kernel.replaced.insert(if a0.to_i32() < 0 { 0 - a0 } else { a0 }, a1) }
+        0x75 => m.out.push_str(m.mem.text(a0, 1000))
+        0x6b => m.dmac.ch[SIF0].chcr &= 0xfffffeff
+        0x76 => m.answer(FAILED)
+        0x77 => m.sif_set_dma(a0, a1)
+        0x78 => {
+            m.dmac.ch[SIF0].chcr = 0x184
+            m.dmac.ch[SIF0].qwc = 0
+            m.sif_ready()
+        }
+        0x79 => m.answer(sx(m.sif_set_kernel_reg(a0, a1)))
+        0x7a => m.answer(sx(m.sif_kernel_reg(a0)))
+        0x7c => m.answer(0)
+        0x7e => m.answer(0)
+        0x7f => m.answer(RAM_SIZE)
+        0x55 | 0x56 | 0x57 | 0x58 | 0x82 => m.answer(0)
+        0x83 => m.answer(0)
+        _ => {
+            m.miss("ee.kernel.${hex(n)}")
+            m.answer(0)
+        }
+    }
+}

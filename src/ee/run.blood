@@ -1,0 +1,372 @@
+/// The reference interpreter of the main processor: one instruction at a time, as documented.
+namespace bcsx2
+
+@inline pub fn Machine.read8(mut m: Machine, a: u32) -> u8 needs { std.Unsafe } {
+    let at = m.mem.at(a)
+    if at != 0 { return peek8(at) }
+    (m.io_read(a & 0xfffffffc) >> ((a & 3) * 8)).to_u8()
+}
+@inline pub fn Machine.read16(mut m: Machine, a: u32) -> u16 needs { std.Unsafe } {
+    let at = m.mem.at(a & 0xfffffffe)
+    if at != 0 { return peek16(at) }
+    (m.io_read(a & 0xfffffffc) >> ((a & 2) * 8)).to_u16()
+}
+@inline pub fn Machine.read32(mut m: Machine, a: u32) -> u32 needs { std.Unsafe } {
+    let at = m.mem.at(a & 0xfffffffc)
+    if at != 0 { return peek32(at) }
+    m.io_read(a & 0xfffffffc)
+}
+@inline pub fn Machine.read64(mut m: Machine, a: u32) -> u64 needs { std.Unsafe } {
+    let at = m.mem.at(a & 0xfffffff8)
+    if at != 0 { return peek64(at) }
+    dw(m.io_read(a & 0xfffffff8), m.io_read((a & 0xfffffff8) + 4))
+}
+pub fn Machine.read128(mut m: Machine, a: u32) -> Q needs { std.Unsafe } {
+    Q { lo: m.read64(a & 0xfffffff0), hi: m.read64((a & 0xfffffff0) + 8) }
+}
+@inline pub fn Machine.write8(mut m: Machine, a: u32, x: u8) needs { std.Unsafe, Host } {
+    let at = m.mem.at(a)
+    if at != 0 { poke8(at, x) } else { m.io_write(a & 0xfffffffc, x.to_u32() << ((a & 3) * 8)) }
+}
+@inline pub fn Machine.write16(mut m: Machine, a: u32, x: u16) needs { std.Unsafe, Host } {
+    let at = m.mem.at(a & 0xfffffffe)
+    if at != 0 { poke16(at, x) } else { m.io_write(a & 0xfffffffc, x.to_u32() << ((a & 2) * 8)) }
+}
+@inline pub fn Machine.write32(mut m: Machine, a: u32, x: u32) needs { std.Unsafe, Host } {
+    let at = m.mem.at(a & 0xfffffffc)
+    if at != 0 { poke32(at, x) } else { m.io_write(a & 0xfffffffc, x) }
+}
+@inline pub fn Machine.write64(mut m: Machine, a: u32, x: u64) needs { std.Unsafe, Host } {
+    let at = m.mem.at(a & 0xfffffff8)
+    if at != 0 { poke64(at, x) } else if ((a & 0x1fffffff) >> 16) == 0x1200 { m.gs_write(a & 0x1ffffff8, x) } else {
+        m.io_write(a & 0xfffffff8, x.to_u32())
+        m.io_write((a & 0xfffffff8) + 4, (x >> 32).to_u32())
+    }
+}
+pub fn Machine.write128(mut m: Machine, a: u32, x: Q) needs { std.Unsafe, Host } {
+    let at = m.mem.at(a & 0xfffffff0)
+    if at != 0 {
+        poke64(at, x.lo)
+        poke64(at + 8, x.hi)
+    } else { m.io_write_quad(a & 0xfffffff0, x) }
+}
+
+/// Runs instructions until `limit`.
+@overflow(wrap)
+pub fn Machine.interpret(mut m: Machine) needs { std.Unsafe, Host } {
+    while m.cpu.cycles < m.limit {
+        let pc = m.cpu.pc
+        let op = m.mem.word(pc)
+        m.cpu.pc = m.cpu.next
+        m.cpu.next = m.cpu.pc + 4
+        m.cpu.cycles += 1
+        m.step(op, pc)
+    }
+}
+
+/// Branches when `yes`. A likely branch that isn't taken skips the instruction after it.
+@inline
+@overflow(wrap)
+fn Cpu.branch(mut c: Cpu, op: u32, pc: u32, yes: bool, likely: bool) {
+    if yes { c.next = pc + 4 + (sx16(op.to_u16()) << 2) } else if likely { c.jump(pc + 8) }
+}
+
+fn Machine.unknown(mut m: Machine, op: u32, pc: u32) {
+    let _ = op
+    m.miss("ee.instruction ${hex(op & 0xfc00003f)}")
+    if pc < 0x1000 && op == 0 {
+        m.stopped = true
+    }
+}
+
+/// Carries out `op`, which was read at `pc`.
+@overflow(wrap)
+fn Machine.step(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
+    let rs = (op >> 21) & 31
+    let rt = (op >> 16) & 31
+    let imm = sx16(op.to_u16())
+    match op >> 26 {
+        0x00 => m.special(op, pc)
+        0x01 => m.regimm(op, pc)
+        0x02 => m.cpu.next = ((pc + 4) & 0xf0000000) | ((op & 0x3ffffff) << 2)
+        0x03 => {
+            m.cpu.set(31, (pc + 8).to_u64())
+            m.cpu.next = ((pc + 4) & 0xf0000000) | ((op & 0x3ffffff) << 2)
+        }
+        0x04 => m.cpu.branch(op, pc, m.cpu.r(rs) == m.cpu.r(rt), false)
+        0x05 => m.cpu.branch(op, pc, m.cpu.r(rs) != m.cpu.r(rt), false)
+        0x06 => m.cpu.branch(op, pc, m.cpu.r(rs).to_i64() <= 0, false)
+        0x07 => m.cpu.branch(op, pc, m.cpu.r(rs).to_i64() > 0, false)
+        0x14 => m.cpu.branch(op, pc, m.cpu.r(rs) == m.cpu.r(rt), true)
+        0x15 => m.cpu.branch(op, pc, m.cpu.r(rs) != m.cpu.r(rt), true)
+        0x16 => m.cpu.branch(op, pc, m.cpu.r(rs).to_i64() <= 0, true)
+        0x17 => m.cpu.branch(op, pc, m.cpu.r(rs).to_i64() > 0, true)
+        0x08 | 0x09 => m.cpu.set(rt, sx(m.cpu.w(rs) + imm))
+        0x0a => m.cpu.set(rt, if m.cpu.r(rs).to_i64() < sx(imm).to_i64() { 1 } else { 0 })
+        0x0b => m.cpu.set(rt, if m.cpu.r(rs) < sx(imm) { 1 } else { 0 })
+        0x0c => m.cpu.set(rt, m.cpu.r(rs) & (op & 0xffff).to_u64())
+        0x0d => m.cpu.set(rt, m.cpu.r(rs) | (op & 0xffff).to_u64())
+        0x0e => m.cpu.set(rt, m.cpu.r(rs) ^ (op & 0xffff).to_u64())
+        0x0f => m.cpu.set(rt, sx(op << 16))
+        0x10 => m.cop0(op, pc)
+        0x11 => m.cop1(op, pc)
+        0x12 => if !m.cop2(op) { m.unknown(op, pc) }
+        0x18 | 0x19 => m.cpu.set(rt, m.cpu.r(rs) + sx(imm))
+        0x1c => if !m.cpu.mmi(op) { m.unknown(op, pc) }
+        0x2f | 0x33 => {}
+        _ => m.memory(op, pc)
+    }
+}
+
+/// Loads and stores.
+@overflow(wrap)
+fn Machine.memory(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
+    let rt = (op >> 16) & 31
+    let a = m.cpu.w((op >> 21) & 31) + sx16(op.to_u16())
+    match op >> 26 {
+        0x20 => m.cpu.set(rt, m.read8(a).to_i8().to_i64().to_u64())
+        0x24 => m.cpu.set(rt, m.read8(a).to_u64())
+        0x21 => m.cpu.set(rt, m.read16(a).to_i16().to_i64().to_u64())
+        0x25 => m.cpu.set(rt, m.read16(a).to_u64())
+        0x23 => m.cpu.set(rt, sx(m.read32(a)))
+        0x27 => m.cpu.set(rt, m.read32(a).to_u64())
+        0x37 => m.cpu.set(rt, m.read64(a))
+        0x1e => m.cpu.set_q(rt, m.read128(a))
+        0x28 => m.write8(a, m.cpu.w(rt).to_u8())
+        0x29 => m.write16(a, m.cpu.w(rt).to_u16())
+        0x2b => m.write32(a, m.cpu.w(rt))
+        0x3f => m.write64(a, m.cpu.r(rt))
+        0x1f => m.write128(a, m.cpu.q(rt))
+        0x31 => m.cpu.set_f(rt, m.read32(a))
+        0x39 => m.write32(a, m.cpu.f(rt))
+        0x22 => {
+            let by = (a & 3) * 8
+            m.cpu.set(rt, sx((m.cpu.w(rt) & (0x00ffffffu32 >> by)) | (m.read32(a) << (24 - by))))
+        }
+        0x26 => {
+            let by = (a & 3) * 8
+            let x = m.read32(a)
+            // A load that isn't whole leaves the upper half of the register alone.
+            if by == 0 { m.cpu.set(rt, sx(x)) } else {
+                let low = (m.cpu.w(rt) & (0xffffff00u32 << (24 - by))) | (x >> by)
+                m.cpu.set(rt, (m.cpu.r(rt) & 0xffffffff00000000) | low.to_u64())
+            }
+        }
+        0x1a => {
+            let by = ((a & 7) * 8).to_u64()
+            m.cpu.set(rt, (m.cpu.r(rt) & (0x00ffffffffffffffu64 >> by)) | (m.read64(a) << (56 - by)))
+        }
+        0x1b => {
+            let by = ((a & 7) * 8).to_u64()
+            m.cpu.set(rt, (m.cpu.r(rt) & (0xffffffffffffff00u64 << (56 - by))) | (m.read64(a) >> by))
+        }
+        0x2a => {
+            let by = (a & 3) * 8
+            m.write32(a, (m.read32(a) & (0xffffff00u32 << by)) | (m.cpu.w(rt) >> (24 - by)))
+        }
+        0x2e => {
+            let by = (a & 3) * 8
+            m.write32(a, (m.read32(a) & (0x00ffffffu32 >> (24 - by))) | (m.cpu.w(rt) << by))
+        }
+        0x2c => {
+            let by = ((a & 7) * 8).to_u64()
+            m.write64(a, (m.read64(a) & (0xffffffffffffff00u64 << by)) | (m.cpu.r(rt) >> (56 - by)))
+        }
+        0x2d => {
+            let by = ((a & 7) * 8).to_u64()
+            m.write64(a, (m.read64(a) & (0x00ffffffffffffffu64 >> (56 - by))) | (m.cpu.r(rt) << by))
+        }
+        0x36 | 0x3e => if !m.cop2(op) { m.unknown(op, pc) }
+        _ => m.unknown(op, pc)
+    }
+}
+
+@overflow(wrap)
+fn Machine.special(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
+    let rs = (op >> 21) & 31
+    let rt = (op >> 16) & 31
+    let rd = (op >> 11) & 31
+    let sa = (op >> 6) & 31
+    let s = m.cpu.r(rs)
+    let t = m.cpu.r(rt)
+    match op & 63 {
+        0x00 => m.cpu.set(rd, sx(t.to_u32() << sa))
+        0x02 => m.cpu.set(rd, sx(t.to_u32() >> sa))
+        0x03 => m.cpu.set(rd, (t.to_u32().to_i32() >> sa.to_i32()).to_i64().to_u64())
+        0x04 => m.cpu.set(rd, sx(t.to_u32() << (s & 31).to_u32()))
+        0x06 => m.cpu.set(rd, sx(t.to_u32() >> (s & 31).to_u32()))
+        0x07 => m.cpu.set(rd, (t.to_u32().to_i32() >> (s & 31).to_i32()).to_i64().to_u64())
+        0x08 => m.cpu.next = s.to_u32()
+        0x09 => {
+            m.cpu.set(rd, (pc + 8).to_u64())
+            m.cpu.next = s.to_u32()
+        }
+        0x0a => if t == 0 { m.cpu.set(rd, s) }
+        0x0b => if t != 0 { m.cpu.set(rd, s) }
+        0x0c => m.syscall()
+        0x0d => {
+            m.miss("ee.break")
+            m.stopped = true
+            m.look()
+        }
+        0x0f => {}
+        0x10 => m.cpu.set(rd, m.cpu.hi[0])
+        0x11 => m.cpu.hi[0] = s
+        0x12 => m.cpu.set(rd, m.cpu.lo[0])
+        0x13 => m.cpu.lo[0] = s
+        0x14 => m.cpu.set(rd, t << (s & 63))
+        0x16 => m.cpu.set(rd, t >> (s & 63))
+        0x17 => m.cpu.set(rd, (t.to_i64() >> (s & 63).to_i64()).to_u64())
+        0x18 => m.cpu.multiply(0, rd, s.to_u32(), t.to_u32(), true, false)
+        0x19 => m.cpu.multiply(0, rd, s.to_u32(), t.to_u32(), false, false)
+        0x1a => m.cpu.divide_into(0, s.to_u32(), t.to_u32(), true)
+        0x1b => m.cpu.divide_into(0, s.to_u32(), t.to_u32(), false)
+        0x20 | 0x21 => m.cpu.set(rd, sx(s.to_u32() + t.to_u32()))
+        0x22 | 0x23 => m.cpu.set(rd, sx(s.to_u32() - t.to_u32()))
+        0x24 => m.cpu.set(rd, s & t)
+        0x25 => m.cpu.set(rd, s | t)
+        0x26 => m.cpu.set(rd, s ^ t)
+        0x27 => m.cpu.set(rd, ~(s | t))
+        0x28 => m.cpu.set(rd, m.cpu.sa.to_u64())
+        0x29 => m.cpu.sa = s.to_u32() & 15
+        0x2a => m.cpu.set(rd, if s.to_i64() < t.to_i64() { 1 } else { 0 })
+        0x2b => m.cpu.set(rd, if s < t { 1 } else { 0 })
+        0x2c | 0x2d => m.cpu.set(rd, s + t)
+        0x2e | 0x2f => m.cpu.set(rd, s - t)
+        0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x36 => m.miss("ee.trap")
+        0x38 => m.cpu.set(rd, t << sa.to_u64())
+        0x3a => m.cpu.set(rd, t >> sa.to_u64())
+        0x3b => m.cpu.set(rd, (t.to_i64() >> sa.to_i64()).to_u64())
+        0x3c => m.cpu.set(rd, t << (sa + 32).to_u64())
+        0x3e => m.cpu.set(rd, t >> (sa + 32).to_u64())
+        0x3f => m.cpu.set(rd, (t.to_i64() >> (sa + 32).to_i64()).to_u64())
+        _ => m.unknown(op, pc)
+    }
+}
+
+@overflow(wrap)
+fn Machine.regimm(mut m: Machine, op: u32, pc: u32) {
+    let s = m.cpu.r((op >> 21) & 31)
+    let which = (op >> 16) & 31
+    match which {
+        0x18 => m.cpu.sa = (s.to_u32() ^ op) & 15
+        0x19 => m.cpu.sa = ((s.to_u32() ^ op) & 7) * 2
+        0x00 | 0x01 | 0x02 | 0x03 | 0x10 | 0x11 | 0x12 | 0x13 => {
+            if (which & 0x10) != 0 { m.cpu.set(31, (pc + 8).to_u64()) }
+            let yes = if (which & 1) != 0 { s.to_i64() >= 0 } else { s.to_i64() < 0 }
+            m.cpu.branch(op, pc, yes, (which & 2) != 0)
+        }
+        _ => m.unknown(op, pc)
+    }
+}
+
+@overflow(wrap)
+fn Machine.cop0(mut m: Machine, op: u32, pc: u32) {
+    let rt = (op >> 16) & 31
+    let rd = ((op >> 11) & 31).to_u64()
+    match (op >> 21) & 31 {
+        0x00 => {
+            let x = match rd {
+                9 => m.cpu.cycles.to_u32() - m.cpu.cop0[9]
+                15 => 0x2e20
+                _ => m.cpu.cop0[rd]
+            }
+            m.cpu.set(rt, sx(x))
+        }
+        0x04 => {
+            let x = m.cpu.w(rt)
+            // Count is kept as its distance from the clock.
+            m.cpu.cop0[rd] = if rd == 9 { m.cpu.cycles.to_u32() - x } else { x }
+            if rd == 12 { m.look() }
+        }
+        0x08 => {
+            // CPCOND0: every DMA channel that PCR asks about has finished.
+            let yes = ((~m.dmac.pcr | m.dmac.stat) & 0x3ff) == 0x3ff
+            m.cpu.branch(op, pc, yes == ((rt & 1) != 0), (rt & 2) != 0)
+        }
+        _ => match op & 63 {
+            0x38 => {
+                m.cpu.cop0[12] |= 0x10000
+                m.look()
+            }
+            0x39 => m.cpu.cop0[12] &= 0xfffeffff
+            0x18 => {
+                if (m.cpu.cop0[12] & 4) != 0 {
+                    m.cpu.cop0[12] &= 0xfffffffb
+                    m.cpu.jump(m.cpu.cop0[30])
+                } else {
+                    m.cpu.cop0[12] &= 0xfffffffd
+                    m.cpu.jump(m.cpu.cop0[14])
+                }
+                m.look()
+            }
+            0x01 | 0x02 | 0x06 | 0x08 => m.miss("ee.tlb")
+            _ => m.unknown(op, pc)
+        }
+    }
+}
+
+/// The flags of an operation in the FPU's control register: what just happened, and what ever did.
+@overflow(wrap)
+fn Cpu.float_flags(mut c: Cpu, flags: u32, which: u32) {
+    let sticky = ((flags & (INVALID | BY_ZERO)) >> 11) | ((flags & (OVER | UNDER)) >> 11)
+    c.fcr31 = (c.fcr31 & ~which) | flags | sticky
+}
+
+@overflow(wrap)
+fn Machine.cop1(mut m: Machine, op: u32, pc: u32) {
+    let rt = (op >> 16) & 31
+    let fs = (op >> 11) & 31
+    let fd = (op >> 6) & 31
+    match (op >> 21) & 31 {
+        0x00 => m.cpu.set(rt, sx(m.cpu.f(fs)))
+        0x02 => m.cpu.set(rt, if fs == 31 { sx(m.cpu.fcr31) } else if fs == 0 { 0x2e30 } else { 0 })
+        0x04 => m.cpu.set_f(fs, m.cpu.w(rt))
+        0x06 => if fs == 31 { m.cpu.fcr31 = (m.cpu.w(rt) & 0x0083c078) | 0x01000001 }
+        0x08 => m.cpu.branch(op, pc, ((m.cpu.fcr31 & 0x800000) != 0) == ((rt & 1) != 0), (rt & 2) != 0)
+        0x14 => if (op & 63) == 0x20 { m.cpu.set_f(fd, f_from_int(m.cpu.f(fs))) } else { m.unknown(op, pc) }
+        0x10 => {
+            let s = m.cpu.f(fs)
+            let t = m.cpu.f(rt)
+            let both = OVER | UNDER
+            let split = INVALID | BY_ZERO
+            match op & 63 {
+                0x00 => m.cpu.float_to(fd, f_add(s, t), both)
+                0x01 => m.cpu.float_to(fd, f_sub(s, t), both)
+                0x02 => m.cpu.float_to(fd, f_mul(s, t), both)
+                0x03 => m.cpu.float_to(fd, only(f_div(s, t), split), split)
+                0x04 => m.cpu.float_to(fd, f_sqrt(t), split)
+                0x05 => m.cpu.float_to(fd, F { bits: s & 0x7fffffff }, both)
+                0x06 => m.cpu.set_f(fd, s)
+                0x07 => m.cpu.float_to(fd, F { bits: s ^ 0x80000000 }, both)
+                0x16 => m.cpu.float_to(fd, only(f_rsqrt(s, t), split), split)
+                0x18 => m.cpu.float_to(32, f_add(s, t), both)
+                0x19 => m.cpu.float_to(32, f_sub(s, t), both)
+                0x1a => m.cpu.float_to(32, f_mul(s, t), both)
+                0x1c => m.cpu.float_to(fd, f_madd(m.cpu.acc, s, t, false), both)
+                0x1d => m.cpu.float_to(fd, f_madd(m.cpu.acc, s, t, true), both)
+                0x1e => m.cpu.float_to(32, f_madd(m.cpu.acc, s, t, false), both)
+                0x1f => m.cpu.float_to(32, f_madd(m.cpu.acc, s, t, true), both)
+                0x24 => m.cpu.set_f(fd, f_to_int(s))
+                0x28 => m.cpu.float_to(fd, F { bits: f_max(s, t) }, both)
+                0x29 => m.cpu.float_to(fd, F { bits: f_min(s, t) }, both)
+                0x30 => m.cpu.condition(false)
+                0x32 => m.cpu.condition(f_eq(s, t))
+                0x34 => m.cpu.condition(f_lt(s, t))
+                0x36 => m.cpu.condition(f_le(s, t))
+                _ => m.unknown(op, pc)
+            }
+        }
+        _ => m.unknown(op, pc)
+    }
+}
+
+fn only(x: F, flags: u32) -> F { F { bits: x.bits, flags: x.flags & flags } }
+
+fn Cpu.condition(mut c: Cpu, yes: bool) { c.fcr31 = if yes { c.fcr31 | 0x800000 } else { c.fcr31 & 0xff7fffff } }
+
+/// Keeps a result in register `to`, or in the accumulator for 32.
+fn Cpu.float_to(mut c: Cpu, to: u32, x: F, which: u32) {
+    if to == 32 { c.acc = x.bits } else { c.set_f(to, x.bits) }
+    c.float_flags(x.flags, which)
+}

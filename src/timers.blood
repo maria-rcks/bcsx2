@@ -1,0 +1,99 @@
+/// The four timers of the main processor. A counter isn't moved along: its value is worked out from
+/// the time when somebody looks, and the next interrupt is planned ahead.
+namespace bcsx2
+
+pub struct Timers {
+    pub mode: [u32; 4] = [0; 4]
+    pub compare: [u32; 4] = [0xffff; 4]
+    pub hold: [u32; 4] = [0; 4]
+    /// The count at `since`, in cycles.
+    pub count: [u32; 4] = [0; 4]
+    pub since: [u64; 4] = [0; 4]
+}
+
+fn Timers.step(t: Timers, i: u64) -> u64 {
+    match t.mode[i & 3] & 3 { 0 => 2, 1 => 32, 2 => 512, _ => LINE }
+}
+fn Timers.runs(t: Timers, i: u64) -> bool { (t.mode[i & 3] & 0x80) != 0 }
+
+/// Brings the counter up to `now` and sets the flags for what it passed on the way.
+@overflow(wrap)
+fn Timers.settle(mut t: Timers, i: u64, now: u64) {
+    if !t.runs(i) {
+        t.since[i] = now
+        return
+    }
+    let step = t.step(i)
+    let ticks = (now - t.since[i]) / step
+    if ticks == 0 { return }
+    t.since[i] += ticks * step
+    let from = t.count[i].to_u64()
+    let to = from + ticks
+    let compare = t.compare[i].to_u64()
+    let clears = (t.mode[i] & 0x40) != 0
+    if (from < compare && to >= compare) || (from >= compare && to >= compare + 0x10000) { t.mode[i] |= 0x400 }
+    if clears && from <= compare && to >= compare && compare != 0 {
+        t.count[i] = ((to - compare) % compare).to_u32()
+        return
+    }
+    if to > 0xffff { t.mode[i] |= 0x800 }
+    t.count[i] = (to & 0xffff).to_u32()
+}
+
+/// Cycles until the timer next raises a flag that somebody asked for.
+@overflow(wrap)
+fn Timers.next(t: Timers, i: u64) -> u64 {
+    if !t.runs(i) { return NEVER }
+    let best = NEVER
+    let count = t.count[i].to_u64()
+    if (t.mode[i] & 0x100) != 0 {
+        let compare = t.compare[i].to_u64()
+        best = if compare > count { compare - count } else { compare + 0x10000 - count }
+    }
+    if (t.mode[i] & 0x200) != 0 && 0x10000 - count < best { best = 0x10000 - count }
+    if best == NEVER { return NEVER }
+    t.since[i] + best * t.step(i)
+}
+
+fn Machine.plan_timers(mut m: Machine) {
+    let first = NEVER
+    for i in 0u64..4u64 {
+        let at = m.timers.next(i)
+        if at < first { first = at }
+    }
+    m.plan_at(.Timer, first)
+}
+
+fn Machine.timers_due(mut m: Machine) {
+    for i in 0u64..4u64 {
+        let before = m.timers.mode[i]
+        m.timers.settle(i, m.cpu.cycles)
+        let new = m.timers.mode[i] & ~before
+        if ((new & 0x400) != 0 && (before & 0x100) != 0) || ((new & 0x800) != 0 && (before & 0x200) != 0) { m.raise(9 + i.to_u32()) }
+    }
+    m.plan_timers()
+}
+
+pub fn Machine.timer_read(mut m: Machine, address: u32) -> u32 {
+    let i = ((address >> 11) & 3).to_u64()
+    m.timers.settle(i, m.cpu.cycles)
+    match (address >> 4) & 0xf { 0 => m.timers.count[i], 1 => m.timers.mode[i], 2 => m.timers.compare[i], _ => m.timers.hold[i] }
+}
+
+@overflow(wrap)
+pub fn Machine.timer_write(mut m: Machine, address: u32, x: u32) {
+    let i = ((address >> 11) & 3).to_u64()
+    m.timers.settle(i, m.cpu.cycles)
+    match (address >> 4) & 0xf {
+        0 => m.timers.count[i] = x & 0xffff
+        1 => {
+            // The two flags are cleared by writing 1 to them.
+            let flags = m.timers.mode[i] & 0xc00 & ~x
+            m.timers.mode[i] = (x & 0x3ff) | flags
+            m.timers.since[i] = m.cpu.cycles
+        }
+        2 => m.timers.compare[i] = x & 0xffff
+        _ => m.timers.hold[i] = x & 0xffff
+    }
+    m.plan_timers()
+}

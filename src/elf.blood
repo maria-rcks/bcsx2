@@ -1,0 +1,31 @@
+/// Loads a program file for the main processor.
+namespace bcsx2
+
+fn u32_at(d: [u8], at: u64) -> u32 {
+    if at + 4 > d.len() { return 0 }
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+fn u16_at(d: [u8], at: u64) -> u32 { u32_at(d, at) & 0xffff }
+
+pub fn is_elf(d: [u8]) -> bool { u32_at(d, 0) == 0x464c457f }
+
+/// Copies the program into memory and returns where it starts. `.None` when it isn't one or
+/// doesn't fit.
+pub fn Machine.load_elf(mut m: Machine, d: [u8]) -> Option<u32> needs { Host } {
+    if !is_elf(d) || d.len() < 52 { return .None }
+    let table = u32_at(d, 28).to_u64()
+    let size = u16_at(d, 42).to_u64()
+    let count = u16_at(d, 44).to_u64()
+    for i in 0..count {
+        let h = table + i * size
+        if u32_at(d, h) != 1 { continue }
+        let from = u32_at(d, h + 4).to_u64()
+        let to = (u32_at(d, h + 8) & 0x1fffffff).to_u64()
+        let filled = u32_at(d, h + 16).to_u64()
+        let whole = u32_at(d, h + 20).to_u64()
+        if from + filled > d.len() || to + whole > RAM_SIZE || filled > whole { return .None }
+        let _ = Host.fill(m.mem.ram + to, 0, whole)
+        if filled > 0 { let _ = Host.copy_in(m.mem.ram + to, d[from..from + filled], filled) }
+    }
+    .Some(u32_at(d, 24))
+}

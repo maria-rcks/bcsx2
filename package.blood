@@ -1,0 +1,9 @@
+Package {
+    name: "bcsx2"
+    version: "0.0.1"
+    entry: "bcsx2.main"
+    toolchain: "0.0.19"
+    ffi: Ffi {
+        symbols: ["mmap", "munmap", "mprotect", "memcpy", "memset", "ftruncate", "memfd_create", "shm_open", "shm_unlink"]
+    }
+}

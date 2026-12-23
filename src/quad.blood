@@ -1,0 +1,63 @@
+/// A 128-bit register, and work on its bytes, halves and words.
+namespace bcsx2
+
+@derive(Copy, Eq) pub struct Q { pub lo: u64, pub hi: u64 }
+
+/// Sign-extends a word to a doubleword, as every 32-bit instruction does with its result.
+@inline pub fn sx(x: u32) -> u64 { x.to_i32().to_i64().to_u64() }
+@inline pub fn sx16(x: u16) -> u32 { x.to_i16().to_i32().to_u32() }
+
+@inline pub fn dw(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
+@inline pub fn dh(a: u16, b: u16, c: u16, d: u16) -> u64 {
+    a.to_u64() | (b.to_u64() << 16) | (c.to_u64() << 32) | (d.to_u64() << 48)
+}
+@inline pub fn qw(a: u32, b: u32, c: u32, d: u32) -> Q { Q { lo: dw(a, b), hi: dw(c, d) } }
+@inline pub fn qh(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Q {
+    Q { lo: dh(a, b, c, d), hi: dh(e, f, g, h) }
+}
+
+/// Word `i` of 0..3.
+@inline pub fn Q.w(q: Q, i: u32) -> u32 {
+    let half = if i < 2 { q.lo } else { q.hi }
+    (half >> ((i & 1) * 32)).to_u32()
+}
+/// Half `i` of 0..7.
+@inline pub fn Q.h(q: Q, i: u32) -> u16 {
+    let half = if i < 4 { q.lo } else { q.hi }
+    (half >> ((i & 3) * 16)).to_u16()
+}
+/// Byte `i` of 0..15.
+@inline pub fn Q.b(q: Q, i: u32) -> u8 {
+    let half = if i < 8 { q.lo } else { q.hi }
+    (half >> ((i & 7) * 8)).to_u8()
+}
+
+fn half_w(a: u64, b: u64, f: (u32, u32) -> u32) -> u64 {
+    let out: u64 = 0
+    for i in 0u32..2u32 {
+        out |= f((a >> (i * 32)).to_u32(), (b >> (i * 32)).to_u32()).to_u64() << (i * 32)
+    }
+    out
+}
+fn half_h(a: u64, b: u64, f: (u16, u16) -> u16) -> u64 {
+    let out: u64 = 0
+    for i in 0u32..4u32 {
+        out |= f((a >> (i * 16)).to_u16(), (b >> (i * 16)).to_u16()).to_u64() << (i * 16)
+    }
+    out
+}
+fn half_b(a: u64, b: u64, f: (u8, u8) -> u8) -> u64 {
+    let out: u64 = 0
+    for i in 0u32..8u32 {
+        out |= f((a >> (i * 8)).to_u8(), (b >> (i * 8)).to_u8()).to_u64() << (i * 8)
+    }
+    out
+}
+/// Work on each word, half or byte of `a` and `b`.
+pub fn each_w(a: Q, b: Q, f: (u32, u32) -> u32) -> Q { Q { lo: half_w(a.lo, b.lo, f), hi: half_w(a.hi, b.hi, f) } }
+pub fn each_h(a: Q, b: Q, f: (u16, u16) -> u16) -> Q { Q { lo: half_h(a.lo, b.lo, f), hi: half_h(a.hi, b.hi, f) } }
+pub fn each_b(a: Q, b: Q, f: (u8, u8) -> u8) -> Q { Q { lo: half_b(a.lo, b.lo, f), hi: half_b(a.hi, b.hi, f) } }
+
+pub fn sat16(x: i32) -> u16 { if x > 32767 { 0x7fff } else if x < -32768 { 0x8000 } else { x.to_u16() } }
+pub fn sat8(x: i32) -> u8 { if x > 127 { 0x7f } else if x < -128 { 0x80 } else { x.to_u8() } }
+pub fn sat32(x: i64) -> u32 { if x > 2147483647 { 0x7fffffff } else if x < -2147483648 { 0x80000000 } else { x.to_u32() } }

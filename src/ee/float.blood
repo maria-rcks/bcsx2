@@ -1,0 +1,164 @@
+/// The console's floats, computed with whole numbers. There is no infinity and no NaN, numbers too
+/// small for a normal exponent are zero, and results are cut off instead of rounded.
+namespace bcsx2
+
+pub const MAX_FLOAT: u32 = 0x7fffffff
+pub const OVER: u32 = 0x8000
+pub const UNDER: u32 = 0x4000
+pub const INVALID: u32 = 0x20000
+pub const BY_ZERO: u32 = 0x10000
+
+/// A result and which of the flags above it raised.
+@derive(Copy) pub struct F { pub bits: u32, pub flags: u32 = 0 }
+
+@inline fn exponent(x: u32) -> i32 { ((x >> 23) & 0xff).to_i32() }
+@inline fn mantissa(x: u32) -> u32 { (x & 0x7fffff) | 0x800000 }
+
+/// Puts a result together, or its limit when the exponent doesn't fit.
+@inline fn join(sign: u32, e: i32, m: u32) -> F {
+    if e > 255 { return F { bits: sign | MAX_FLOAT, flags: OVER } }
+    if e <= 0 { return F { bits: sign, flags: UNDER } }
+    F { bits: sign | (e.to_u32() << 23) | (m & 0x7fffff) }
+}
+
+/// The adder keeps one bit below the last one of the larger number and drops the rest.
+@overflow(wrap)
+pub fn f_add(a: u32, b: u32) -> F {
+    let ea = exponent(a)
+    let eb = exponent(b)
+    if ea == 0 && eb == 0 { return F { bits: a & b & 0x80000000 } }
+    if ea == 0 { return F { bits: b } }
+    if eb == 0 { return F { bits: a } }
+    let big = a
+    let small = b
+    if (a & 0x7fffffff) < (b & 0x7fffffff) {
+        big = b
+        small = a
+    }
+    let e = exponent(big)
+    let gap = e - exponent(small)
+    let mb = mantissa(big) << 1
+    let ms = if gap > 25 { 0u32 } else { (mantissa(small) << 1) >> gap.to_u32() }
+    let sign = big & 0x80000000
+    if ((a ^ b) >> 31) == 0 {
+        let sum = mb + ms
+        if (sum >> 25) != 0 { return join(sign, e + 1, sum >> 2) }
+        return join(sign, e, sum >> 1)
+    }
+    let left = mb - ms
+    if left == 0 { return F { bits: 0 } }
+    // The leading one belongs at bit 24.
+    let up = left.leading_zeros() - 7
+    join(sign, e - up.to_i32(), (left << up) >> 1)
+}
+
+@inline pub fn f_sub(a: u32, b: u32) -> F { f_add(a, b ^ 0x80000000) }
+
+@overflow(wrap)
+pub fn f_mul(a: u32, b: u32) -> F {
+    let sign = (a ^ b) & 0x80000000
+    let ea = exponent(a)
+    let eb = exponent(b)
+    if ea == 0 || eb == 0 { return F { bits: sign } }
+    let product = mantissa(a).to_u64() * mantissa(b).to_u64()
+    if (product >> 47) != 0 { return join(sign, ea + eb - 126, (product >> 24).to_u32()) }
+    join(sign, ea + eb - 127, (product >> 23).to_u32())
+}
+
+@overflow(wrap)
+pub fn f_div(a: u32, b: u32) -> F {
+    let sign = (a ^ b) & 0x80000000
+    let ea = exponent(a)
+    let eb = exponent(b)
+    if eb == 0 { return F { bits: sign | MAX_FLOAT, flags: if ea == 0 { INVALID } else { BY_ZERO } } }
+    if ea == 0 { return F { bits: sign } }
+    let ma = mantissa(a).to_u64()
+    let mb = mantissa(b).to_u64()
+    let e = ea - eb + 127
+    if ma < mb { return join(sign, e - 1, ((ma << 24) / mb).to_u32()) }
+    join(sign, e, ((ma << 23) / mb).to_u32())
+}
+
+/// The root of the size of `a`. A negative number raises the invalid flag.
+@overflow(wrap)
+pub fn f_sqrt(a: u32) -> F {
+    let e = exponent(a)
+    if e == 0 { return F { bits: a & 0x80000000 } }
+    let flags = if (a >> 31) != 0 { INVALID } else { 0 }
+    let half = e - 127
+    let m = mantissa(a).to_u64() << 23
+    if (half & 1) != 0 {
+        m <<= 1
+        half -= 1
+    }
+    let root: u64 = 0
+    let bit: u64 = 1u64 << 24
+    while bit != 0 {
+        let next = root | bit
+        if next * next <= m { root = next }
+        bit >>= 1
+    }
+    let out = join(0, half / 2 + 127, root.to_u32())
+    F { bits: out.bits, flags: out.flags | flags }
+}
+
+pub fn f_rsqrt(a: u32, b: u32) -> F {
+    if exponent(b) == 0 {
+        return F { bits: ((a ^ b) & 0x80000000) | MAX_FLOAT, flags: BY_ZERO }
+    }
+    let root = f_sqrt(b)
+    let out = f_div(a, root.bits)
+    F { bits: out.bits, flags: out.flags | root.flags }
+}
+
+/// To a whole number, cut off, and held at the limits of 32 bits.
+@overflow(wrap)
+pub fn f_to_int(a: u32) -> u32 {
+    let e = exponent(a)
+    if e >= 158 { return if (a >> 31) != 0 { 0x80000000 } else { 0x7fffffff } }
+    if e < 127 { return 0 }
+    let m = mantissa(a)
+    let size = if e >= 150 { m << (e - 150).to_u32() } else { m >> (150 - e).to_u32() }
+    if (a >> 31) != 0 { 0u32 - size } else { size }
+}
+
+@overflow(wrap)
+pub fn f_from_int(a: u32) -> u32 {
+    if a == 0 { return 0 }
+    let sign = a & 0x80000000
+    let size = if sign != 0 { 0u32 - a } else { a }
+    let zeros = size.leading_zeros()
+    let m = (size << zeros) >> 8
+    sign | ((158 - zeros) << 23) | (m & 0x7fffff)
+}
+
+/// Its place on the number line, with everything that counts as zero equal.
+@inline fn order(x: u32) -> i64 {
+    if ((x >> 23) & 0xff) == 0 { return 0 }
+    let size = (x & 0x7fffffff).to_i64()
+    if (x >> 31) != 0 { -size } else { size }
+}
+@inline pub fn f_eq(a: u32, b: u32) -> bool { order(a) == order(b) }
+@inline pub fn f_lt(a: u32, b: u32) -> bool { order(a) < order(b) }
+@inline pub fn f_le(a: u32, b: u32) -> bool { order(a) <= order(b) }
+
+/// The larger and the smaller, compared by their bits: here a tiny number isn't zero.
+pub fn f_max(a: u32, b: u32) -> u32 {
+    let x = a.to_i32()
+    let y = b.to_i32()
+    if x < 0 && y < 0 { if x < y { a } else { b } } else if x > y { a } else { b }
+}
+pub fn f_min(a: u32, b: u32) -> u32 {
+    let x = a.to_i32()
+    let y = b.to_i32()
+    if x < 0 && y < 0 { if x > y { a } else { b } } else if x < y { a } else { b }
+}
+
+/// `acc` plus or minus the product. A product or accumulator at the limit stays there.
+pub fn f_madd(acc: u32, a: u32, b: u32, minus: bool) -> F {
+    let p = f_mul(a, b)
+    let product = if minus { p.bits ^ 0x80000000 } else { p.bits }
+    if (p.flags & OVER) != 0 { return F { bits: product, flags: OVER } }
+    let out = f_add(acc, product)
+    F { bits: out.bits, flags: out.flags }
+}

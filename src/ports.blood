@@ -1,0 +1,79 @@
+/// Where the parts that aren't written yet plug in. Each takes over its functions here and keeps
+/// their signatures. See docs/parts.md.
+namespace bcsx2
+
+/// The graphics chip's registers that the main processor can see.
+pub struct GsPort {
+    pub regs: [u64; 16] = [0; 16]
+    pub csr: u64 = 0x551b4000
+    pub imr: u64 = 0xff00
+    pub busdir: u64 = 0
+    pub siglblid: u64 = 0
+}
+
+/// A new field of the picture begins.
+pub fn GsPort.field(mut g: GsPort, n: u64) {
+    g.csr = (g.csr & ~0x2000u64) | ((n & 1) << 13) | 8
+}
+
+pub fn Machine.gs_read(mut m: Machine, address: u32) -> u64 {
+    match address & 0x1ff0 {
+        0x1000 => m.gs.csr
+        0x1010 => m.gs.imr
+        0x1080 => m.gs.siglblid
+        _ => m.gs.regs[((address >> 4) & 15).to_u64()]
+    }
+}
+pub fn Machine.gs_write(mut m: Machine, address: u32, x: u64) {
+    match address & 0x1ff0 {
+        0x1000 => {
+            m.gs.csr &= ~(x & 0x1f)
+            if (x & 0x200) != 0 { m.gs.csr = 0x551b4000 | (m.gs.csr & 0x2000) }
+        }
+        0x1010 => m.gs.imr = x
+        0x1040 => m.gs.busdir = x
+        0x1080 => m.gs.siglblid = x
+        _ => m.gs.regs[((address >> 4) & 15).to_u64()] = x
+    }
+}
+
+/// `n` times 16 bytes at host address `at` for the graphics chip, on path 1, 2 or 3. Says how many
+/// were taken. The rest comes again after `dma_go`.
+pub fn Machine.gif_feed(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe } {
+    let _ = at
+    m.miss("gif.path$path")
+    n
+}
+/// `n` times 16 bytes from the graphics chip's memory to `at`.
+pub fn Machine.gs_download(mut m: Machine, at: u64, n: u32) -> u32 needs { std.Unsafe } {
+    let _ = at
+    m.miss("gs.download")
+    n
+}
+/// `n` times 16 bytes for vector interface `which`. Says how many were taken.
+pub fn Machine.vif_feed(mut m: Machine, which: u32, at: u64, n: u32) -> u32 needs { std.Unsafe } {
+    let _ = at
+    m.miss("vif$which")
+    n
+}
+/// The upper half of a DMA tag, which goes to the vector interface before the data.
+pub fn Machine.vif_tag(mut m: Machine, which: u32, x: u64) needs { std.Unsafe } {
+    let _ = x
+    m.miss("vif$which.tag")
+}
+pub fn Machine.vif_read(mut m: Machine, address: u32) -> u32 {
+    let _ = address
+    m.miss("vif.read")
+    0
+}
+pub fn Machine.vif_write(mut m: Machine, address: u32, x: u32) {
+    let _ = address
+    let _ = x
+    m.miss("vif.write")
+}
+/// A COP2 instruction, including its loads, stores and branches' condition. False when unknown.
+pub fn Machine.cop2(mut m: Machine, op: u32) -> bool needs { std.Unsafe } {
+    let _ = op
+    m.miss("vu0.macro")
+    true
+}
