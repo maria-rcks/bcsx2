@@ -1,0 +1,145 @@
+/// The picture that goes to the screen: two circuits read the graphics memory and are merged.
+namespace bcsx2
+
+pub struct Picture {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// Red, green, blue and 255, row by row.
+    pub rgba: Vec<u8> = []
+}
+
+/// One of the two circuits, from DISPFB and DISPLAY.
+@derive(Copy) struct Circuit {
+    on: bool = false
+    l: Layout = Layout {}
+    base: u32 = 0
+    bw: u32 = 0
+    /// Where it begins in the buffer.
+    from_x: u32 = 0
+    from_y: u32 = 0
+    /// Where it lies on the screen, in units of the video clock and in lines, and how often each
+    /// pixel is repeated.
+    x: u32 = 0
+    y: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    mag_x: u32 = 1
+    mag_y: u32 = 1
+}
+
+@overflow(wrap)
+fn circuit(on: bool, fb: u64, place: u64) -> Circuit {
+    Circuit {
+        on: on && field(fb, 9, 6) != 0
+        l: layout(field(fb, 15, 5))
+        base: field(fb, 0, 9) * 32
+        bw: field(fb, 9, 6)
+        from_x: field(fb, 32, 11)
+        from_y: field(fb, 43, 11)
+        x: field(place, 0, 12)
+        y: field(place, 12, 11)
+        w: field(place, 32, 12) + 1
+        h: field(place, 44, 11) + 1
+        mag_x: field(place, 23, 4) + 1
+        mag_y: field(place, 27, 2) + 1
+    }
+}
+
+/// The circuit's color at a place of the screen, or `.None` outside of it.
+@overflow(wrap)
+fn Circuit.color(c: Circuit, vram: u64, x: u32, y: u32, halved: bool) -> Option<u32> needs { std.Unsafe } {
+    if !c.on || x < c.x || y < c.y || x >= c.x + c.w || y >= c.y + c.h { return .None }
+    let line = (y - c.y) / c.mag_y
+    if halved { line = line >> 1 }
+    let row = c.l.row(c.base, c.bw, (c.from_y + line) & 2047)
+    .Some(from_frame(c.l, c.l.get(vram, c.l.at(row, (c.from_x + (x - c.x) / c.mag_x) & 2047))))
+}
+
+/// What is on the screen now. Both fields of an interlaced picture are in it.
+@overflow(wrap)
+pub fn GsPort.picture(g: GsPort) -> Picture needs { std.Unsafe } {
+    let mode = g.regs[0]
+    let one = circuit((mode & 1) != 0, g.regs[7], g.regs[8])
+    let two = circuit((mode & 2) != 0, g.regs[9], g.regs[10])
+    if !one.on && !two.on { return Picture {} }
+    // With INT and FFMD set, each field shows every line of the buffer.
+    let halved = (g.regs[2] & 3) == 3
+    let first = if one.on { one } else { two }
+    let other = if two.on { two } else { one }
+    let left = if first.x < other.x { first.x } else { other.x }
+    let top = if first.y < other.y { first.y } else { other.y }
+    let right = if first.x + first.w > other.x + other.w { first.x + first.w } else { other.x + other.w }
+    let bottom = if first.y + first.h > other.y + other.h { first.y + first.h } else { other.y + other.h }
+    let step = if first.mag_x < other.mag_x { first.mag_x } else { other.mag_x }
+    let w = (right - left) / step
+    let h = bottom - top
+    let back = g.regs[14].to_u32() & 0xffffff
+    let fixed = (mode & 0x20) != 0
+    let weight = field(mode, 8, 8)
+    let rgba: Vec<u8> = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    for j in 0u32..h {
+        for i in 0u32..w {
+            let x = left + i * step
+            let a = one.color(g.vram, x, top + j, halved)
+            let under = if (mode & 0x80) != 0 { back } else { two.color(g.vram, x, top + j, halved) ?? back }
+            let out = under
+            if a is .Some(over) {
+                let part = if fixed { weight } else { capped((over >> 24) * 2) }
+                out = 0
+                for k in 0u32..3u32 {
+                    let s = k * 8
+                    out |= ((((over >> s) & 255) * part + ((under >> s) & 255) * (255 - part) + 127) / 255) << s
+                }
+            }
+            rgba.push(out.to_u8())
+            rgba.push((out >> 8).to_u8())
+            rgba.push((out >> 16).to_u8())
+            rgba.push(255)
+        }
+    }
+    Picture { w, h, rgba: move rgba }
+}
+
+fn big(mut to: std.bytes.Bytes, x: u32) { to.push_u32_be(x) }
+fn chunk(mut to: std.bytes.Bytes, name: str, data: [u8]) {
+    big(mut to, data.len().to_u32())
+    let body = std.bytes.Bytes.new()
+    body.push_str(name)
+    body.push_bytes(data)
+    to.push_bytes(body)
+    big(mut to, std.hash.crc32(body))
+}
+
+/// The picture as a PNG file.
+@overflow(wrap)
+pub fn Picture.png(p: Picture) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    let wide = p.w.to_u64() * 4
+    for y in 0u64..p.h.to_u64() {
+        raw.push_byte(0)
+        raw.push_bytes(p.rgba[y * wide..(y + 1) * wide])
+    }
+    let a: u32 = 1
+    let b: u32 = 0
+    for c in raw.view_of() {
+        a = (a + c.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    // gzip's middle part is what PNG wants, between other ends.
+    let packed = std.compress.gzip.compress(raw)
+    let data = std.bytes.Bytes.new()
+    data.push_byte(0x78)
+    data.push_byte(0x01)
+    data.push_bytes(packed[10..packed.len() - 8])
+    big(mut data, (b << 16) | a)
+    let head = std.bytes.Bytes.new()
+    big(mut head, p.w)
+    big(mut head, p.h)
+    head.push_bytes(b"\x08\x06\x00\x00\x00")
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", data)
+    chunk(mut out, "IEND", b"")
+    out.into_vec()
+}

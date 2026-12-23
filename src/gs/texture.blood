@@ -1,0 +1,189 @@
+/// Textures: the palette memory, and reading one or several texels for a pixel.
+namespace bcsx2
+
+@derive(Copy) pub struct Texture {
+    pub l: Layout = Layout {}
+    /// Base and width of the 7 sizes.
+    pub base: [u32; 7] = [0; 7]
+    pub bw: [u32; 7] = [0; 7]
+    /// Size as powers of two.
+    pub tw: u32 = 0
+    pub th: u32 = 0
+    /// 0 repeat, 1 clamp, 2 clamp to a region, 3 repeat a region.
+    pub wrap_u: u32 = 0
+    pub wrap_v: u32 = 0
+    pub min_u: i32 = 0
+    pub max_u: i32 = 0
+    pub min_v: i32 = 0
+    pub max_v: i32 = 0
+    /// The texture has an alpha, and how its color goes with that of the vertices.
+    pub alpha: bool = false
+    pub how: u32 = 0
+    pub indexed: bool = false
+    /// Alpha for formats that have none or one bit, and whether black is clear.
+    pub ta0: u32 = 0
+    pub ta1: u32 = 0
+    pub aem: bool = false
+    /// Level of detail.
+    pub near: bool = false
+    pub far: u32 = 0
+    pub levels: u32 = 0
+    pub fixed: bool = false
+    pub lod_shift: u32 = 0
+    pub lod_add: i32 = 0
+}
+
+/// Loads the palette memory if the low bits of `tex0` ask for it.
+@overflow(wrap)
+fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe } {
+    let l = layout(((tex0 >> 20) & 0x3f).to_u32())
+    if l.bits > 8 { return }
+    let from = ((tex0 >> 37) & 0x3fff).to_u32()
+    match tex0 >> 61 {
+        1 => {}
+        2 => g.clut_from[0] = from
+        3 => g.clut_from[1] = from
+        4 => {
+            if g.clut_from[0] == from { return }
+            g.clut_from[0] = from
+        }
+        5 => {
+            if g.clut_from[1] == from { return }
+            g.clut_from[1] = from
+        }
+        _ => return
+    }
+    let c = layout(((tex0 >> 51) & 15).to_u32())
+    let first = ((tex0 >> 56) & 31).to_u32() * 16
+    let n: u32 = if l.bits == 8 { 256 } else { 16 }
+    let straight = ((tex0 >> 55) & 1) != 0
+    let how = g.r[0x1c]
+    let bw = if straight { (how & 0x3f).to_u32() } else { 1 }
+    for i in 0u32..n {
+        let x = i & 7
+        let y = i >> 3
+        if straight {
+            x = ((how >> 6) & 0x3f).to_u32() * 16 + i
+            y = ((how >> 12) & 0x3ff).to_u32()
+        } else if n == 256 {
+            // 16 by 16 entries, with bits 3 and 4 of the index the other way round.
+            x = (i & 7) | ((i >> 1) & 8)
+            y = ((i >> 4) & 14) | ((i >> 3) & 1)
+        }
+        let color = c.get(g.vram, c.at(c.row(from, bw, y), x))
+        let to = first + i
+        if c.bits == 16 { g.clut[(to & 511).to_u64()] = color.to_u16() } else {
+            g.clut[(to & 255).to_u64()] = color.to_u16()
+            g.clut[((to & 255) + 256).to_u64()] = (color >> 16).to_u16()
+        }
+    }
+    g.stale = true
+}
+
+/// A color of 16 bits as one of 32, with the alpha that TEXA gives.
+@inline @overflow(wrap) fn Texture.wide(t: Texture, x: u32) -> u32 {
+    let rgb = ((x & 0x1f) << 3) | ((x & 0x3e0) << 6) | ((x & 0x7c00) << 9)
+    let a = if (x & 0x8000) != 0 { t.ta1 } else if t.aem && rgb == 0 { 0 } else { t.ta0 }
+    rgb | (a << 24)
+}
+
+/// Works out the 16 or 256 colors that the texture will use.
+@overflow(wrap)
+fn GsPort.fill_pal(mut g: GsPort, t: Texture, tex0: u64) {
+    let c = layout(((tex0 >> 51) & 15).to_u32())
+    let first = ((tex0 >> 56) & 31).to_u32() * 16
+    let n: u32 = if t.l.bits == 8 { 256 } else { 16 }
+    for i in 0u32..n {
+        let from = first + i
+        g.pal[i.to_u64()] = if c.bits == 16 { t.wide(g.clut[(from & 511).to_u64()].to_u32()) } else {
+            let x = g.clut[(from & 255).to_u64()].to_u32() | (g.clut[((from & 255) + 256).to_u64()].to_u32() << 16)
+            if c.bits == 24 { t.short(x) } else { x }
+        }
+    }
+}
+@inline @overflow(wrap) fn Texture.short(t: Texture, x: u32) -> u32 {
+    let rgb = x & 0xffffff
+    rgb | (if t.aem && rgb == 0 { 0u32 } else { t.ta0 } << 24)
+}
+
+@inline @overflow(wrap) fn wrapped(at: i32, size: u32, how: u32, lo: i32, hi: i32, level: u32) -> u32 {
+    let last = (1i32 << (if size > level { size - level } else { 0u32 }).to_i32()) - 1
+    let out = match how {
+        0 => at & last
+        1 => if at < 0 { 0 } else if at > last { last } else { at }
+        2 => {
+            let a = lo >> level.to_i32()
+            let b = hi >> level.to_i32()
+            if at < a { a } else if at > b { b } else { at }
+        }
+        _ => (at & (lo >> level.to_i32())) | (hi >> level.to_i32())
+    }
+    out.to_u32() & 2047
+}
+
+/// One texel as a color of 32 bits.
+@overflow(wrap)
+fn GsPort.texel(g: GsPort, t: Texture, level: u32, u: i32, v: i32) -> u32 needs { std.Unsafe } {
+    let x = wrapped(u, t.tw, t.wrap_u, t.min_u, t.max_u, level)
+    let y = wrapped(v, t.th, t.wrap_v, t.min_v, t.max_v, level)
+    let i = (level % 7).to_u64()
+    let raw = t.l.get(g.vram, t.l.at(t.l.row(t.base[i], t.bw[i], y), x))
+    if t.indexed { g.pal[(raw & 255).to_u64()] } else if t.l.bits == 32 { raw } else if t.l.bits == 24 { t.short(raw) } else { t.wide(raw) }
+}
+
+/// Four texels, weighed by the 4 bits behind the point of `u` and `v` (which have 16).
+@overflow(wrap)
+fn GsPort.smooth(g: GsPort, t: Texture, level: u32, u: i32, v: i32) -> u32 needs { std.Unsafe } {
+    let u = u - 0x8000
+    let v = v - 0x8000
+    let fu = ((u >> 12) & 15).to_u32()
+    let fv = ((v >> 12) & 15).to_u32()
+    let x = u >> 16
+    let y = v >> 16
+    let a = g.texel(t, level, x, y)
+    let b = g.texel(t, level, x + 1, y)
+    let c = g.texel(t, level, x, y + 1)
+    let d = g.texel(t, level, x + 1, y + 1)
+    let out: u32 = 0
+    for i in 0u32..4u32 {
+        let s = i * 8
+        let top = ((a >> s) & 255) * (16 - fu) + ((b >> s) & 255) * fu
+        let low = ((c >> s) & 255) * (16 - fu) + ((d >> s) & 255) * fu
+        out |= ((top * (16 - fv) + low * fv) >> 8) << s
+    }
+    out
+}
+
+/// The texture's color at `u`, `v`, in texels with 16 bits behind the point. `lod` has 4.
+@overflow(wrap)
+fn GsPort.sample(g: GsPort, t: Texture, u: i32, v: i32, lod: i32) -> u32 needs { std.Unsafe } {
+    if lod <= 0 { return if t.near { g.smooth(t, 0, u, v) } else { g.texel(t, 0, u >> 16, v >> 16) } }
+    // Bit 0 smooths inside a level. 2 and 4 take one level, 3 and 5 go between two.
+    let inside = t.far == 1 || t.far >= 4
+    let level: u32 = 0
+    let part: u32 = 0
+    if t.far >= 2 {
+        let most = t.levels.to_i32() << 4
+        let at = if lod > most { most } else { lod }
+        if t.far == 2 || t.far == 4 { level = ((at + 8) >> 4).to_u32() } else {
+            level = (at >> 4).to_u32()
+            part = (at & 15).to_u32()
+        }
+        if level > t.levels { level = t.levels }
+    }
+    let a = g.level(t, level, u, v, inside)
+    if part == 0 || level >= t.levels { return a }
+    let b = g.level(t, level + 1, u, v, inside)
+    let out: u32 = 0
+    for i in 0u32..4u32 {
+        let s = i * 8
+        out |= ((((a >> s) & 255) * (16 - part) + ((b >> s) & 255) * part) >> 4) << s
+    }
+    out
+}
+@inline @overflow(wrap)
+fn GsPort.level(g: GsPort, t: Texture, level: u32, u: i32, v: i32, inside: bool) -> u32 needs { std.Unsafe } {
+    let u = u >> level.to_i32()
+    let v = v >> level.to_i32()
+    if inside { g.smooth(t, level, u, v) } else { g.texel(t, level, u >> 16, v >> 16) }
+}

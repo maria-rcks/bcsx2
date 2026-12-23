@@ -3,7 +3,7 @@
 namespace bcsx2
 
 /// One transfer. `tell` interrupts whoever receives it.
-pub struct Transfer { id: u32, to: u32, data: Vec<u8>, tell: bool }
+pub struct SifTransfer { id: u32, to: u32, data: Vec<u8>, tell: bool }
 
 pub struct Sif {
     /// Message addresses of both sides, the flags of the main processor, and the control register.
@@ -11,8 +11,8 @@ pub struct Sif {
     pub kernel_regs: [u32; 8] = [0; 8]
     /// Flags that the second processor sets and the main one clears: up and running.
     pub smflag: u32 = 0x70000
-    to_ee: std.VecDeque<Transfer>
-    from_ee: std.VecDeque<Transfer>
+    to_ee: std.VecDeque<SifTransfer>
+    from_ee: std.VecDeque<SifTransfer>
     next_id: u32 = 0
     /// Where the main processor reads messages.
     inbox: u32 = 0
@@ -31,7 +31,7 @@ pub struct Sif {
 pub fn Sif.new() -> Sif { Sif { to_ee: std.VecDeque.new(), from_ee: std.VecDeque.new(), handlers: Map.new() } }
 
 /// Bytes of the transfer that is next, or `NEVER` without one.
-fn front_size(q: std.VecDeque<Transfer>) -> u64 { if q.front() is .Some(t) { t.data.len() } else { NEVER } }
+fn front_size(q: std.VecDeque<SifTransfer>) -> u64 { if q.front() is .Some(t) { t.data.len() } else { NEVER } }
 
 /// Whether transfer `id` to the main processor hasn't left yet.
 pub fn Sif.waits(s: Sif, id: u32) -> bool {
@@ -103,11 +103,11 @@ pub fn Machine.sif_set_dma(mut m: Machine, list: u32, count: u32) needs { std.Un
         let attributes = m.mem.word(list + i * 16 + 12)
         let data: Vec<u8> = []
         for k in 0u32..size / 4 { data.push_u32_le(m.mem.word((from & 0xfffffffc) + k * 4)) }
-        m.sif_push(Transfer { id: m.sif.next_id, to, data: move data, tell: (attributes & 4) != 0 })
+        m.sif_push(SifTransfer { id: m.sif.next_id, to, data: move data, tell: (attributes & 4) != 0 })
     }
     m.answer(sx(m.sif.next_id))
 }
-fn Machine.sif_push(mut m: Machine, move t: Transfer) needs { std.Unsafe, Host } {
+fn Machine.sif_push(mut m: Machine, move t: SifTransfer) needs { std.Unsafe, Host } {
     m.iop_catch_up()
     let first = m.sif.from_ee.is_empty()
     let size = t.data.len()
@@ -137,7 +137,7 @@ pub fn Machine.sif_from_ee(mut m: Machine, from: u32, n: u32) needs { std.Unsafe
         m.sif.stream_to = to + part
         m.sif.stream_left = m.sif.stream_left - part
         m.sif.next_id += 1
-        m.sif_push(Transfer { id: m.sif.next_id, to: to & 0x1fffff, data: move data, tell: m.sif.stream_left == 0 && (to & 0x40000000) != 0 })
+        m.sif_push(SifTransfer { id: m.sif.next_id, to: to & 0x1fffff, data: move data, tell: m.sif.stream_left == 0 && (to & 0x40000000) != 0 })
         i += (part + 15) / 16
     }
 }
@@ -168,7 +168,7 @@ fn Machine.sif_send(mut m: Machine, to: u32, move data: Vec<u8>, tell: bool) -> 
     let id = m.sif.next_id
     let first = m.sif.to_ee.is_empty()
     let size = data.len()
-    m.sif.to_ee.push_back(Transfer { id, to, data: move data, tell })
+    m.sif.to_ee.push_back(SifTransfer { id, to, data: move data, tell })
     if first { m.iop_plan(.ToEe, sif_time(size)) }
     id
 }

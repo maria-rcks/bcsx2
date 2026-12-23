@@ -1,38 +1,331 @@
-/// The two vector units and their interfaces, as the rest of the console sees them. Nothing is
-/// computed yet. See docs/parts.md.
+/// The two vector units as the rest of the console sees them: when they run, and COP2, through which
+/// the main processor uses VU0 itself. See docs/parts.md.
 namespace bcsx2
 
-pub struct VuPort { pub started: bool = false }
+pub struct VuPort {
+    pub unit: [Vu; 2] = [Vu.new(0), Vu.new(1)]
+    pub vif: [Vif; 2] = [Vif {}, Vif {}]
+    /// Where the next VCALLMSR starts.
+    pub start_at: u32 = 0
+    /// The packet that VU1 sends on path 1: its next quadword and how many are left.
+    pub kick_at: u32 = 0
+    pub kick_left: u32 = 0
+    pub kick_held: bool = false
+}
 
-/// `n` times 16 bytes for vector interface `which`. Says how many were taken.
-pub fn Machine.vif_feed(mut m: Machine, which: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
-    let _ = at
-    m.miss("vif$which")
-    n
-}
-/// The upper half of a DMA tag, which goes to the vector interface before the data.
-pub fn Machine.vif_tag(mut m: Machine, which: u32, x: u64) needs { std.Unsafe, Host } {
-    let _ = x
-    m.miss("vif$which.tag")
-}
-pub fn Machine.vif_read(mut m: Machine, address: u32) -> u32 {
-    let _ = address
-    m.miss("vif.read")
-    0
-}
-pub fn Machine.vif_write(mut m: Machine, address: u32, x: u32) {
-    let _ = address
-    let _ = x
-    m.miss("vif.write")
-}
-/// A COP2 instruction that was read at `pc`, including LQC2, SQC2 and the branches (`Cpu.branch`).
-/// False when there is no such instruction.
-pub fn Machine.cop2(mut m: Machine, op: u32, pc: u32) -> bool needs { std.Unsafe, Host } {
-    let _ = op
-    let _ = pc
-    m.miss("vu0.macro")
-    true
+/// How long a unit runs at a time, in cycles, while nobody asks for its state.
+pub const SLICE: u64 = 256
+
+/// Starts unit `which` at instruction `pc`.
+pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
+    m.vu.unit[(which & 1).to_u64()].start(pc, m.cpu.cycles)
+    if m.trace { m.note("vu$which starts at ${hex(pc)}") }
+    m.plan(.Vu, SLICE)
 }
 
 /// The time that was planned with `Event.Vu` has come.
-pub fn Machine.vu_due(mut m: Machine) needs { std.Unsafe, Host } { m.miss("vu.event") }
+pub fn Machine.vu_due(mut m: Machine) needs { std.Unsafe, Host } {
+    m.vu_catch_up(0)
+    m.vu_catch_up(1)
+    for which in 0u32..2u32 {
+        let w = which.to_u64()
+        if m.vu.vif[w].waits && !m.vu.unit[w].running { m.vif_wake(which) }
+    }
+    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.kick_left > 0 || m.vu.vif[0].waits || m.vu.vif[1].waits { m.plan(.Vu, SLICE) }
+}
+
+/// Runs unit `which` up to now.
+pub fn Machine.vu_catch_up(mut m: Machine, which: u32) needs { std.Unsafe, Host } { m.vu_run(which, m.cpu.cycles) }
+
+fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    if w == 1 { m.vu_kick_on() }
+    while m.vu.unit[w].running {
+        // A second packet waits for the first, and the unit with it.
+        if w == 1 && m.vu.kick_held {
+            if m.vu.kick_left > 0 { return }
+            m.vu.kick_held = false
+            m.vu_kick()
+        }
+        let mem = m.mem
+        let halt = m.vu.unit[w].run(mem, until)
+        match halt {
+            .Time => return
+            .Kick => if m.vu.kick_left > 0 { m.vu.kick_held = true } else { m.vu_kick() }
+            .Window => m.vu_window()
+            .Ended => {}
+        }
+        if !m.vu.unit[w].running { m.vu_ended(which) }
+    }
+}
+
+fn Machine.vu_ended(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    m.vu.unit[w].flush()
+    if m.vu.unit[w].stopped_by != 0 { m.raise(6 + which) }
+    if m.vu.vif[w].waits { m.vif_wake(which) }
+}
+
+/// Sends the packet at `kick`. Its own tags say how long it is.
+@overflow(wrap)
+fn Machine.vu_kick(mut m: Machine) needs { std.Unsafe, Host } {
+    let data = m.mem.vu + 0xc000
+    let first = m.vu.unit[1].kick & 0x3ff
+    let at = first
+    let size: u32 = 0
+    while size < 0x400 {
+        let tag = peek64(data + (at & 0x3ff).to_u64() * 16)
+        let loops = (tag & 0x7fff).to_u32()
+        let kinds = (tag >> 60).to_u32()
+        if kinds == 0 { kinds = 16 }
+        let body = match ((tag >> 58) & 3).to_u32() { 0 => loops * kinds, 1 => (loops * kinds + 1) >> 1, _ => loops }
+        size += 1 + body
+        at += 1 + body
+        if (tag & 0x8000) != 0 { break }
+    }
+    if size > 0x400 { size = 0x400 }
+    m.vu.kick_at = first
+    m.vu.kick_left = size
+    // The bus carries 16 bytes in two cycles, and the next packet waits for this one.
+    let busy = m.vu.unit[1].kick_until
+    if busy > m.vu.unit[1].time { m.vu.unit[1].time = busy }
+    m.vu.unit[1].kick_until = m.vu.unit[1].time + size.to_u64() * 2
+    m.vu_kick_on()
+}
+
+/// Hands on what is left of the packet.
+@overflow(wrap)
+fn Machine.vu_kick_on(mut m: Machine) needs { std.Unsafe, Host } {
+    while m.vu.kick_left > 0 {
+        let at = m.vu.kick_at & 0x3ff
+        let some = if m.vu.kick_left < 0x400 - at { m.vu.kick_left } else { 0x400 - at }
+        let gone = m.gif_feed(1, m.mem.vu + 0xc000 + at.to_u64() * 16, some)
+        m.vu.kick_at = at + gone
+        m.vu.kick_left = m.vu.kick_left - gone
+        if gone < some { return }
+    }
+    if m.vu.vif[1].waits && !m.vu.unit[1].running { m.vif_wake(1) }
+}
+
+/// VU0 reads or writes a register of VU1 through its data memory.
+@overflow(wrap)
+fn Machine.vu_window(mut m: Machine) {
+    let what = m.vu.unit[0].window
+    m.vu.unit[0].window = 0
+    let slot = (what >> 16) & 0x3f
+    let r = (what >> 8) & 31
+    let dest = what & 15
+    let whole = (what & 0x20000000) != 0
+    if (what & 0x40000000) != 0 {
+        for f in 0u32..4u32 {
+            if (dest & one(f)) == 0 { continue }
+            let x = if whole { m.vu.unit[0].get_vi(r) } else { m.vu.unit[0].get(r, f) }
+            if slot < 32 { if slot != 0 { m.vu.unit[1].vf[(slot * 4 + f).to_u64()] = x } } else if f == 0 {
+                if slot < 48 { m.vu.unit[1].set_vi(slot - 32, x) } else {
+                    match slot {
+                        48 => m.vu.unit[1].status = x & 0xfff
+                        49 => m.vu.unit[1].mac = x & 0xffff
+                        50 => m.vu.unit[1].clip = x & 0xffffff
+                        52 => m.vu.unit[1].r = x & 0x7fffff
+                        53 => m.vu.unit[1].i = x
+                        54 => m.vu.unit[1].q = x
+                        55 => m.vu.unit[1].p = x
+                        _ => m.miss("vu0.window $slot")
+                    }
+                }
+            }
+        }
+        return
+    }
+    let x: [u32; 4] = [0; 4]
+    if slot < 32 { for f in 0u32..4u32 { x[f.to_u64()] = m.vu.unit[1].get(slot, f) } } else {
+        x[0] = if slot < 48 { m.vu.unit[1].get_vi(slot - 32) } else {
+            match slot {
+                48 => m.vu.unit[1].status, 49 => m.vu.unit[1].mac, 50 => m.vu.unit[1].clip, 52 => m.vu.unit[1].r
+                53 => m.vu.unit[1].i, 54 => m.vu.unit[1].q, 55 => m.vu.unit[1].p, 58 => m.vu.unit[1].pc, _ => 0
+            }
+        }
+    }
+    if whole { for f in 0u32..4u32 { if (dest & one(f)) != 0 { m.vu.unit[0].set_vi(r, x[f.to_u64()]) } } } else { m.vu.unit[0].put(r, dest, x) }
+}
+
+/// Runs VU0 until its program ends or lets the main processor go on. False while it does neither:
+/// then the instruction at `pc` runs again, and time and interrupts go on in between.
+@overflow(wrap)
+fn Machine.vu0_wait(mut m: Machine, pc: u32, release: bool) -> bool needs { std.Unsafe, Host } {
+    m.vu_catch_up(0)
+    let turns: u64 = 0
+    while m.vu.unit[0].running && !(release && m.vu.unit[0].released) {
+        if turns == 16 {
+            m.cpu.next = m.cpu.pc
+            m.cpu.pc = pc
+            return false
+        }
+        turns += 1
+        m.vu_run(0, m.cpu.cycles + 64)
+        if m.vu.unit[0].time > m.cpu.cycles { m.cpu.cycles = m.vu.unit[0].time }
+    }
+    m.vu.unit[0].released = false
+    true
+}
+
+/// A COP2 instruction that was read at `pc`, including LQC2, SQC2 and the branches (`Cpu.branch`).
+/// False when there is no such instruction.
+@overflow(wrap)
+pub fn Machine.cop2(mut m: Machine, op: u32, pc: u32) -> bool needs { std.Unsafe, Host } {
+    let rs = (op >> 21) & 31
+    let rt = (op >> 16) & 31
+    let rd = (op >> 11) & 31
+    if (op >> 26) != 0x12 {
+        if !m.vu0_wait(pc, false) { return true }
+        let a = m.cpu.w(rs) + sx16(op.to_u16())
+        if (op >> 26) == 0x36 {
+            let x = m.read128(a)
+            m.vu.unit[0].set_quad(rt, x)
+        } else {
+            let x = m.vu.unit[0].quadword(rt)
+            m.write128(a, x)
+        }
+        return true
+    }
+    if rs >= 16 {
+        if !m.vu0_wait(pc, false) { return true }
+        return m.macro_op(op)
+    }
+    if rs == 8 {
+        // The condition is that VU1 runs.
+        m.vu_catch_up(1)
+        m.cpu.branch(op, pc, m.vu.unit[1].running == ((rt & 1) != 0), (rt & 2) != 0)
+        return true
+    }
+    // With the interlock bit it waits for the program, and moving into VU0 waits for its M bit too.
+    if (op & 1) != 0 && !m.vu0_wait(pc, rs == 5 || rs == 6) { return true }
+    m.vu_catch_up(0)
+    match rs {
+        1 => m.cpu.set_q(rt, m.vu.unit[0].quadword(rd))
+        2 => {
+            let x = m.control_read(rd)
+            m.cpu.set(rt, sx(x))
+        }
+        5 => {
+            let x = m.cpu.q(rt)
+            m.vu.unit[0].set_quad(rd, x)
+        }
+        6 => m.control_write(rd, m.cpu.w(rt), pc)
+        _ => return false
+    }
+    true
+}
+
+pub fn Vu.quadword(v: Vu, r: u32) -> Q { qw(v.get(r, 0), v.get(r, 1), v.get(r, 2), v.get(r, 3)) }
+fn Vu.set_quad(mut v: Vu, r: u32, x: Q) {
+    if (r & 31) == 0 { return }
+    for f in 0u32..4u32 { v.vf[((r & 31) * 4 + f).to_u64()] = x.w(f) }
+}
+
+/// An instruction of VU0 that the main processor carries out. It finishes at once, except for Q.
+@overflow(wrap)
+fn Machine.macro_op(mut m: Machine, op: u32) -> bool needs { std.Unsafe, Host } {
+    let low = op & 63
+    if low == 0x38 || low == 0x39 {
+        let at = if low == 0x38 { (op >> 6) & 0x7fff } else { m.vu.start_at }
+        m.vu.unit[0].top = 0
+        m.vu.unit[0].itop = m.vu.vif[0].itop
+        m.vu_start(0, at)
+        return true
+    }
+    if m.vu.unit[0].time < m.cpu.cycles { m.vu.unit[0].time = m.cpu.cycles }
+    let mem = m.mem
+    let id = special(op)
+    if low < 0x30 || (low >= 0x3c && id < 0x30) {
+        m.vu.unit[0].wait_upper(op)
+        m.vu.unit[0].settle()
+        let up = m.vu.unit[0].upper(op)
+        m.vu.unit[0].put(up.to, up.dest, up.x)
+    } else {
+        // Bit 31 marks the same instruction in a program.
+        m.vu.unit[0].wait_lower(op | 0x80000000)
+        m.vu.unit[0].settle()
+        m.vu.unit[0].lower_special(op, mem)
+        if m.vu.unit[0].window != 0 { m.vu_window() }
+    }
+    if m.vu.unit[0].time > m.cpu.cycles { m.cpu.cycles = m.vu.unit[0].time }
+    true
+}
+
+/// The control registers: 0 to 15 are the whole-number registers.
+fn Machine.control_read(mut m: Machine, r: u32) -> u32 needs { std.Unsafe, Host } {
+    if r < 16 { return m.vu.unit[0].get_vi(r) }
+    if !m.vu.unit[0].running { m.vu.unit[0].flush_flags() }
+    match r {
+        16 => m.vu.unit[0].status
+        17 => m.vu.unit[0].mac
+        18 => m.vu.unit[0].clip
+        19 => 0x2e30
+        20 => m.vu.unit[0].r
+        21 => m.vu.unit[0].i
+        22 => m.vu.unit[0].q
+        24 => 0x0c0c
+        26 => m.vu.unit[0].pc
+        27 => m.vu.start_at
+        29 => {
+            m.vu_catch_up(1)
+            // It can change between two events.
+            if m.vu.unit[0].running || m.vu.unit[1].running { m.unsteady = true }
+            m.vu.unit[0].state() | (m.vu.unit[1].state() << 8)
+        }
+        31 => m.vu.unit[1].started_at
+        _ => 0
+    }
+}
+
+/// A unit's half of VPU-STAT: it runs, or the D or T bit stopped it.
+fn Vu.state(v: Vu) -> u32 { (if v.running { 1u32 } else { 0 }) | (v.stopped_by << 1) }
+
+/// Lets flags finish, but not Q: whoever wants that waits for it.
+@overflow(wrap)
+fn Vu.flush_flags(mut v: Vu) {
+    let q_at = v.q_at
+    let now = v.time
+    v.q_at = 0
+    v.time = NEVER
+    v.settle()
+    v.time = now
+    v.q_at = q_at
+}
+
+@overflow(wrap)
+fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Unsafe, Host } {
+    if r < 16 { return m.vu.unit[0].set_vi(r, x) }
+    if r < 23 && !m.vu.unit[0].running { m.vu.unit[0].flush_flags() }
+    match r {
+        // Only the sticky half can be written, and the flags of the last result not at all.
+        16 => m.vu.unit[0].status = (m.vu.unit[0].status & 0x3f) | (x & 0xfc0)
+        18 => m.vu.unit[0].clip = x & 0xffffff
+        20 => m.vu.unit[0].r = x & 0x7fffff
+        21 => m.vu.unit[0].i = x
+        22 => m.vu.unit[0].q = x
+        27 => m.vu.start_at = x & 0xffff
+        28 => {
+            for which in 0u32..2u32 {
+                let w = which.to_u64()
+                let bits = x >> (which * 8)
+                m.vu.unit[w].on_d = (bits & 4) != 0
+                m.vu.unit[w].on_t = (bits & 8) != 0
+                if (bits & 3) != 0 {
+                    m.vu.unit[w].running = false
+                    m.vu.unit[w].ending = false
+                    if m.vu.vif[w].waits { m.vif_wake(which) }
+                }
+            }
+        }
+        31 => {
+            // It waits for the program before. An endless one is replaced.
+            m.vu_run(1, m.cpu.cycles + 0x100000)
+            m.vu.unit[1].started_at = x & 0xffff
+            m.vu_start(1, x)
+        }
+        _ => {}
+    }
+    let _ = pc
+}

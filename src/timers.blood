@@ -77,6 +77,7 @@ fn Machine.timers_due(mut m: Machine) {
 pub fn Machine.timer_read(mut m: Machine, address: u32) -> u32 {
     let i = ((address >> 11) & 3).to_u64()
     m.timers.settle(i, m.cpu.cycles)
+    m.unsteady = true
     match (address >> 4) & 0xf { 0 => m.timers.count[i], 1 => m.timers.mode[i], 2 => m.timers.compare[i], _ => m.timers.hold[i] }
 }
 

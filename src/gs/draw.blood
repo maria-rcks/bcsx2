@@ -1,0 +1,454 @@
+/// From registers and vertices to rows of pixels.
+namespace bcsx2
+
+/// What the registers say about the next primitive.
+@derive(Copy) pub struct Draw {
+    pub mode: u32 = 0
+    pub fb: Layout = Layout {}
+    pub fb_base: u32 = 0
+    pub bw: u32 = 0
+    /// Bits of the color that stay, as they lie in 32 bits.
+    pub keep: u32 = 0
+    pub zb: Layout = Layout {}
+    pub z_base: u32 = 0
+    pub z_write: bool = false
+    /// 0 never, 1 always, 2 at least, 3 more.
+    pub z_test: u32 = 1
+    pub z_max: u32 = 0xffffffff
+    /// Drawing stays inside, the ends included.
+    pub left: i32 = 0
+    pub right: i32 = 0
+    pub top: i32 = 0
+    pub bottom: i32 = 0
+    pub off_x: i32 = 0
+    pub off_y: i32 = 0
+    pub alpha_test: u32 = 1
+    pub alpha_ref: u32 = 0
+    pub alpha_fail: u32 = 0
+    /// 0 no test of the alpha that is there, 1 it has to be clear, 2 set.
+    pub there: u32 = 0
+    /// Which colors and alpha are blended (ALPHA).
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub d: u32 = 0
+    pub fix: i32 = 0
+    pub only_high: bool = false
+    pub force: u32 = 0
+    pub clamp: bool = true
+    pub dither: bool = false
+    pub dither_by: [i32; 16] = [0; 16]
+    pub fog: [u32; 3] = [0; 3]
+    /// Rows that aren't drawn: 2 even, 3 odd.
+    pub skip: u32 = 0
+    pub tex: Texture = Texture {}
+}
+
+pub const SMOOTH: u32 = 8
+pub const TEXTURED: u32 = 16
+pub const FOGGED: u32 = 32
+pub const BLENDED: u32 = 64
+pub const EDGES: u32 = 128
+pub const STRAIGHT: u32 = 256
+
+@inline @overflow(wrap) fn field(x: u64, at: u64, n: u64) -> u32 { ((x >> at) & ((1u64 << n) - 1)).to_u32() }
+
+/// Works out `draw` from the registers.
+@overflow(wrap)
+fn GsPort.settle(mut g: GsPort) {
+    g.stale = false
+    let mode = g.mode()
+    let c = ((mode >> 9) & 1).to_u64()
+    let frame = g.r[0x4c + c]
+    let zbuf = g.r[0x4e + c]
+    let tests = g.r[0x47 + c]
+    let alpha = g.r[0x42 + c]
+    let scissor = g.r[0x40 + c]
+    let offset = g.r[0x18 + c]
+    let zb = layout(field(zbuf, 24, 4) | 0x30)
+    let z_test = if field(tests, 16, 1) == 0 { 1 } else { field(tests, 17, 2) }
+    let fog = g.r[0x3d]
+    let d = Draw {
+        mode
+        fb: layout(field(frame, 24, 6))
+        fb_base: field(frame, 0, 9) * 32
+        bw: field(frame, 16, 6)
+        keep: (frame >> 32).to_u32()
+        zb
+        z_base: field(zbuf, 0, 9) * 32
+        // Programs turn the test off without giving a depth buffer, so nothing may be written either.
+        z_write: field(zbuf, 32, 1) == 0 && field(tests, 16, 1) != 0
+        z_test
+        z_max: if zb.bits == 32 { 0xffffffff } else { (1u32 << zb.bits) - 1 }
+        left: field(scissor, 0, 11).to_i32()
+        right: field(scissor, 16, 11).to_i32()
+        top: field(scissor, 32, 11).to_i32()
+        bottom: field(scissor, 48, 11).to_i32()
+        off_x: field(offset, 0, 16).to_i32()
+        off_y: field(offset, 32, 16).to_i32()
+        alpha_test: if field(tests, 0, 1) == 0 { 1 } else { field(tests, 1, 3) }
+        alpha_ref: field(tests, 4, 8)
+        alpha_fail: field(tests, 12, 2)
+        there: if field(tests, 14, 1) == 0 { 0 } else { 1 + field(tests, 15, 1) }
+        a: field(alpha, 0, 2)
+        b: field(alpha, 2, 2)
+        c: field(alpha, 4, 2)
+        d: field(alpha, 6, 2)
+        fix: field(alpha, 32, 8).to_i32()
+        only_high: (g.r[0x49] & 1) != 0
+        force: field(g.r[0x4a + c], 0, 1) << 31
+        clamp: (g.r[0x46] & 1) != 0
+        fog: [field(fog, 0, 8), field(fog, 8, 8), field(fog, 16, 8)]
+        skip: field(g.r[0x22], 0, 2)
+    }
+    d.dither = (g.r[0x45] & 1) != 0 && d.fb.bits == 16
+    if d.dither {
+        for i in 0u64..16u64 { d.dither_by[i] = (field(g.r[0x44], i * 4, 3) << 29).to_i32() >> 29 }
+    }
+    if (mode & TEXTURED) != 0 {
+        d.tex = g.settle_texture(c)
+        if d.tex.indexed { g.fill_pal(d.tex, g.r[0x06 + c]) }
+    }
+    g.draw = d
+}
+
+@overflow(wrap)
+fn GsPort.settle_texture(mut g: GsPort, c: u64) -> Texture {
+    let tex0 = g.r[0x06 + c]
+    let tex1 = g.r[0x14 + c]
+    let how = g.r[0x08 + c]
+    let texa = g.r[0x3b]
+    let l = layout(field(tex0, 20, 6))
+    let t = Texture {
+        l
+        tw: at_most(field(tex0, 26, 4), 10)
+        th: at_most(field(tex0, 30, 4), 10)
+        wrap_u: field(how, 0, 2)
+        wrap_v: field(how, 2, 2)
+        min_u: field(how, 4, 10).to_i32()
+        max_u: field(how, 14, 10).to_i32()
+        min_v: field(how, 24, 10).to_i32()
+        max_v: field(how, 34, 10).to_i32()
+        alpha: field(tex0, 34, 1) != 0
+        how: field(tex0, 35, 2)
+        indexed: l.bits <= 8
+        ta0: field(texa, 0, 8)
+        ta1: field(texa, 32, 8)
+        aem: field(texa, 15, 1) != 0
+        near: field(tex1, 5, 1) != 0
+        far: at_most(field(tex1, 6, 3), 5)
+        levels: at_most(field(tex1, 2, 3), 6)
+        fixed: field(tex1, 0, 1) != 0
+        lod_shift: field(tex1, 19, 2)
+        lod_add: (field(tex1, 32, 12) << 20).to_i32() >> 20
+    }
+    t.base[0] = field(tex0, 0, 14)
+    t.bw[0] = field(tex0, 14, 6)
+    let m1 = g.r[0x34 + c]
+    let m2 = g.r[0x36 + c]
+    for i in 0u64..3u64 {
+        t.base[i + 1] = field(m1, i * 20, 14)
+        t.bw[i + 1] = field(m1, i * 20 + 14, 6)
+        t.base[i + 4] = field(m2, i * 20, 14)
+        t.bw[i + 4] = field(m2, i * 20 + 14, 6)
+    }
+    if field(tex1, 9, 1) != 0 {
+        // Levels 1 to 3 follow the texture without a gap.
+        let room = if l.units == 20 { 32u32 } else { l.bits }
+        for i in 1u64..4u64 {
+            let up = i.to_u32() - 1
+            let area = ((1u32 << t.tw) >> up) * ((1u32 << t.th) >> up)
+            t.base[i] = (t.base[i - 1] + ((area * room) >> 11)) & 0x3fff
+            t.bw[i] = t.bw[0] >> i.to_u32()
+        }
+    }
+    t
+}
+@inline fn at_most(n: u32, most: u32) -> u32 { if n > most { most } else { n } }
+
+/// A value that changes evenly over the picture, with 24 bits behind the point. It may wrap on the
+/// way: inside the primitive it is right again.
+@derive(Copy) pub struct Plane { pub at: i64 = 0, pub dx: i64 = 0, pub dy: i64 = 0 }
+/// The same in floats, counted from the first vertex.
+@derive(Copy) pub struct Slope { pub at: f32 = 0.0, pub dx: f32 = 0.0, pub dy: f32 = 0.0 }
+
+@derive(Copy) pub struct Shape {
+    pub r: Plane = Plane {}
+    pub g: Plane = Plane {}
+    pub b: Plane = Plane {}
+    pub a: Plane = Plane {}
+    pub f: Plane = Plane {}
+    pub z: Plane = Plane {}
+    pub u: Plane = Plane {}
+    pub v: Plane = Plane {}
+    pub s: Slope = Slope {}
+    pub t: Slope = Slope {}
+    pub q: Slope = Slope {}
+    pub x0: f32 = 0.0
+    pub y0: f32 = 0.0
+    /// How much of a pixel on the edge is covered, up to 128. 256 is any other pixel.
+    pub cover: u32 = 256
+}
+
+/// The steps from the first vertex to the other two, or to one in one direction, and the factor
+/// that turns differences into change per pixel.
+@derive(Copy) struct Span { x: i32, y: i32, x1: f64, y1: f64, x2: f64, y2: f64, scale: f64 }
+
+@inline fn even(v: i64) -> Plane { Plane { at: (v << 24) + 4096 } }
+
+/// The plane through `v0` with changes `d1` and `d2` to the other vertices.
+@inline @overflow(wrap) fn Span.plane(p: Span, v0: i64, d1: i64, d2: i64) -> Plane {
+    let k = p.scale * 16777216.0
+    let dx = ((d1.to_f64() * p.y2 - d2.to_f64() * p.y1) * k).to_i64()
+    let dy = ((d2.to_f64() * p.x1 - d1.to_f64() * p.x2) * k).to_i64()
+    // 4096 is 1/4096 of a step: more than the slopes can be off over the whole picture.
+    let at = ((v0 << 28) - dx * p.x.to_i64() - dy * p.y.to_i64()) >> 4
+    Plane { at: at + 4096, dx, dy }
+}
+@inline fn Span.slope(p: Span, v0: f32, v1: f32, v2: f32) -> Slope {
+    let d1 = v1.to_f64() - v0.to_f64()
+    let d2 = v2.to_f64() - v0.to_f64()
+    Slope { at: v0, dx: ((d1 * p.y2 - d2 * p.y1) * p.scale).to_f32(), dy: ((d2 * p.x1 - d1 * p.x2) * p.scale).to_f32() }
+}
+
+@inline fn part(c: u32, i: u32) -> i64 { ((c >> (i * 8)) & 255).to_i64() }
+
+/// Everything that changes over the primitive with vertices `a`, `b` and `c`.
+@overflow(wrap)
+fn GsPort.shape(g: GsPort, p: Span, a: Vertex, b: Vertex, c: Vertex) -> Shape {
+    let mode = g.draw.mode
+    let s = Shape { x0: p.x.to_f32() / 16.0, y0: p.y.to_f32() / 16.0 }
+    if (mode & SMOOTH) != 0 && (a.rgba != b.rgba || a.rgba != c.rgba) {
+        s.r = p.plane(part(a.rgba, 0), part(b.rgba, 0) - part(a.rgba, 0), part(c.rgba, 0) - part(a.rgba, 0))
+        s.g = p.plane(part(a.rgba, 1), part(b.rgba, 1) - part(a.rgba, 1), part(c.rgba, 1) - part(a.rgba, 1))
+        s.b = p.plane(part(a.rgba, 2), part(b.rgba, 2) - part(a.rgba, 2), part(c.rgba, 2) - part(a.rgba, 2))
+        s.a = p.plane(part(a.rgba, 3), part(b.rgba, 3) - part(a.rgba, 3), part(c.rgba, 3) - part(a.rgba, 3))
+    } else { s.color(c.rgba) }
+    s.z = if a.z == b.z && a.z == c.z { even(a.z.to_i64()) } else {
+        p.plane(a.z.to_i64(), b.z.to_i64() - a.z.to_i64(), c.z.to_i64() - a.z.to_i64())
+    }
+    if (mode & FOGGED) != 0 { s.f = p.plane(a.f.to_i64(), b.f.to_i64() - a.f.to_i64(), c.f.to_i64() - a.f.to_i64()) }
+    if (mode & TEXTURED) != 0 {
+        if (mode & STRAIGHT) != 0 {
+            s.u = p.plane(a.u.to_i64(), b.u.to_i64() - a.u.to_i64(), c.u.to_i64() - a.u.to_i64())
+            s.v = p.plane(a.v.to_i64(), b.v.to_i64() - a.v.to_i64(), c.v.to_i64() - a.v.to_i64())
+        } else {
+            s.s = p.slope(a.s, b.s, c.s)
+            s.t = p.slope(a.t, b.t, c.t)
+        }
+        s.q = p.slope(a.q, b.q, c.q)
+    }
+    s
+}
+@inline fn Shape.color(mut s: Shape, rgba: u32) {
+    s.r = even(part(rgba, 0))
+    s.g = even(part(rgba, 1))
+    s.b = even(part(rgba, 2))
+    s.a = even(part(rgba, 3))
+}
+
+@inline @overflow(wrap) fn GsPort.place(g: GsPort, v: Vertex) -> (i32, i32) { (v.x.to_i32() - g.draw.off_x, v.y.to_i32() - g.draw.off_y) }
+/// The first pixel at or after a point in sixteenths.
+@inline @overflow(wrap) fn up(x: i32) -> i32 { (x + 15) >> 4 }
+
+/// `a` divided by `b`, rounded up. `b` is above 0.
+@inline @overflow(wrap) fn over(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if q * b < a { q + 1 } else { q }
+}
+
+/// A triangle covers the pixels whose corner is inside. One on an edge belongs to the triangle on
+/// its right or below.
+@overflow(wrap)
+fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.Unsafe } {
+    let pa = g.place(a)
+    let pb = g.place(b)
+    let pc = g.place(c)
+    let x1 = (pb.0 - pa.0).to_i64()
+    let y1 = (pb.1 - pa.1).to_i64()
+    let x2 = (pc.0 - pa.0).to_i64()
+    let y2 = (pc.1 - pa.1).to_i64()
+    let area = x1 * y2 - x2 * y1
+    if area == 0 { return }
+    // From top to bottom.
+    let p = pa
+    let q = pb
+    let r = pc
+    if q.1 < p.1 {
+        let t = p
+        p = q
+        q = t
+    }
+    if r.1 < q.1 {
+        let t = q
+        q = r
+        r = t
+        if q.1 < p.1 {
+            let t = p
+            p = q
+            q = t
+        }
+    }
+    let first = up(p.1)
+    let last = up(r.1) - 1
+    if first < g.draw.top { first = g.draw.top }
+    if last > g.draw.bottom { last = g.draw.bottom }
+    if first > last { return }
+    let span = Span {
+        x: pa.0, y: pa.1, x1: x1.to_f64(), y1: y1.to_f64(), x2: x2.to_f64(), y2: y2.to_f64(), scale: 16.0 / area.to_f64()
+    }
+    let s = g.shape(span, a, b, c)
+    // The long edge is left when the middle vertex is right of it.
+    let long_left = (q.0 - p.0).to_i64() * (r.1 - p.1).to_i64() > (r.0 - p.0).to_i64() * (q.1 - p.1).to_i64()
+    for y in first..=last {
+        let at = y * 16
+        let long = edge(p, r, at)
+        let short = if at < q.1 { edge(p, q, at) } else { edge(q, r, at) }
+        let from = if long_left { long } else { short }
+        let to = (if long_left { short } else { long }) - 1
+        if from < g.draw.left { from = g.draw.left }
+        if to > g.draw.right { to = g.draw.right }
+        if from <= to { g.row(s, y, from, to) }
+    }
+    if (g.draw.mode & EDGES) != 0 {
+        for e in [(pa, pb, pc), (pb, pc, pa), (pc, pa, pb)] { g.soften(s, e.0, e.1, e.2) }
+    }
+}
+
+/// Draws the pixels just outside of the edge from `p` to `q`, as strong as they are covered. The
+/// triangle is on the side of `r`.
+@overflow(wrap)
+fn GsPort.soften(mut g: GsPort, s: Shape, p: (i32, i32), q: (i32, i32), r: (i32, i32)) needs { std.Unsafe } {
+    let dx = q.0 - p.0
+    let dy = q.1 - p.1
+    if dx == 0 && dy == 0 { return }
+    let flat = size(dx) >= size(dy)
+    // `a` runs along the longer direction, `b` along the other.
+    let from = if flat { (p.0, p.1) } else { (p.1, p.0) }
+    let to = if flat { (q.0, q.1) } else { (q.1, q.0) }
+    let third = if flat { (r.0, r.1) } else { (r.1, r.0) }
+    if to.0 < from.0 {
+        let t = from
+        from = to
+        to = t
+    }
+    let long = (to.0 - from.0).to_i64()
+    let rise = (to.1 - from.1).to_i64()
+    let after = (third.1 - from.1).to_i64() * long > (third.0 - from.0).to_i64() * rise
+    let soft = s
+    for i in up(from.0)..up(to.0) {
+        // Where the edge is in this column or row, in 1/128 of a pixel.
+        let at = floor((from.1.to_i64() * long + (i * 16 - from.0).to_i64() * rise) * 8, long)
+        let first = (at + 127) >> 7
+        let j = if after { first - 1 } else { first }
+        soft.cover = (128 - (if after { at - (j << 7) } else { (j << 7) - at })).to_u32()
+        if soft.cover == 0 { continue }
+        if flat { g.dot(soft, i, j.to_i32()) } else { g.dot(soft, j.to_i32(), i) }
+    }
+}
+@inline @overflow(wrap) fn size(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }
+/// `a` divided by `b`, rounded down. `b` is above 0.
+@inline @overflow(wrap) fn floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if q * b > a { q - 1 } else { q }
+}
+@inline fn GsPort.dot(mut g: GsPort, s: Shape, x: i32, y: i32) needs { std.Unsafe } {
+    if x >= g.draw.left && x <= g.draw.right && y >= g.draw.top && y <= g.draw.bottom { g.row(s, y, x, x) }
+}
+
+/// The first pixel right of the edge from `p` down to `q`, or on it, in the row at `y` sixteenths.
+@inline @overflow(wrap) fn edge(p: (i32, i32), q: (i32, i32), y: i32) -> i32 {
+    let high = (q.1 - p.1).to_i64()
+    if high == 0 { return up(p.0) }
+    over(p.0.to_i64() * high + (y - p.1).to_i64() * (q.0 - p.0).to_i64(), high * 16).to_i32()
+}
+
+/// A rectangle with corners `a` and `b`. Color, depth and fog are those of `b`.
+@overflow(wrap)
+fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
+    let p = g.place(a)
+    let q = g.place(b)
+    let left = up(if p.0 < q.0 { p.0 } else { q.0 })
+    let right = up(if p.0 < q.0 { q.0 } else { p.0 }) - 1
+    let top = up(if p.1 < q.1 { p.1 } else { q.1 })
+    let bottom = up(if p.1 < q.1 { q.1 } else { p.1 }) - 1
+    if left < g.draw.left { left = g.draw.left }
+    if right > g.draw.right { right = g.draw.right }
+    if top < g.draw.top { top = g.draw.top }
+    if bottom > g.draw.bottom { bottom = g.draw.bottom }
+    if left > right || top > bottom { return }
+    let s = Shape { x0: p.0.to_f32() / 16.0, y0: p.1.to_f32() / 16.0, z: even(b.z.to_i64()), f: even(b.f.to_i64()) }
+    s.color(b.rgba)
+    if (g.draw.mode & TEXTURED) != 0 {
+        // Across only what goes from left to right changes, and down the other.
+        let wide = (q.0 - p.0).to_f64()
+        let high = (q.1 - p.1).to_f64()
+        let across = Span { x: p.0, y: p.1, x1: wide, y1: 0.0, x2: 0.0, y2: high, scale: 16.0 / (wide * high) }
+        if (g.draw.mode & STRAIGHT) != 0 {
+            s.u = across.plane(a.u.to_i64(), b.u.to_i64() - a.u.to_i64(), 0)
+            s.v = across.plane(a.v.to_i64(), 0, b.v.to_i64() - a.v.to_i64())
+        } else {
+            s.s = across.slope(a.s, b.s, a.s)
+            s.t = across.slope(a.t, a.t, b.t)
+        }
+        s.q = Slope { at: b.q }
+    }
+    for y in top..=bottom { g.row(s, y, left, right) }
+}
+
+@overflow(wrap)
+fn GsPort.point(mut g: GsPort, a: Vertex) needs { std.Unsafe } {
+    let p = g.place(a)
+    let x = (p.0 + 8) >> 4
+    let y = (p.1 + 8) >> 4
+    if x < g.draw.left || x > g.draw.right || y < g.draw.top || y > g.draw.bottom { return }
+    let still = Span { x: p.0, y: p.1, x1: 1.0, y1: 0.0, x2: 0.0, y2: 1.0, scale: 0.0 }
+    g.row(g.shape(still, a, a, a), y, x, x)
+}
+
+/// A line covers one pixel in each column or row that it crosses, without its last point.
+@overflow(wrap)
+fn GsPort.line(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
+    let p = g.place(a)
+    let q = g.place(b)
+    let dx = q.0 - p.0
+    let dy = q.1 - p.1
+    let flat = size(dx) >= size(dy)
+    let long = if flat { dx } else { dy }
+    if long == 0 { return }
+    let size = long.to_f64()
+    // Values change along the longer direction only.
+    let along = if flat { Span { x: p.0, y: p.1, x1: size, y1: 0.0, x2: 0.0, y2: 1.0, scale: 16.0 / size } } else {
+        Span { x: p.0, y: p.1, x1: 1.0, y1: 0.0, x2: 0.0, y2: size, scale: 16.0 / size }
+    }
+    let s = if flat { g.shape(along, a, b, a) } else { g.shape(along, a, a, b) }
+    if (g.draw.mode & SMOOTH) == 0 { s.color(b.rgba) }
+    let from = if flat { p.0 } else { p.1 }
+    let to = from + long
+    let first = if long > 0 { up(from) } else { (to >> 4) + 1 }
+    let last = if long > 0 { up(to) - 1 } else { from >> 4 }
+    let other = if flat { p.1 } else { p.0 }
+    let rise = (if flat { dy } else { dx }).to_i64()
+    for i in first..=last {
+        let at = other.to_i64() * long.to_i64() + (i * 16 - from).to_i64() * rise
+        let whole = long.to_i64()
+        if whole < 0 {
+            at = 0 - at
+            whole = 0 - whole
+        }
+        if (g.draw.mode & EDGES) != 0 {
+            // The line lies between two pixels, and each gets its part.
+            let near = floor(at * 8, whole)
+            let j = near >> 7
+            for k in 0i64..2i64 {
+                s.cover = (if k == 0 { 128 - (near & 127) } else { near & 127 }).to_u32()
+                if s.cover == 0 { continue }
+                if flat { g.dot(s, i, (j + k).to_i32()) } else { g.dot(s, (j + k).to_i32(), i) }
+            }
+            continue
+        }
+        // The nearest row or column.
+        let j = floor(at + whole * 8, whole * 16).to_i32()
+        if flat { g.dot(s, i, j) } else { g.dot(s, j, i) }
+    }
+}

@@ -1,0 +1,44 @@
+# The console's floats
+
+`src/ee/float.blood` computes them for the main processor's float unit and for both vector units. The rules come from results that real consoles printed: `ee_fpu` and `vu/lower/efu` of ps2autotests, and from 19 products and 5 quotients that were measured on a console and published ([issue 197](https://github.com/libretro/parallel-ps2/issues/197), only its numbers were read).
+
+## Multiplying
+
+The product isn't always the exact one cut off. About 1 in 700 random products is one too small in its last bit, never more, and the order of the operands matters.
+
+- The second operand is recoded into 13 digits from -2 to 2 (radix-4 Booth). Each digit gives one row, and a negative row is written as its complement plus 1.
+- Rows without carry chains (3 to 2) bring the 13 rows and the word with the added ones down to two numbers.
+- The last adder starts at bit 16. The carry that the low 16 bits would have given it is lost.
+
+The tree has these levels, counted from row 0: `0 (1 2 3) (4 5 6) (7 8 9) (10 11 12) ones`, then `(...) (...) (...) ones`, then `(...) (...) ones`, then `0 (...) ones`, `0 (...)`, `(...)`. It gives all 94 results that show anything about it: 31 products, 16 sines, 48 arctangents and 16 powers of e, some of which are the same.
+
+**Not certain:** 21 of the regular trees that were tried fit too. They fall into four groups, and two groups differ in at most 6 of 10,000 products. More products from a console would decide it.
+
+A cut can only show when bits 16 to 22 of the product are all zero, so all others take the short way.
+
+## Adding
+
+The larger number keeps one more bit than fits, the smaller one is shifted and cut to that, and the result is cut.
+
+## Dividing and roots
+
+The console doesn't round quotients and roots to the nearest: they are off by up to 0.85 of the last place in either direction. A divider does that when it finds one digit of -1, 0 or 1 at a time by a glance at the rest, and never corrects the last one.
+
+| | Digits | Gives 1 from | Gives -1 below | Right |
+|---|---|---|---|---|
+| Root (`f_root`) | 25 | 0 | -1 | all 19 different ones |
+| Quotient (`f_quotient`) | 25 | 3/8 | -1/4 | 46 of 49 |
+
+The rest is kept as a sum and its carries, doubled before each digit, and compared by its upper bits. Divisors lie from 1/2 to 1. `f_rsqrt` divides by the finished root.
+
+**Not solved:** 1 / 0x4096cbe4, 1 / 0x410297f3 and 1 / 0x5eadbeef are one too small. They are the three lines of `vu/lower/efu` that differ. Other widths, starts, signs of the rest, limits that depend on the divisor's upper bits, a last correction, and digits picked in groups of 2 to 4 were tried and don't give all 49 either. Rounding to the nearest is right for about 38.
+
+The main processor's `f_div` and `f_sqrt` still round to the nearest, as its translated code does. All its recorded results agree with that, but one quotient that was measured on a console doesn't (0x3ecccccd / 0x40400000 = 0x3e088888), so they should change together.
+
+## The elementary functions
+
+VU1 computes them with the same multiplier, adder and divider. These orders give what the console printed, for all 16 inputs of each:
+
+- **Sine:** x, then the terms with x³, x⁵, x⁷ and x⁹.
+- **Arctangent:** of (y - x) / (y + x). The first term has the coefficient as its first operand. 1.0 × π/4 goes in before the last of 8 terms.
+- **Power of e:** 1.0 goes in before the last of 6 terms. The sum is squared twice and turned over.

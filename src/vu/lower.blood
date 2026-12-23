@@ -1,0 +1,274 @@
+/// The lower half of an instruction: loads and stores, whole numbers, branches, flags, the divider,
+/// random numbers and, on VU1, the elementary functions and the way to the graphics chip.
+namespace bcsx2
+
+@inline fn imm11(op: u32) -> u32 { ((op << 21).to_i32() >> 21).to_u32() }
+@inline fn imm15(op: u32) -> u32 { (op & 0x7ff) | ((op >> 10) & 0x7800) }
+@inline fn imm12(op: u32) -> u32 { (op & 0x7ff) | ((op >> 10) & 0x800) }
+
+/// Waits for what `op` reads, and for the divider or the elementary functions if it uses them.
+@overflow(wrap)
+fn Vu.wait_lower(mut v: Vu, op: u32) {
+    let dest = (op >> 21) & 15
+    let fs = (op >> 11) & 31
+    let ft = (op >> 16) & 31
+    if (op >> 31) != 0 {
+        let low = op & 63
+        if low < 0x3c {
+            v.need_i(fs)
+            if low != 0x32 { v.need_i(ft) }
+            return
+        }
+        match special(op) {
+            0x30 => v.need(fs, dest)
+            // Each field takes the next one.
+            0x31 => v.need(fs, ((dest >> 1) | (dest << 3)) & 15)
+            0x34 | 0x36 | 0x3d | 0x3e => v.need_i(fs)
+            0x35 | 0x37 => {
+                v.need(fs, dest)
+                v.need_i(ft)
+            }
+            0x38 | 0x3a => {
+                v.need(fs, one(dest & 3))
+                v.need(ft, one(dest >> 2))
+                v.wait_q()
+            }
+            0x39 => {
+                v.need(ft, one(dest >> 2))
+                v.wait_q()
+            }
+            0x3b => v.wait_q()
+            0x3c | 0x42 | 0x43 => v.need(fs, one(dest & 3))
+            0x3f => {
+                v.need_i(fs)
+                v.need_i(ft)
+            }
+            0x6c => v.need_i(fs)
+            0x70 | 0x71 | 0x72 | 0x73 => {
+                v.need(fs, 14)
+                v.wait_p()
+            }
+            0x74 => {
+                v.need(fs, 12)
+                v.wait_p()
+            }
+            0x75 => {
+                v.need(fs, 10)
+                v.wait_p()
+            }
+            0x76 => {
+                v.need(fs, 15)
+                v.wait_p()
+            }
+            0x78 | 0x79 | 0x7a | 0x7c | 0x7d | 0x7e => {
+                v.need(fs, one(dest & 3))
+                v.wait_p()
+            }
+            0x7b => v.wait_p()
+            _ => {}
+        }
+        return
+    }
+    match op >> 25 {
+        0x00 | 0x04 | 0x08 | 0x09 | 0x18 | 0x1a | 0x1b | 0x24 | 0x25 | 0x2c | 0x2d | 0x2e | 0x2f => v.need_i(fs)
+        0x01 => {
+            v.need(fs, dest)
+            v.need_i(ft)
+        }
+        0x05 | 0x28 | 0x29 => {
+            v.need_i(fs)
+            v.need_i(ft)
+        }
+        _ => {}
+    }
+}
+
+/// Only one division at a time.
+@inline fn Vu.wait_q(mut v: Vu) { if v.q_at > v.time { v.time = v.q_at } }
+/// The next one may begin in the last cycle of the one before.
+@overflow(wrap)
+@inline fn Vu.wait_p(mut v: Vu) { if v.p_at > v.time + 1 { v.time = v.p_at - 1 } }
+
+@overflow(wrap)
+fn Vu.divide(mut v: Vu, x: F, cycles: u64) {
+    v.q_new = x.bits
+    v.q_flags = (if (x.flags & INVALID) != 0 { 0x10u32 } else { 0 }) | (if (x.flags & BY_ZERO) != 0 { 0x20u32 } else { 0 })
+    v.q_at = v.time + cycles
+}
+
+/// Where quadword `a` of the data is, or 0 for VU1's registers, which VU0 sees above its memory.
+@inline fn Vu.quad(v: Vu, mem: Mem, a: u32) -> u64 {
+    if v.which == 0 && (a & 0x400) != 0 { 0 } else { v.data(mem) + (a & v.quads()).to_u64() * 16 }
+}
+
+@overflow(wrap)
+fn Vu.load(mut v: Vu, mem: Mem, r: u32, dest: u32, a: u32) needs { std.Unsafe } {
+    let at = v.quad(mem, a)
+    if at == 0 {
+        v.window = 0x80000000 | ((a & 0x3f) << 16) | (r << 8) | dest
+        return
+    }
+    let x: [u32; 4] = [0; 4]
+    for f in 0u64..4u64 { x[f] = peek32(at + f * 4) }
+    v.put(r, dest, x)
+}
+@overflow(wrap)
+fn Vu.store(mut v: Vu, mem: Mem, r: u32, dest: u32, a: u32) needs { std.Unsafe } {
+    let at = v.quad(mem, a)
+    if at == 0 {
+        v.window = 0xc0000000 | ((a & 0x3f) << 16) | (r << 8) | dest
+        return
+    }
+    for f in 0u32..4u32 { if (dest & one(f)) != 0 { poke32(at + (f * 4).to_u64(), v.get(r, f)) } }
+}
+@overflow(wrap)
+fn Vu.load_i(mut v: Vu, mem: Mem, r: u32, dest: u32, a: u32) needs { std.Unsafe } {
+    let at = v.quad(mem, a)
+    if at == 0 {
+        v.window = 0xa0000000 | ((a & 0x3f) << 16) | (r << 8) | dest
+        return
+    }
+    for f in 0u32..4u32 { if (dest & one(f)) != 0 { v.set_vi(r, peek32(at + (f * 4).to_u64())) } }
+    v.ready_i[(r & 15).to_u64()] = v.time + LATENCY
+}
+@overflow(wrap)
+fn Vu.store_i(mut v: Vu, mem: Mem, r: u32, dest: u32, a: u32) needs { std.Unsafe } {
+    let at = v.quad(mem, a)
+    if at == 0 {
+        v.window = 0xe0000000 | ((a & 0x3f) << 16) | (r << 8) | dest
+        return
+    }
+    for f in 0u32..4u32 { if (dest & one(f)) != 0 { poke32(at + (f * 4).to_u64(), v.get_vi(r)) } }
+}
+
+@inline fn yes(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+@overflow(wrap)
+fn Vu.lower(mut v: Vu, op: u32, mem: Mem) needs { std.Unsafe } {
+    if (op >> 31) != 0 {
+        v.lower_special(op, mem)
+        return
+    }
+    let dest = (op >> 21) & 15
+    let ft = (op >> 16) & 31
+    let fs = (op >> 11) & 31
+    match op >> 25 {
+        0x00 => v.load(mem, ft, dest, v.get_vi(fs) + imm11(op))
+        0x01 => v.store(mem, fs, dest, v.get_vi(ft) + imm11(op))
+        0x04 => v.load_i(mem, ft, dest, v.get_vi(fs) + imm11(op))
+        0x05 => v.store_i(mem, ft, dest, v.get_vi(fs) + imm11(op))
+        0x08 => v.put_vi(ft, v.get_vi(fs) + imm15(op))
+        0x09 => v.put_vi(ft, v.get_vi(fs) - imm15(op))
+        0x10 => v.set_vi(1, yes(v.clip == (op & 0xffffff)))
+        0x11 => {
+            v.clip = op & 0xffffff
+            v.clip_first = v.clip_end
+        }
+        0x12 => v.set_vi(1, yes((v.clip & op & 0xffffff) != 0))
+        0x13 => v.set_vi(1, yes(((v.clip | op) & 0xffffff) == 0xffffff))
+        0x14 => v.set_vi(ft, yes(v.status == imm12(op)))
+        // Only the sticky half can be set.
+        0x15 => v.status = (v.status & 0x3f) | (imm12(op) & 0xfc0)
+        0x16 => v.set_vi(ft, v.status & imm12(op))
+        0x17 => v.set_vi(ft, v.status | imm12(op))
+        0x18 => v.set_vi(ft, yes(v.mac == v.get_vi(fs)))
+        0x1a => v.set_vi(ft, v.mac & v.get_vi(fs))
+        0x1b => v.set_vi(ft, v.mac | v.get_vi(fs))
+        0x1c => v.set_vi(ft, v.clip & 0xfff)
+        0x20 => v.branch(true, op)
+        0x21 => {
+            let back = v.pc + 1
+            v.branch(true, op)
+            v.set_vi(ft, back & v.pairs())
+        }
+        0x24 => v.next = v.get_vi(fs) & v.pairs()
+        0x25 => {
+            let to = v.get_vi(fs)
+            v.set_vi(ft, (v.pc + 1) & v.pairs())
+            v.next = to & v.pairs()
+        }
+        0x28 => v.branch(v.branch_vi(fs) == v.branch_vi(ft), op)
+        0x29 => v.branch(v.branch_vi(fs) != v.branch_vi(ft), op)
+        0x2c => v.branch((v.branch_vi(fs) & 0x8000) != 0, op)
+        0x2d => v.branch((v.branch_vi(fs) & 0x8000) == 0 && v.branch_vi(fs) != 0, op)
+        0x2e => v.branch((v.branch_vi(fs) & 0x8000) != 0 || v.branch_vi(fs) == 0, op)
+        0x2f => v.branch((v.branch_vi(fs) & 0x8000) == 0, op)
+        _ => {}
+    }
+}
+
+/// `pc` is already the instruction after the branch, and that one still runs.
+@overflow(wrap)
+@inline fn Vu.branch(mut v: Vu, taken: bool, op: u32) { if taken { v.next = (v.pc + imm11(op)) & v.pairs() } }
+
+/// The instructions that the main processor's COP2 has too, and the rest of VU1's.
+@overflow(wrap)
+fn Vu.lower_special(mut v: Vu, op: u32, mem: Mem) needs { std.Unsafe } {
+    let dest = (op >> 21) & 15
+    let ft = (op >> 16) & 31
+    let fs = (op >> 11) & 31
+    let fd = (op >> 6) & 31
+    let a = v.get_vi(fs)
+    let b = v.get_vi(ft)
+    match op & 63 {
+        0x30 => return v.put_vi(fd, a + b)
+        0x31 => return v.put_vi(fd, a - b)
+        0x32 => return v.put_vi(ft, a + ((fd << 27).to_i32() >> 27).to_u32())
+        0x34 => return v.put_vi(fd, a & b)
+        0x35 => return v.put_vi(fd, a | b)
+        0x3c | 0x3d | 0x3e | 0x3f => {}
+        _ => return
+    }
+    let s = v.get(fs, dest & 3)
+    match special(op) {
+        0x30 => v.put(ft, dest, [v.get(fs, 0), v.get(fs, 1), v.get(fs, 2), v.get(fs, 3)])
+        0x31 => v.put(ft, dest, [v.get(fs, 1), v.get(fs, 2), v.get(fs, 3), v.get(fs, 0)])
+        0x34 => {
+            v.load(mem, ft, dest, a)
+            v.put_vi(fs, a + 1)
+        }
+        0x35 => {
+            v.store(mem, fs, dest, b)
+            v.put_vi(ft, b + 1)
+        }
+        0x36 => {
+            v.put_vi(fs, a - 1)
+            v.load(mem, ft, dest, v.get_vi(fs))
+        }
+        0x37 => {
+            v.put_vi(ft, b - 1)
+            v.store(mem, fs, dest, v.get_vi(ft))
+        }
+        0x38 => v.divide(f_quotient(s, v.get(ft, dest >> 2)), 7)
+        0x39 => v.divide(f_root(v.get(ft, dest >> 2)), 7)
+        0x3a => v.divide(f_rsqrt(s, v.get(ft, dest >> 2)), 13)
+        0x3c => v.put_vi(ft, s)
+        0x3d => {
+            let x = sx16(a.to_u16())
+            v.put(ft, dest, [x, x, x, x])
+        }
+        0x3e => v.load_i(mem, ft, dest, a)
+        0x3f => v.store_i(mem, ft, dest, a)
+        0x40 => {
+            v.r = ((v.r << 1) | (((v.r >> 4) ^ (v.r >> 22)) & 1)) & 0x7fffff
+            v.put_random(ft, dest)
+        }
+        0x41 => v.put_random(ft, dest)
+        0x42 => v.r = s & 0x7fffff
+        0x43 => v.r = (v.r ^ s) & 0x7fffff
+        0x64 => v.put(ft, dest, [v.p, v.p, v.p, v.p])
+        0x68 => v.put_vi(ft, v.top)
+        0x69 => v.put_vi(ft, v.itop)
+        0x6c => {
+            v.kick = a
+            v.kick_in = 2
+        }
+        _ => v.elementary(special(op), fs, s)
+    }
+}
+
+/// The random number is between 1 and 2.
+fn Vu.put_random(mut v: Vu, r: u32, dest: u32) {
+    let x = v.r | 0x3f800000
+    v.put(r, dest, [x, x, x, x])
+}

@@ -10,9 +10,12 @@ Everything that was read to write bcsx2, from the first day. The source of PCSX2
 | ps2sdk at eea1c68: `iop/system/threadman/src`, `iop/system/sifcmd/src` | AFL 2.0 | how the thread manager and remote calls behave, read once. `sifcmd` says that it is based on a module of Sony's SDK 3.1.0, so nothing was taken from it but the order of the messages. About 35 other files there say the same and were not opened |
 | [ps2autotests](https://github.com/unknownbrackets/ps2autotests): programs and results from a real console | ISC | tests |
 | [Blood](https://github.com/anomalyco/blood) 0.0.19: guides, standard library, how its compiler maps executable memory | see its LICENSE | the language |
+| [Issue 197 of parallel-ps2](https://github.com/libretro/parallel-ps2/issues/197), a page of a GPL emulator's repository. Only the results measured on a console were taken from it, and no source of the emulator was opened | the numbers are facts | 19 products and 5 quotients for the console's multiplier, see docs/floats.md |
 
 General knowledge of the MIPS, arm64 and x86-64 instruction sets and of the Mach-O, ELF and Linux and macOS calling conventions came with the author, an AI model (Claude). It was trained on public text, which may include emulator source. Nothing was copied from one knowingly.
 
 PCSX2 2.8.2 was downloaded as a program, to see which processor its Mac build is made for. It will be measured against. Its source was not opened.
 
-[Play!](https://github.com/jpd002/Play-) may be read under its BSD license, with credit in THIRD-PARTY.md. It has not been opened so far.
+[Play!](https://github.com/jpd002/Play-) may be read under its BSD license, with credit in THIRD-PARTY.md. One file was opened, `Source/gs/GsPixelFormats.cpp`, to check the order of blocks and columns in graphics memory. bcsx2 has them as formulas of its own.
+
+[gsKit](https://github.com/ps2dev/gsKit) (AFL 2.0): its example programs are run as tests. They aren't part of this repository.

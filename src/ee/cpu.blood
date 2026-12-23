@@ -20,6 +20,13 @@ pub struct Cpu {
     /// The two performance counters, as they stood at `perf_since`.
     pub perf: [u32; 2] = [0; 2]
     pub perf_since: u64 = 0
+    /// The address map as the program set it: page mask, high, even and odd half of each entry.
+    pub tlb: [u32; 192] = [0; 192]
+    /// For translated code: the cycles left when it came back, and where it looks up addresses.
+    pub left: i64 = 0
+    pub table: u64 = 0
+    pub host_floats: u64 = 0
+    pub spare: [u64; 20] = [0; 20]
 }
 
 @inline pub fn Cpu.r(c: Cpu, i: u32) -> u64 { c.gpr[((i & 31) * 2).to_u64()] }
@@ -96,4 +103,40 @@ pub fn Cpu.settle_perf(mut c: Cpu) {
         let part = control >> (i.to_u32() * 10)
         if (part & 0x1e) != 0 && ((part >> 5) & 31) == 1 { c.perf[i] += passed }
     }
+}
+
+/// TLBR, TLBWI, TLBWR and TLBP. Entries are kept so that a program can read them back. They don't
+/// change where an address leads: true when one asks for something else than the usual map.
+@overflow(wrap)
+pub fn Cpu.tlb_step(mut c: Cpu, what: u32) -> bool {
+    let i = if what == 6 { 47u32 } else { c.cop0[0] & 63 }
+    if what == 8 {
+        c.cop0[0] = 0x80000000
+        for k in 0u32..48u32 {
+            let at = (k * 4).to_u64()
+            let mask = ~(c.tlb[at] | 0x1fff)
+            if c.tlb[at + 1] != 0 && ((c.tlb[at + 1] ^ c.cop0[10]) & mask) == 0 { c.cop0[0] = k }
+        }
+        return false
+    }
+    if i > 47 { return false }
+    let at = (i * 4).to_u64()
+    if what == 1 {
+        c.cop0[5] = c.tlb[at]
+        c.cop0[10] = c.tlb[at + 1]
+        c.cop0[2] = c.tlb[at + 2]
+        c.cop0[3] = c.tlb[at + 3]
+        return false
+    }
+    c.tlb[at] = c.cop0[5]
+    c.tlb[at + 1] = c.cop0[10]
+    c.tlb[at + 2] = c.cop0[2]
+    c.tlb[at + 3] = c.cop0[3]
+    // Usual: the page of the same physical number, in RAM, a mirror of it, or the devices.
+    let even = c.cop0[2]
+    if (even & 2) == 0 || (even >> 31) != 0 { return false }
+    let physical = ((even >> 6) & 0xfffff) << 12
+    let virtual = c.cop0[10] & 0xffffe000
+    let same = virtual & if (virtual >> 28) == 2 || (virtual >> 28) == 3 { 0x0fffffff } else { 0x1fffffff }
+    physical != same
 }

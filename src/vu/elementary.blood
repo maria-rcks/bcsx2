@@ -1,0 +1,82 @@
+/// VU1's elementary functions: short series, computed with the unit's own multiplier, adder and
+/// divider. The order of the terms was found from what a console printed (docs/floats.md), and the
+/// numbers are the ones of the public VU manual.
+namespace bcsx2
+
+const ONE: u32 = 0x3f800000
+const SINE: [u32; 5] = [0x3f800000, 0xbe2aaaa4, 0x3c08873e, 0xb94fb21f, 0x362e9c14]
+const ARCTAN: [u32; 8] = [0x3f7ffff5, 0xbeaaa61c, 0x3e4c40a6, 0xbe0e6c63, 0x3dc577df, 0xbd6501c4, 0x3cb31652, 0xbb84d7e7]
+const QUARTER_PI: u32 = 0x3f490fdb
+const POWER: [u32; 6] = [0x3e7fffa8, 0x3d0007f4, 0x3b29d3ff, 0x3933e553, 0x36b63510, 0x353961ac]
+
+@inline fn add(a: u32, b: u32) -> u32 { f_add(a, b).bits }
+@inline fn mul(a: u32, b: u32) -> u32 { f_mul(a, b).bits }
+
+fn e_sin(x: u32) -> u32 {
+    let square = mul(x, x)
+    let power = x
+    let sum = x
+    for k in 1u64..5u64 {
+        power = mul(power, square)
+        sum = add(sum, mul(power, SINE[k]))
+    }
+    sum
+}
+
+/// The angle whose tangent is `y / x`, for a quarter turn. The constant goes in before the last term.
+fn e_atan(y: u32, x: u32) -> u32 {
+    let t = f_quotient(add(y, x ^ 0x80000000), add(x, y)).bits
+    let square = mul(t, t)
+    let power = t
+    let sum = mul(ARCTAN[0], t)
+    for k in 1u64..8u64 {
+        power = mul(power, square)
+        if k == 7 { sum = add(sum, mul(ONE, QUARTER_PI)) }
+        sum = add(sum, mul(power, ARCTAN[k]))
+    }
+    sum
+}
+
+/// e to the power of minus `x`: a series to the power of 4, turned over.
+fn e_exp(x: u32) -> u32 {
+    let power = x
+    let sum = mul(x, POWER[0])
+    for k in 1u64..6u64 {
+        power = mul(power, x)
+        if k == 5 { sum = add(sum, ONE) }
+        sum = add(sum, mul(power, POWER[k]))
+    }
+    let two = mul(sum, sum)
+    f_quotient(ONE, mul(two, two)).bits
+}
+
+@overflow(wrap)
+fn Vu.elementary(mut v: Vu, id: u32, fs: u32, s: u32) {
+    if v.which == 0 { return }
+    let x = v.get(fs, 0)
+    let y = v.get(fs, 1)
+    let z = v.get(fs, 2)
+    let (out, cycles) = match id {
+        0x70 | 0x71 | 0x72 | 0x73 => {
+            let sum = add(add(mul(x, x), mul(y, y)), mul(z, z))
+            match id {
+                0x70 => (sum, 11u64)
+                0x71 => (f_quotient(ONE, sum).bits, 18u64)
+                0x72 => (f_root(sum).bits, 18u64)
+                _ => (f_rsqrt(ONE, sum).bits, 24u64)
+            }
+        }
+        0x74 => (e_atan(y, x), 54u64)
+        0x75 => (e_atan(z, x), 54u64)
+        0x76 => (add(add(add(x, y), z), v.get(fs, 3)), 12u64)
+        0x78 => (f_root(s).bits, 12u64)
+        0x79 => (f_rsqrt(ONE, s & 0x7fffffff).bits, 18u64)
+        0x7a => (f_quotient(ONE, s).bits, 12u64)
+        0x7c => (e_sin(s), 29u64)
+        0x7d => (e_atan(s, ONE), 54u64)
+        0x7e => (e_exp(s), 44u64)
+        _ => return
+    }
+    v.p_new = out
+    v.p_at = v.time + cycles
+}

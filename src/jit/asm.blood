@@ -1,0 +1,465 @@
+/// Writes machine code for arm64 and x86-64 behind one set of operations, so that the translator
+/// is written once. Registers are the processor's own numbers.
+namespace bcsx2
+
+@derive(Copy, Eq) pub enum Cond { Eq, Ne, Lt, Ge, Le, Gt, Below, AtLeast, UpTo }
+
+/// Which registers hold what while translated code runs.
+@derive(Copy) pub struct HostPlan {
+    /// For values that last one instruction.
+    pub t0: u32
+    pub t1: u32
+    pub t2: u32
+    /// The console's registers, the console's memory, and the cycles left until the limit.
+    pub cpu: u32
+    pub mem: u32
+    pub left: u32
+    /// How many registers of `POOL_*` can hold the console's.
+    pub pool: u32
+}
+pub const PLAN_ARM: HostPlan = HostPlan { t0: 16, t1: 17, t2: 15, cpu: 28, mem: 26, left: 27, pool: 22 }
+pub const PLAN_X64: HostPlan = HostPlan { t0: 0, t1: 1, t2: 2, cpu: 5, mem: 15, left: 14, pool: 9 }
+const POOL_ARM: [u32; 22] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 19, 20, 21, 22, 23, 24, 25]
+const POOL_X64: [u32; 22] = [3, 6, 7, 8, 9, 10, 11, 12, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+pub struct Asm {
+    pub arm: bool
+    pub plan: HostPlan
+    pub out: std.bytes.Bytes
+}
+
+pub fn Asm.new(arm: bool) -> Asm { Asm { arm, plan: if arm { PLAN_ARM } else { PLAN_X64 }, out: std.bytes.Bytes.new() } }
+@inline pub fn Asm.here(a: Asm) -> u32 { a.out.len().to_u32() }
+pub fn Asm.pool(a: Asm, i: u32) -> u32 { if a.arm { POOL_ARM[i.to_u64()] } else { POOL_X64[i.to_u64()] } }
+
+// ---- arm64
+
+@inline fn Asm.i(mut a: Asm, x: u32) { a.out.push_u32_le(x) }
+@overflow(wrap) @inline fn Asm.rrr(mut a: Asm, op: u32, d: u32, n: u32, m: u32) { a.i(op | (m << 16) | (n << 5) | d) }
+
+// ---- x86-64
+
+@inline fn Asm.b(mut a: Asm, x: u32) { a.out.push_byte(x.to_u8()) }
+/// One instruction with two registers: prefix, opcode (up to two bytes, 0x0f first), operands.
+@overflow(wrap)
+fn Asm.xr(mut a: Asm, wide: bool, op: u32, reg: u32, rm: u32) {
+    let rex = 0x40 | (if wide { 8u32 } else { 0 }) | ((reg >> 3) << 2) | (rm >> 3)
+    if rex != 0x40 { a.b(rex) }
+    if op > 0xff { a.b(op >> 8) }
+    a.b(op)
+    a.b(0xc0 | ((reg & 7) << 3) | (rm & 7))
+}
+/// The same with the console's registers at `off` as the second operand.
+@overflow(wrap)
+fn Asm.xs(mut a: Asm, wide: bool, op: u32, reg: u32, off: u32) {
+    let rex = 0x40 | (if wide { 8u32 } else { 0 }) | ((reg >> 3) << 2)
+    if rex != 0x40 { a.b(rex) }
+    if op > 0xff { a.b(op >> 8) }
+    a.b(op)
+    a.b(0x85 | ((reg & 7) << 3))
+    a.out.push_u32_le(off)
+}
+/// The same with the console's memory at the address in rax. `force` for byte registers.
+@overflow(wrap)
+fn Asm.xm(mut a: Asm, before: u32, wide: bool, force: bool, op: u32, reg: u32) {
+    if before != 0 { a.b(before) }
+    let rex = 0x41 | (if wide { 8u32 } else { 0 }) | ((reg >> 3) << 2)
+    let _ = force
+    a.b(rex)
+    if op > 0xff { a.b(op >> 8) }
+    a.b(op)
+    a.b(0x04 | ((reg & 7) << 3))
+    a.b(0x07)
+    // Long enough for the jump that may replace it.
+    a.b(0x90)
+}
+@overflow(wrap)
+fn Asm.xi(mut a: Asm, wide: bool, ext: u32, rm: u32, x: u32) { 
+    let rex = 0x40 | (if wide { 8u32 } else { 0 }) | (rm >> 3)
+    if rex != 0x40 { a.b(rex) }
+    a.b(0x81)
+    a.b(0xc0 | (ext << 3) | (rm & 7))
+    a.out.push_u32_le(x)
+}
+@overflow(wrap)
+fn Asm.xshift(mut a: Asm, wide: bool, ext: u32, rm: u32, by: u32) {
+    let rex = 0x40 | (if wide { 8u32 } else { 0 }) | (rm >> 3)
+    if rex != 0x40 { a.b(rex) }
+    a.b(0xc1)
+    a.b(0xc0 | (ext << 3) | (rm & 7))
+    a.b(by)
+}
+
+// ---- Both
+
+pub fn Asm.mov(mut a: Asm, d: u32, s: u32) {
+    if d == s { return }
+    if a.arm { a.rrr(0xaa000000, d, 31, s) } else { a.xr(true, 0x89, s, d) }
+}
+@overflow(wrap)
+pub fn Asm.imm(mut a: Asm, d: u32, x: u64) {
+    if a.arm {
+        // From whichever of all zeros or all ones is closer.
+        let ones = (x >> 32) == 0xffffffff
+        let from = if ones { ~x } else { x }
+        let first = true
+        for k in 0u32..4u32 {
+            let part = ((from >> (k * 16)) & 0xffff).to_u32()
+            if part == 0 { continue }
+            if first {
+                a.i((if ones { 0x92800000u32 } else { 0xd2800000 }) | (k << 21) | (part << 5) | d)
+                first = false
+            } else {
+                a.i(0xf2800000 | (k << 21) | (((x >> (k * 16)) & 0xffff).to_u32() << 5) | d)
+            }
+        }
+        if first { a.i((if ones { 0x92800000u32 } else { 0xd2800000 }) | d) }
+        return
+    }
+    if (x >> 32) == 0 {
+        if d > 7 { a.b(0x41) }
+        a.b(0xb8 | (d & 7))
+        a.out.push_u32_le(x.to_u32())
+    } else if sx(x.to_u32()) == x {
+        a.b(0x48 | (d >> 3))
+        a.b(0xc7)
+        a.b(0xc0 | (d & 7))
+        a.out.push_u32_le(x.to_u32())
+    } else {
+        a.b(0x48 | (d >> 3))
+        a.b(0xb8 | (d & 7))
+        a.out.push_u64_le(x)
+    }
+}
+
+/// Between a register and the console's registers at `off`.
+@overflow(wrap)
+pub fn Asm.get64(mut a: Asm, d: u32, off: u32) { if a.arm { a.i(0xf9400000 | ((off / 8) << 10) | (a.plan.cpu << 5) | d) } else { a.xs(true, 0x8b, d, off) } }
+@overflow(wrap)
+pub fn Asm.put64(mut a: Asm, s: u32, off: u32) { if a.arm { a.i(0xf9000000 | ((off / 8) << 10) | (a.plan.cpu << 5) | s) } else { a.xs(true, 0x89, s, off) } }
+@overflow(wrap)
+pub fn Asm.get32(mut a: Asm, d: u32, off: u32) { if a.arm { a.i(0xb9400000 | ((off / 4) << 10) | (a.plan.cpu << 5) | d) } else { a.xs(false, 0x8b, d, off) } }
+@overflow(wrap)
+pub fn Asm.put32(mut a: Asm, s: u32, off: u32) { if a.arm { a.i(0xb9000000 | ((off / 4) << 10) | (a.plan.cpu << 5) | s) } else { a.xs(false, 0x89, s, off) } }
+
+@derive(Copy, Eq) pub enum Alu { Add, Sub, And, Or, Xor }
+
+/// d = n op m, on 64 bits. A subtraction into its own second operand can't be in t0.
+@overflow(wrap)
+pub fn Asm.alu(mut a: Asm, op: Alu, d: u32, n: u32, m: u32) {
+    if a.arm {
+        let code: u32 = match op { .Add => 0x8b000000, .Sub => 0xcb000000, .And => 0x8a000000, .Or => 0xaa000000, .Xor => 0xca000000 }
+        a.rrr(code, d, n, m)
+        return
+    }
+    let code: u32 = match op { .Add => 0x01, .Sub => 0x29, .And => 0x21, .Or => 0x09, .Xor => 0x31 }
+    if d == m && d != n {
+        if op == .Sub {
+            a.mov(0, n)
+            a.xr(true, 0x29, m, 0)
+            a.mov(d, 0)
+        } else { a.xr(true, code, n, d) }
+        return
+    }
+    a.mov(d, n)
+    a.xr(true, code, m, d)
+}
+/// d = the low words added or subtracted, with the sign carried up.
+pub fn Asm.word_alu(mut a: Asm, op: Alu, d: u32, n: u32, m: u32) {
+    if a.arm {
+        a.rrr(if op == .Add { 0x0b000000 } else { 0x4b000000 }, d, n, m)
+        a.sign32(d, d)
+        return
+    }
+    a.mov(0, n)
+    a.xr(false, if op == .Add { 0x01 } else { 0x29 }, m, 0)
+    a.sign32(d, 0)
+}
+pub fn Asm.sign32(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x93407c00 | (s << 5) | d) } else { a.xr(true, 0x63, d, s) } }
+
+/// d = n op a constant that fits 32 bits with its sign. On arm64 a constant above 4095, or any for
+/// AND, OR and XOR, goes through t1, so nothing that is still needed may be there.
+@overflow(wrap)
+pub fn Asm.alu_imm(mut a: Asm, op: Alu, d: u32, n: u32, x: u32) {
+    if a.arm {
+        if op == .Add && x < 4096 { return a.i(0x91000000 | (x << 10) | (n << 5) | d) }
+        if op == .Add && (0u32 - x) < 4096 { return a.i(0xd1000000 | ((0u32 - x) << 10) | (n << 5) | d) }
+        a.imm(17, sx(x))
+        return a.alu(op, d, n, 17)
+    }
+    a.mov(d, n)
+    a.xi(true, match op { .Add => 0, .Or => 1, .And => 4, .Sub => 5, .Xor => 6 }, d, x)
+}
+@overflow(wrap)
+pub fn Asm.word_add_imm(mut a: Asm, d: u32, n: u32, x: u32) {
+    if a.arm {
+        if x < 4096 { a.i(0x11000000 | (x << 10) | (n << 5) | d) } else if (0u32 - x) < 4096 { a.i(0x51000000 | ((0u32 - x) << 10) | (n << 5) | d) } else {
+            a.imm(17, x.to_u64())
+            a.rrr(0x0b000000, d, n, 17)
+        }
+        return a.sign32(d, d)
+    }
+    a.lea32(0, n, x)
+    a.sign32(d, 0)
+}
+/// d = the low word of n + x, with zeros above.
+@overflow(wrap)
+fn Asm.lea32(mut a: Asm, d: u32, n: u32, x: u32) {
+    let rex = 0x40 | ((d >> 3) << 2) | (n >> 3)
+    if rex != 0x40 { a.b(rex) }
+    a.b(0x8d)
+    a.b(0x80 | ((d & 7) << 3) | (n & 7))
+    if (n & 7) == 4 { a.b(0x24) }
+    a.out.push_u32_le(x)
+}
+/// d = ~n.
+pub fn Asm.not(mut a: Asm, d: u32, n: u32) {
+    if a.arm { return a.rrr(0xaa200000, d, 31, n) }
+    a.mov(d, n)
+    a.b(0x48 | (d >> 3))
+    a.b(0xf7)
+    a.b(0xd0 | (d & 7))
+}
+
+@derive(Copy, Eq) pub enum Shift { Left, Right, Signed }
+
+/// A shift by a constant, on 64 bits or on the low word with the sign of the result carried up.
+@overflow(wrap)
+pub fn Asm.shift(mut a: Asm, how: Shift, wide: bool, d: u32, n: u32, by: u32) {
+    if by == 0 { return if wide { a.mov(d, n) } else { a.sign32(d, n) } }
+    if a.arm {
+        let nd = (n << 5) | d
+        if wide {
+            match how {
+                .Left => a.i(0xd3400000 | ((64 - by) << 16) | ((63 - by) << 10) | nd)
+                .Right => a.i(0xd340fc00 | (by << 16) | nd)
+                .Signed => a.i(0x9340fc00 | (by << 16) | nd)
+            }
+        } else {
+            match how {
+                .Left => a.i(0x93400000 | ((64 - by) << 16) | ((31 - by) << 10) | nd)
+                .Right => a.i(0xd3407c00 | (by << 16) | nd)
+                .Signed => a.i(0x93407c00 | (by << 16) | nd)
+            }
+        }
+        return
+    }
+    let ext: u32 = match how { .Left => 4, .Right => 5, .Signed => 7 }
+    if wide {
+        a.mov(d, n)
+        a.xshift(true, ext, d, by)
+    } else {
+        a.xr(false, 0x89, n, 0)
+        a.xshift(false, ext, 0, by)
+        a.sign32(d, 0)
+    }
+}
+/// The same by the low bits of register `m`.
+@overflow(wrap)
+pub fn Asm.shift_by(mut a: Asm, how: Shift, wide: bool, d: u32, n: u32, m: u32) {
+    if a.arm {
+        let code: u32 = match how { .Left => 0x1ac02000, .Right => 0x1ac02400, .Signed => 0x1ac02800 }
+        a.rrr(code | if wide { 0x80000000 } else { 0 }, d, n, m)
+        if !wide { a.sign32(d, d) }
+        return
+    }
+    let ext: u32 = match how { .Left => 4, .Right => 5, .Signed => 7 }
+    a.mov(1, m)
+    a.mov(0, n)
+    if wide { a.b(0x48) }
+    a.b(0xd3)
+    a.b(0xc0 | (ext << 3))
+    if wide { a.mov(d, 0) } else { a.sign32(d, 0) }
+}
+
+pub fn Asm.compare(mut a: Asm, n: u32, m: u32) { if a.arm { a.rrr(0xeb000000, 31, n, m) } else { a.xr(true, 0x39, m, n) } }
+@overflow(wrap)
+pub fn Asm.compare_imm(mut a: Asm, n: u32, x: u32) {
+    if a.arm {
+        if x < 4096 { return a.i(0xf1000000 | (x << 10) | (n << 5) | 31) }
+        if (0u32 - x) < 4096 { return a.i(0xb1000000 | ((0u32 - x) << 10) | (n << 5) | 31) }
+        a.imm(17, sx(x))
+        return a.compare(n, 17)
+    }
+    a.xi(true, 7, n, x)
+}
+fn code_of(c: Cond, arm: bool) -> u32 {
+    if arm { match c { .Eq => 0, .Ne => 1, .AtLeast => 2, .Below => 3, .Ge => 10, .Lt => 11, .Gt => 12, .Le => 13, .UpTo => 9 } } else {
+        match c { .Below => 2, .AtLeast => 3, .Eq => 4, .Ne => 5, .Lt => 12, .Ge => 13, .Le => 14, .Gt => 15, .UpTo => 6 }
+    }
+}
+/// d = 1 if the comparison before it came out as `c`, or else 0.
+@overflow(wrap)
+pub fn Asm.set_if(mut a: Asm, c: Cond, d: u32) {
+    if a.arm { return a.i(0x9a9f07e0 | ((code_of(c, true) ^ 1) << 12) | d) }
+    // setcc al; movzx d, al
+    a.b(0x0f)
+    a.b(0x90 | code_of(c, false))
+    a.b(0xc0)
+    a.xr(false, 0x0fb6, d, 0)
+}
+/// d = n if the comparison came out as `c`, or else it stays.
+@overflow(wrap)
+pub fn Asm.move_if(mut a: Asm, c: Cond, d: u32, n: u32) {
+    if a.arm { a.i(0x9a800000 | (d << 16) | (code_of(c, true) << 12) | (n << 5) | d) } else { a.xr(true, 0x0f40 | code_of(c, false), d, n) }
+}
+
+/// The product of the low words of n and m, 64 bits.
+@overflow(wrap)
+pub fn Asm.multiply(mut a: Asm, signed: bool, d: u32, n: u32, m: u32) {
+    if a.arm { return a.rrr(if signed { 0x9b207c00 } else { 0x9ba07c00 }, d, n, m) }
+    if signed {
+        a.xr(true, 0x63, 0, n)
+        a.xr(true, 0x63, 1, m)
+    } else {
+        a.xr(false, 0x89, n, 0)
+        a.xr(false, 0x89, m, 1)
+    }
+    a.xr(true, 0x0faf, 0, 1)
+    a.mov(d, 0)
+}
+
+/// Puts the console address n + x, cut to 32 bits, where `load` and `store` expect it.
+@overflow(wrap)
+pub fn Asm.address(mut a: Asm, n: u32, x: u32, mask: u32) {
+    if a.arm {
+        if x < 4096 { a.i(0x11000000 | (x << 10) | (n << 5) | 16) } else if (0u32 - x) < 4096 { a.i(0x51000000 | ((0u32 - x) << 10) | (n << 5) | 16) } else {
+            a.imm(17, x.to_u64())
+            a.rrr(0x0b000000, 16, n, 17)
+        }
+        // Clears the low four bits: and w16, w16, #0xfffffff0
+        if mask != 0 { a.i(0x121c6e10) }
+        return
+    }
+    a.lea32(0, n, x)
+    if mask != 0 { a.xi(false, 4, 0, 0xfffffff0) }
+}
+pub fn Asm.address_known(mut a: Asm, x: u32) { a.imm(a.plan.t0, x.to_u64()) }
+
+@derive(Copy, Eq) pub enum Size { Byte, Half, Word, Double, Quad }
+
+/// Loads from the address set before. `Quad` goes to the vector register for passing on.
+/// Returns where the instruction is that can fault.
+pub fn Asm.load(mut a: Asm, size: Size, signed: bool, d: u32) -> u32 {
+    let at = a.here()
+    if a.arm {
+        let code: u32 = match size {
+            .Byte => if signed { 0x38a04800 } else { 0x38604800 }
+            .Half => if signed { 0x78a04800 } else { 0x78604800 }
+            .Word => if signed { 0xb8a04800 } else { 0xb8604800 }
+            .Double => 0xf8604800
+            .Quad => 0x3ce04800
+        }
+        a.rrr(code, if size == .Quad { 0 } else { d }, a.plan.mem, 16)
+        return at
+    }
+    match size {
+        .Byte => a.xm(0, signed, false, if signed { 0x0fbe } else { 0x0fb6 }, d)
+        .Half => a.xm(0, signed, false, if signed { 0x0fbf } else { 0x0fb7 }, d)
+        .Word => a.xm(0, signed, false, if signed { 0x63 } else { 0x8b }, d)
+        .Double => a.xm(0, true, false, 0x8b, d)
+        .Quad => a.xm(0, false, false, 0x0f10, 0)
+    }
+    at
+}
+pub fn Asm.store(mut a: Asm, size: Size, s: u32) -> u32 {
+    let at = a.here()
+    if a.arm {
+        let code: u32 = match size { .Byte => 0x38204800, .Half => 0x78204800, .Word => 0xb8204800, .Double => 0xf8204800, .Quad => 0x3ca04800 }
+        a.rrr(code, if size == .Quad { 0 } else { s }, a.plan.mem, 16)
+        return at
+    }
+    match size {
+        .Byte => a.xm(0, false, true, 0x88, s)
+        .Half => a.xm(0x66, false, false, 0x89, s)
+        .Word => a.xm(0, false, false, 0x89, s)
+        .Double => a.xm(0, true, false, 0x89, s)
+        .Quad => a.xm(0, false, false, 0x0f11, 0)
+    }
+    at
+}
+/// The vector register for passing on, to and from the console's registers.
+@overflow(wrap)
+pub fn Asm.get_quad(mut a: Asm, off: u32) { if a.arm { a.i(0x3dc00000 | ((off / 16) << 10) | (a.plan.cpu << 5)) } else { a.xs(false, 0x0f10, 0, off) } }
+@overflow(wrap)
+pub fn Asm.put_quad(mut a: Asm, off: u32) { if a.arm { a.i(0x3d800000 | ((off / 16) << 10) | (a.plan.cpu << 5)) } else { a.xs(false, 0x0f11, 0, off) } }
+
+/// Takes `n` from the cycles left and leaves the comparison with zero behind.
+@overflow(wrap)
+pub fn Asm.spend(mut a: Asm, n: u32) {
+    if a.arm { a.i(0xf1000000 | (n << 10) | (a.plan.left << 5) | a.plan.left) } else { a.xi(true, 5, a.plan.left, n) }
+}
+
+/// A jump whose target is filled in later by `aim`. Returns its place.
+pub fn Asm.jump_if(mut a: Asm, c: Cond) -> u32 {
+    let at = a.here()
+    if a.arm { a.i(0x54000000 | code_of(c, true)) } else {
+        a.b(0x0f)
+        a.b(0x80 | code_of(c, false))
+        a.out.push_u32_le(0)
+    }
+    at
+}
+pub fn Asm.jump(mut a: Asm) -> u32 {
+    let at = a.here()
+    if a.arm { a.i(0x14000000) } else {
+        a.b(0xe9)
+        a.out.push_u32_le(0)
+    }
+    at
+}
+pub fn Asm.jump_to_register(mut a: Asm, s: u32) {
+    if a.arm { a.i(0xd61f0000 | (s << 5)) } else {
+        if s > 7 { a.b(0x41) }
+        a.b(0xff)
+        a.b(0xe0 | (s & 7))
+    }
+}
+/// Lets the jump at `from` go to `to`, both in this piece of code.
+@overflow(wrap)
+pub fn Asm.aim(mut a: Asm, from: u32, to: u32) {
+    let d: [u8] = a.out.view_of()
+    if a.arm {
+        let old = d[from.to_u64()].to_u32() | (d[from.to_u64() + 1].to_u32() << 8) | (d[from.to_u64() + 2].to_u32() << 16) | (d[from.to_u64() + 3].to_u32() << 24)
+        a.out.put_u32_le(from.to_u64(), aimed(old, from, to))
+    } else {
+        let long: u32 = if d[from.to_u64()] == 0x0f { 6 } else { 5 }
+        a.out.put_u32_le((from + long - 4).to_u64(), to - from - long)
+    }
+}
+/// An arm64 jump with its distance filled in.
+@overflow(wrap)
+pub fn aimed(old: u32, from: u32, to: u32) -> u32 {
+    let steps = ((to - from).to_i32() >> 2).to_u32()
+    if (old >> 24) == 0x54 { (old & 0xff00001f) | ((steps & 0x7ffff) << 5) } else { (old & 0xfc000000) | (steps & 0x3ffffff) }
+}
+
+/// Entry and end of every visit: `u64 enter(cpu, memory, left, code)` keeps the caller's registers,
+/// sets ours and goes to `code`. Whatever jumps to the end returns t0.
+pub fn Asm.visit(mut a: Asm) -> u32 {
+    if a.arm {
+        // stp x29,x30,[sp,#-96]! and x19 to x28
+        for x in [0xa9ba7bfdu32, 0xa90153f3u32, 0xa9025bf5u32, 0xa90363f7u32, 0xa9046bf9u32, 0xa90573fbu32] { a.i(x) }
+        a.mov(28, 0)
+        a.mov(26, 1)
+        a.mov(27, 2)
+        a.floats_on()
+        a.jump_to_register(3)
+        let end = a.here()
+        a.mov(0, 16)
+        a.floats_off()
+        for x in [0xa94573fbu32, 0xa9446bf9u32, 0xa94363f7u32, 0xa9425bf5u32, 0xa94153f3u32, 0xa8c67bfdu32, 0xd65f03c0u32] { a.i(x) }
+        return end
+    }
+    // push rbx, rbp, r12 to r15; sub rsp, 8
+    for x in [0x53u32, 0x55u32, 0x41u32, 0x54u32, 0x41u32, 0x55u32, 0x41u32, 0x56u32, 0x41u32, 0x57u32, 0x48u32, 0x83u32, 0xecu32, 0x08u32] { a.b(x) }
+    a.mov(5, 7)
+    a.mov(15, 6)
+    a.mov(14, 2)
+    a.floats_on()
+    a.jump_to_register(1)
+    let end = a.here()
+    a.floats_off()
+    for x in [0x48u32, 0x83u32, 0xc4u32, 0x08u32, 0x41u32, 0x5fu32, 0x41u32, 0x5eu32, 0x41u32, 0x5du32, 0x41u32, 0x5cu32, 0x5du32, 0x5bu32, 0xc3u32] { a.b(x) }
+    end
+}

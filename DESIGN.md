@@ -22,7 +22,7 @@ bcsx2 runs PlayStation 2 programs on Apple silicon Macs and on x86-64 Linux. The
 - **Registers stay in registers.** arm64 has 31 whole-number and 32 vector registers, enough to keep the console's busy ones loaded across blocks.
 - **Memory is one instruction.** The console's addresses are one 4 GiB range on the host, with RAM mapped at each of its mirrors. A device address faults once, and that instruction is replaced by the slow path.
 - **Exits, not calls.** Machine code never calls Blood. For a device or a rare instruction it returns a reason, and the loop in Blood handles it and goes back in. So a recompiler can't break a borrow that Blood believes in.
-- **Floats.** The console has no infinity or NaN and rounds toward zero. The host's rounding mode does the second. For the first, the plan is to look at the host's exception flags once per block and repeat the block exactly if one is set, instead of clamping every result. This still has to be proven.
+- **Floats.** The console has no infinity or NaN and rounds toward zero. The host's rounding mode does the second. For the first, a look at the host's exception flags once per block is enough, with numbers from memory checked when they are first used: in 110 million operations of four sample programs no number came near the limit. But flags don't make results exact. The host differs in the last bit for up to 7 of 100 products (the lost carry) and 16 of 100 sums (the adder's cut), and nothing reports that. [docs/vu-recompiler.md](docs/vu-recompiler.md) has the numbers and what follows.
 - **VU programs are translated whole.** They are small and known when they are uploaded, so pipeline delays and unused flags are settled then. Results are kept by content.
 
 ## Threads
@@ -84,6 +84,6 @@ On x86-64 Linux the first two reasons are gone, and PCSX2 has more than twenty y
 | Machine code written, replaced and run from Blood | yes, 52 ns per replacement | yes | yes, 203 ns per replacement |
 | 4 GiB of console addresses, mirrors, device faults caught in Blood | yes, 1.4 µs per fault | yes | yes, 2.8 µs per fault |
 | Metal from Blood, with the GS's blending in the shader | | | yes: 200 layers, all 286,720 pixels right, 1.9 ms for 57 million blended pixels |
-| 60 frames per second with work and allocation in each | yes, all of 1,200 ready in time | | not yet: a plain thread on a busy machine woke 1.1 ms late in the middle, and 6 ms of work took up to 37 ms |
+| 60 frames per second with work and allocation in each | yes, all of 1,200 ready in time | | yes, with a time constraint: all of 1,800 ready and none begun late, on a machine in use |
 
-So on a Mac the main thread has to tell macOS how much time it needs in each frame, or take its pace from the display or the sound output. `proofs/pace` measures the ways.
+On the Mac, a plain thread woke 1.6 ms late in the middle and missed 5 of 600 frames, and one marked as user-interactive missed 2. So the main thread tells macOS how much time it needs in each frame (`THREAD_TIME_CONSTRAINT_POLICY`), as sound programs do.
