@@ -37,9 +37,11 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
     }
     if t.w == 0 || t.h == 0 { t.way = 3 }
     if way == 2 {
-        g.catch_up()
-        g.copy_inside(t)
-        g.touch(t.pages())
+        if !g.send_copy(t) {
+            g.catch_up()
+            g.copy_inside(t)
+            g.touch(t.pages())
+        }
         t.way = 3
     }
     g.move_ = t

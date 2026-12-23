@@ -7,7 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static _Atomic int closing, by_card;
+static _Atomic int closing, by_card, sharpness = 1;
 static _Atomic uint64_t shown;
 static uint64_t written, played, silent, since;
 static char disc[4096];
@@ -24,6 +24,8 @@ uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) { uint64_t n = strlen(disc);
 int32_t bcsx2_app_by_card(void) { return atomic_load(&by_card); }
 void bcsx2_app_set_card(int32_t on) { atomic_store(&by_card, on > 0); }
 void bcsx2_app_mute(void) {}
+int32_t bcsx2_app_sharpness(void) { return atomic_load(&sharpness); }
+void bcsx2_app_set_sharpness(int32_t chosen, int32_t drawn) { (void)drawn; if (chosen) atomic_store(&sharpness, chosen); }
 void bcsx2_app_end(void) { atomic_store(&closing, 1); }
 void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) { (void)rgba; if (w && h) atomic_fetch_add(&shown, 1); }
 void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h, uint32_t row) { (void)commands; (void)at; (void)row; if (w && h) atomic_fetch_add(&shown, 1); }

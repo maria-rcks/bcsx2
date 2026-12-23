@@ -2,7 +2,9 @@
 
 The menu gets a choice of 1x, 2x and 3x, and 1x stays the default. 1x stays exactly what the console draws, and the reference.
 
-Built so far: the planes, the rule for whole pixels and the marks for what was drawn. `--scale 2` or `3` draws that way, in `bcsx2 play --card` and together with `--metal`. Not built yet: the menu, a step down when pictures come late, copies inside memory on the card, and leaving out work for pages that are the same in all planes.
+In a window the menu has it as "Sharpness: Original, 2x, 3x", at any time while a game runs. `--scale 2` or `3` begins with it, in the emulator and in `bcsx2 play --card`.
+
+When pictures come late for a second only because of the card, it goes down one step by itself, and the menu says so at the chosen entry. It stays there until something else is chosen. Late means: at least 10 of 60 pictures, and each would have been in time without waiting for the card. A second in which the general shader had to stand in for a pipeline doesn't count, since that one is slower.
 
 ## The idea: more graphics memories, not larger pictures
 
@@ -57,7 +59,7 @@ Everything else gets finer: triangles, scaled sprites, smooth edges.
 | Uploads over a drawn picture (films, software rendering) | All planes get the same data. Looks like 1x there, and is right |
 | Makes a palette from a picture, or reads one as 8 bits to get a single channel | Works in each plane |
 | Blurs by drawing a picture over itself, moved by a pixel | The blur is as wide as on the console. Finer pictures show it more clearly as several copies. Some players will want it off, which is a later choice and not part of this |
-| Copies inside graphics memory (TRXDIR 2) | The processor does this today, only in plane (0, 0). It has to become a step on the card, or the copy is coarse |
+| Copies inside graphics memory (TRXDIR 2) | A step on the card, in each plane. Only when both places overlap, or a row goes on in the next, the processor does it, and the copy is coarse |
 | Reads what it writes in the same primitive | The processor draws this today. Only plane (0, 0) is right, so the others get a copy of the pages, and that part is coarse |
 | Draws every second row for interlacing | Works, but the two halves are only put together as well as at 1x |
 
@@ -66,18 +68,16 @@ Everything else gets finer: triangles, scaled sprites, smooth edges.
 ## What it costs
 
 - **Memory:** 16 MB at 2x and 36 at 3x. The finished picture at 3x is 1920 by 1344 and needs 10.3 MB, more than the 9.4 that a page has now.
-- **Pixels:** 4 and 9 times as many. In the dungeon, 94 of 98 ms are pixels on an M2, 2.4 ms per picture. That would be about 9 ms at 2x and 21 at 3x, more than the 16.7 of a picture. SuperTux takes 0.2 ms and tricked_out 0.11, so both have room. These numbers are only multiplied and not measured, and smaller triangles have other costs than large ones.
+- **Pixels:** 4 and 9 times as many. On an M2, microseconds per picture at 1x, 2x and 3x, before uploads were saved: dungeon 2335, 4940, 18978. SuperTux 127, 744, 2982. tricked_out 109, 615, 2146. Freedoom 135, 457, 1658. A picture has 16,683. So 2x is the target, and 3x is for light games.
 - **Loading and storing:** 9 times at 3x for each pass. This makes passes count again, which hardly mattered at 1x.
-- **Uploads:** most textures never get drawn into. So each page has a mark that says "all planes are the same". Such a page is written once, and read only from plane (0, 0). Drawing into it takes the mark away, and a full upload brings it back. Without the marks, every upload costs 9 times as much and every texture is read from 9 places.
+- **Uploads:** most textures are never drawn into, so writing them into every plane would be work for nothing. Each block of memory has a mark: all planes hold the same, each holds its own, or only the console's is up to date. An upload goes into the console's plane alone, and textures that nobody drew are read from there. The others get a copy of a block only when something draws into it, shows it, or reads it together with drawn blocks. Only an upload over a part of a drawn block goes into all planes at once.
 - **1x** must not get slower. N is a constant of the pipelines, like the state's answers.
 
-## Order of work
+## How it is tested
 
-1. Planes, passes at N, uploads into all planes, coarse copies for whatever the processor draws. Test: all tapes at 2x and 3x, plane (0, 0) against `--simple`.
-2. The rule for whole pixels. Test: a tape of only such sprites has nine equal planes, and pictures of the 3D programs to look at.
-3. The marks for equal pages. Test: the same sums and the same planes with and without them.
-4. The window's picture and the menu. The choice takes effect at the next picture: going up copies plane (0, 0) into the others, going down needs nothing.
-5. Copies inside memory on the card.
+- Plane (0, 0) against `--simple`, for all tapes at 1x, 2x and 3x, and with a scale that changes every other field (`--scale turns`).
+- The marks against a version without them, which writes everything into all planes at once: a checksum over all planes, taken whenever the main thread waits for the card.
+- `tests/graphics/reuse_tape.py`, see below.
 
 ## What our tests can't show
 
@@ -85,7 +85,7 @@ The free programs here hardly ever use what they drew. Of 15 tapes, one reads a 
 
 | | 1x | 2x | 3x |
 |---|---|---|---|
-| copied by a rectangle, by two triangles; a palette from a picture; a single channel; a blur by one pixel | 0 | 0 | 0 |
+| copied by a rectangle, by two triangles, inside graphics memory; a palette from a picture; a single channel; a blur by one pixel | 0 | 0 | 0 |
 | mirrored | 0.83 | 0.72 | 0.67 |
 | half the size, then stretched | 5.96 | 5.91 | 5.86 |
 | squeezed from 128 texels to 126 pixels | 1.32 | 0.83 | 0.49 |

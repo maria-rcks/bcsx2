@@ -9,7 +9,7 @@ const PLAY_HELP: str = """
       --card       let the graphics card draw
       --passes     with --card: print how long the card took for its passes
       --names      with --card: print the names of the pipelines that the tape wants
-      --scale N    with --card: draw N times as fine, 2 or 3
+      --scale N    with --card: draw N times as fine, 2 or 3, or `turns` to change it every 2 fields
       --cache DIR  with --card: keep pipelines in DIR
       --hands N    let N more cores draw, 0 for none
       --times N    draw the whole tape N times and print the fastest
@@ -26,6 +26,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
     let names = false
     let cache = ""
     let scale: u32 = 1
+    let turns = false
     let asked: u32 = USUAL_HANDS
     let path = ""
     let i: u64 = 1
@@ -35,6 +36,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
             cache = args[i + 1].clone()
             i += 1
         } else if args[i] == "--scale" && more {
+            turns = args[i + 1] == "turns"
             scale = (std.num.parse_u64(args[i + 1]) ?? 1).to_u32()
             if scale < 1 || scale > 3 { scale = 1 }
             i += 1
@@ -86,7 +88,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
         let g = fork { card_work(if memory == 0 { 0 } else { team }, at, memory, cache) }
         let out: u8 = 1
         if card && (memory == 0 || !card_there(team)) { std.sys.Stdio.eprintln("bcsx2: there is no graphics card that can draw this. ${reason(memory)}") } else {
-            out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands, memory)
+            out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands, memory, turns)
             if notes && memory != 0 { std.sys.Stdio.eprintln(card_notes(memory)) }
             if memory != 0 { std.sys.Stdio.eprintln(card_built(memory)) }
             if names && memory != 0 { std.sys.Stdio.write_out(card_names(memory)) ?? () }
@@ -103,7 +105,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
     }
 }
 
-fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, simple: bool, png: str, team: u64, hands: u32, memory: u64) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.Fs } {
+fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, simple: bool, png: str, team: u64, hands: u32, memory: u64, turns: bool) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.Fs } {
     let best = std.u64.MAX
     let shown = ""
     for round in 0..times {
@@ -121,6 +123,11 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
         if g.card { card_forget(memory) }
         let on = true
         while on {
+            if turns && g.card && fields % 2 == 1 {
+                let next = [2u32, 3u32, 1u32, 3u32, 2u32, 1u32][(fields / 2) % 6]
+                while card_kit(memory, next) == 1 {}
+                g.rescale(memory, next)
+            }
             let start = std.perf.now_ns()
             on = g.play(mut reel, at + 0x500000)
             if !on { g.catch_up() }

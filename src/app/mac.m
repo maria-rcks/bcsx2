@@ -30,6 +30,7 @@ static CAMetalLayer *layer;
 static dispatch_queue_t presenter;   // waits for the display, so that the console doesn't
 static _Atomic uint32_t presenting;
 static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
+static _Atomic int sharpness = 1, drawn;       // what the menu says, and what the card does instead if that is too much
 static _Atomic uint64_t missed;
 
 static NSString *const shader =
@@ -76,6 +77,7 @@ static void choose(NSString *path) {
   atomic_store(&chosen, true);
 }
 
+static NSString *const names[3] = { @"Original", @"2x", @"3x" };
 @interface Host : NSObject <NSApplicationDelegate, NSWindowDelegate> @property NSWindow *window; @end
 @implementation Host
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -104,9 +106,17 @@ static void choose(NSString *path) {
   if ([panel runModal] == NSModalResponseOK) choose(panel.URL.path); else stop();
 }
 - (void)drawByCard:(id)sender { atomic_store(&by_card, !atomic_load(&by_card)); }
+- (void)sharpen:(NSMenuItem *)sender { atomic_store(&drawn, 0); atomic_store(&sharpness, (int)sender.tag); }
 - (void)mute:(id)sender { atomic_store(&muted, !atomic_load(&muted)); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
   if (item.action == @selector(drawByCard:)) { item.state = atomic_load(&by_card) ? NSControlStateValueOn : NSControlStateValueOff; return !atomic_load(&no_card); }
+  if (item.action == @selector(sharpen:)) {
+    int n = (int)item.tag, less = atomic_load(&drawn); bool mine = n == atomic_load(&sharpness);
+    NSString *name = names[n - 1];
+    item.title = mine && less ? [NSString stringWithFormat:@"%@ (too slow here, now %@)", name, names[less - 1]] : name;
+    item.state = mine ? (less ? NSControlStateValueMixed : NSControlStateValueOn) : NSControlStateValueOff;
+    return atomic_load(&by_card);
+  }
   if (item.action == @selector(mute:)) item.state = atomic_load(&muted) ? NSControlStateValueOn : NSControlStateValueOff;
   return YES;
 }
@@ -159,6 +169,9 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
     NSMenuItem *item = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
     [menu addItemWithTitle:@"Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     [menu addItemWithTitle:@"Draw with the Graphics Card" action:@selector(drawByCard:) keyEquivalent:@"g"].target = host;
+    NSMenu *sharp = [[NSMenu alloc] initWithTitle:@"Sharpness"];
+    for (int n = 1; n <= 3; n++) { NSMenuItem *i = [sharp addItemWithTitle:names[n - 1] action:@selector(sharpen:) keyEquivalent:@""]; i.tag = n; i.target = host; }
+    [menu addItemWithTitle:@"Sharpness" action:nil keyEquivalent:@""].submenu = sharp;
     [menu addItemWithTitle:@"Mute" action:@selector(mute:) keyEquivalent:@"M"].target = host;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit bcsx2" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -195,6 +208,10 @@ uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) {
 int32_t bcsx2_app_by_card(void) { return atomic_load(&by_card); }
 // Sets that: 1 or 0, or -1 when no card can draw. The menu doesn't offer it then.
 void bcsx2_app_set_card(int32_t on) { if (on < 0) atomic_store(&no_card, true); atomic_store(&by_card, on > 0); }
+// How fine the menu wants the card to draw, 1 to 3.
+int32_t bcsx2_app_sharpness(void) { return atomic_load(&sharpness); }
+// Sets that, or with 0 only says in the menu how fine the card draws for now.
+void bcsx2_app_set_sharpness(int32_t chosen, int32_t now) { if (chosen) atomic_store(&sharpness, chosen); atomic_store(&drawn, now); }
 // Begins without sound. The menu can turn it on.
 void bcsx2_app_mute(void) { atomic_store(&muted, true); }
 // The console has ended by itself.
