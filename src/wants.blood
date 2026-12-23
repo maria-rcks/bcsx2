@@ -68,6 +68,18 @@ fn in_words(what: str) -> (u64, str) {
         let n = (std.num.parse_u64_radix(p[2], 16) ?? 0).to_u32()
         return (0, "kernel function ${ee_name(n) ?? "without a known name"}, number 0x${hex(n)[6..]}")
     }
+    if p.len() == 5 && p[0] == "iop" && p[1] == "version" { return (4, "${p[2]}, version ${p[3]}.${p[4]}") }
+    if p.len() == 6 && p[0] == "iop" && p[1] == "library" && p[3] == "version" { return (1, "the library ${p[2]} in version ${p[4]}.${p[5]}. Ours is of another kind, so the module that needs it wasn't loaded") }
+    for (name, words) in [
+        ("iop.module.unreadable", "a module that couldn't be read, perhaps because it is encrypted"), ("iop.module.relocation", "a module of a kind that we don't know"),
+        ("iop.module.kind", "a module of a kind that we don't know"), ("iop.modload.19.functions", "a module that the game wanted to read with functions of its own. We read it ourselves"),
+        ("iop.disc.layer", "a disc image that is too large for one layer, but the second one wasn't found in it"), ("iop.disc.order", "an order to the disc drive that we don't know"),
+        ("iop.disc.command", "a command to the disc drive that we don't know"), ("iop.exception.", "an exception on the second processor that nobody took care of"),
+        ("iop.excepman.kind", "a function for a kind of exception that never reaches it"),
+    ] { if what.starts_with(name) {
+        let number = if p.len() == 4 && p[1] != "modload" { " (${p[3]})" } else if p.len() == 3 && p[1] == "exception" { " (${p[2]})" } else { "" }
+        return (if name.starts_with("iop.disc") { 2 } else { 1 }, "$words$number")
+    } }
     if p.len() == 3 && p[0] == "iop" && p[1] == "library" { return (1, "a library called ${p[2]}, which a module needs") }
     if p.len() == 3 && p[0] == "iop" && p[1] == "rom" { return (2, "${p[2]} from the console's ROM") }
     if p.len() == 3 && p[0] == "iop" && (p[1] == "device" || p[1] == "load") { return (2, "the device ${p[2]}") }
@@ -140,7 +152,7 @@ pub fn Machine.wants_page(m: Machine) -> str {
     let all = m.missing.entries()
     all.sort_by { a, b => a.1.first.cmp(b.1.first) }
     if all.len() == 0 { return "$out\nIt got everything that it asked for.\n" }
-    for (part, title) in [(0u64, "Main processor"), (1u64, "Second processor"), (2u64, "Files and devices"), (3u64, "Picture and vector units")] {
+    for (part, title) in [(0u64, "Main processor"), (1u64, "Second processor"), (2u64, "Files and devices"), (3u64, "Picture and vector units"), (4u64, "Newer versions of libraries than ours, which is no fault by itself")] {
         let lines = ""
         for (what, x) in all {
             let (where, words) = in_words(what)
