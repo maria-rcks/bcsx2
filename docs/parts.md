@@ -41,9 +41,10 @@ All parts share the namespace `bcsx2`, so two parts can't both call a type `Bloc
 
 ## Translated code
 
-`src/jit/` translates the EE's code, and the interpreter stays the reference. Three things follow for every part:
+`src/jit/` translates the EE's code, and the interpreter stays the reference. This follows for every part:
 
 - **Whoever changes what an EE instruction does,** also in `src/ee/float.blood`, changes `src/jit/` too. `tests/compare.sh` finds the difference: it runs programs both ways in step and compares every register.
+- **Whoever changes generated code or the assembler tests both processors before the change goes to `main`:** `tests/compare.sh` with the build of `tools/build-arm64.sh`, and `tests/vu/run.sh arm64`. x86-64 alone doesn't count.
 - **A run has to be repeatable.** The comparison runs the console twice and expects the same. So nothing may depend on the host's time, on addresses of the host, or on which thread was faster.
 - **The vector units' code** lives in the same memory. `Code.visit_state` enters it with any state's address in the register where `Cpu` is otherwise, `write_code` and `connect` place and join it, and `m.jit.resets` changes when all of it was dropped.
 - **Vector operations** for both processors are in `src/jit/vector.blood`. Registers 0 to 5 are free for the length of one instruction.
@@ -62,7 +63,7 @@ Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 | `tests/level.py BCSX2 [--wait N]` | plays the first level of the same game to its end. It reads from the game's memory where everything is and thinks ahead, so it doesn't depend on exact timing. With `--wait` everything in the level is somewhere else. It was tried with eight waits |
 | `bench/game.sh BCSX2` | plays a free game from its disc into its first level, and shows how long each part took per picture. `--times-to FILE` writes the same numbers for any program |
 | `tools/build-arm64.sh OUT` | the arm64 build for qemu, for the same two tests |
-| `tests/vu/run.sh` | random programs for the vector units, in machine code and in the interpreter. About 20 s on 8 cores, for every change to them, `emit.blood` or the shared assembler. `long` is by hand |
+| `tests/vu/run.sh` | random programs for the vector units, in machine code and in the interpreter. About 20 s on 8 cores, for every change to them, `emit.blood` or the shared assembler. `long` is by hand. **`tests/vu/run.sh arm64` too:** x86-64 alone once let wrong divisions through |
 | `tools/build-mac-vu.sh DIR vu1.elf...` | the same for a Mac, with VU1's speed under full load |
 | `tools/mac-objects.sh IR OUT` | compiles for a Mac. **Every Mac build has to use it,** also a new one for the app: with Blood 0.0.19, clang's plain settings send Objective-C messages under wrong names. A program that contains `m.gs` also links `-lobjc -framework Foundation -framework Metal` |
 | `tools/build-mac.sh DIR FILE.elf...` | a folder for a Mac with a script that links it and runs both |
