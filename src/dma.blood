@@ -73,7 +73,10 @@ pub fn Machine.dma_write(mut m: Machine, address: u32, x: u32) needs { std.Unsaf
             0x30 => m.dmac.sqwc = x
             0x40 => m.dmac.rbsr = x
             0x50 => m.dmac.rbor = x
-            _ => m.dmac.stadr = x
+            _ => {
+                m.dmac.stadr = x
+                m.dma_wake()
+            }
         }
         return
     }
@@ -181,6 +184,21 @@ fn Machine.dma_move(mut m: Machine, i: u64, c: Channel) -> u32 needs { std.Unsaf
         let run = (m.dmac.sqwc >> 16) & 0xff
         if run != 0 && run < n { n = run }
     }
+    if m.drains_stalled(i, c) {
+        let left = if m.dmac.stadr > c.madr { (m.dmac.stadr - c.madr) >> 4 } else { 0 }
+        if left < n {
+            // The source hasn't written the rest yet. It wakes this channel when it has.
+            m.dmac.stat |= 0x2000
+            m.look()
+            n = left
+            if n == 0 { return 0 }
+        }
+    }
+    let ring = m.rings(i, c)
+    if ring {
+        let to_end = ((m.dmac.rbsr | 15) + 1 - (c.madr & (m.dmac.rbsr | 15))) >> 4
+        if n > to_end { n = to_end }
+    }
     // Never past the end of the memory it is in.
     let here = m.mem.dma(c.madr)
     let room = if (c.madr >> 31) != 0 || (c.madr >> 28) == 7 { (0x4000 - (c.madr & 0x3ff0)) >> 4 } else { (0x2000000 - (c.madr & 0x1fffff0)) >> 4 }
@@ -202,8 +220,38 @@ fn Machine.dma_move(mut m: Machine, i: u64, c: Channel) -> u32 needs { std.Unsaf
         _ => m.miss("ee.dma.channel.$i")
     }
     m.dmac.ch[i].madr = c.madr + took * 16
+    if ring { m.dmac.ch[i].madr = m.dmac.rbor | (m.dmac.ch[i].madr & m.dmac.rbsr) }
     if interleave { m.dmac.ch[i].madr = m.dmac.ch[i].madr + (m.dmac.sqwc & 0xff) * 16 }
+    // What waits for this channel's data can go on.
+    let source = (m.dmac.ctrl >> 4) & 3
+    if (source == 1 && i == SIF0) || (source == 2 && i == FROM_PAD) || (source == 3 && i == 3) {
+        m.dmac.stadr = m.dmac.ch[i].madr
+        m.dma_wake()
+    }
+    if i == FROM_PAD && m.ring_drain() < 10 { m.dma_go(m.ring_drain(), 8) }
     took
+}
+
+/// Whether channel `i` has to stay behind the address that its source has reached.
+fn Machine.drains_stalled(m: Machine, i: u64, c: Channel) -> bool {
+    let drain = (m.dmac.ctrl >> 6) & 3
+    if !((drain == 1 && i == VIF1) || (drain == 2 && i == GIF) || (drain == 3 && i == SIF1)) { return false }
+    // In a chain only the tag REFS asks for it.
+    ((c.chcr >> 2) & 3) != 1 || ((c.chcr >> 28) & 7) == 4
+}
+
+/// The channel that empties the ring buffer in RAM which the scratchpad channel fills, or 10.
+fn Machine.ring_drain(m: Machine) -> u64 {
+    match (m.dmac.ctrl >> 2) & 3 { 2 => VIF1, 3 => GIF, _ => 10 }
+}
+
+/// Whether the data of channel `i` lies in that ring buffer now.
+fn Machine.rings(m: Machine, i: u64, c: Channel) -> bool {
+    if m.ring_drain() == 10 { return false }
+    if i == FROM_PAD { return true }
+    if i != m.ring_drain() { return false }
+    let id = (c.chcr >> 28) & 7
+    id != 0 && id != 3 && id != 4
 }
 
 @overflow(wrap)
@@ -211,6 +259,13 @@ fn Machine.dma_tag(mut m: Machine, i: u64) needs { std.Unsafe, Host } {
     let c = m.dmac.ch[i]
     // Into memory from the scratchpad, the tag lies in the data. Otherwise it is where TADR says.
     let to_memory = i == FROM_PAD
+    let ring = i == m.ring_drain()
+    if ring && c.tadr == m.dmac.ch[FROM_PAD].madr {
+        // The ring is empty. The scratchpad channel wakes this one when it has written more.
+        m.dmac.stat |= 0x4000
+        m.look()
+        return
+    }
     let at = if to_memory { m.mem.pad + (c.sadr & 0x3ff0).to_u64() } else { m.mem.dma(c.tadr) }
     let tag = peek32(at)
     let address = peek32(at + 4)
@@ -263,6 +318,10 @@ fn Machine.dma_tag(mut m: Machine, i: u64) needs { std.Unsafe, Host } {
                 c.last = true
             }
         }
+    }
+    if ring {
+        c.tadr = m.dmac.rbor | (c.tadr & m.dmac.rbsr)
+        if id != 0 && id != 3 && id != 4 { c.madr = m.dmac.rbor | (c.madr & m.dmac.rbsr) }
     }
     if (tag >> 31) != 0 && (c.chcr & 0x80) != 0 { c.last = true }
     m.dmac.ch[i] = c

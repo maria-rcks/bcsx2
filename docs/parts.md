@@ -11,6 +11,7 @@
 | An interrupt of the EE | `m.raise(cause)`: 0 GS, 1 SBUS, 4 VIF0, 5 VIF1, 6 VU0, 7 VU1, 8 IPU |
 | Memory | `m.mem.ram`, `.pad`, `.iop`, `.vu` and `.vram` are addresses in the host. Read and write them with `peek32`, `poke32` and so on. **Mask every offset first:** nothing else keeps a program out of the host's memory |
 | Something that isn't there yet | `m.miss("gs.psm 1b")`. Names and register numbers only, never the program's data |
+| A register that changes with time alone, such as a counter | Set `m.unsteady = true` when it is read. Loops that only wait are skipped to the next event, unless they read such a register. Everything else that a program can wait for has to change in an event |
 | Following a program | `if m.trace { m.note("...") }`, printed with `--trace` |
 
 Arithmetic that a program controls goes into functions marked `@overflow(wrap)`. Without it Blood stops the emulator on an overflow.

@@ -1,0 +1,49 @@
+/// Finds loops that only wait: they read something again and again until it changes. While nothing
+/// changes, each round is like the one before, so the time until the next event can pass at once.
+namespace bcsx2
+
+/// The registers an instruction reads, as bits, and the one it writes. `.None` for whatever does
+/// more than compute or load.
+@overflow(wrap)
+fn harmless(op: u32) -> Option<(u32, u32)> {
+    let rs = 1u32 << ((op >> 21) & 31)
+    let rt = 1u32 << ((op >> 16) & 31)
+    match op >> 26 {
+        0x00 => match op & 63 {
+            0x00 | 0x02 | 0x03 | 0x38 | 0x3a | 0x3b | 0x3c | 0x3e | 0x3f => .Some((rt, (op >> 11) & 31))
+            0x04 | 0x06 | 0x07 | 0x14 | 0x16 | 0x17 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x2a | 0x2b | 0x2c | 0x2d | 0x2e | 0x2f => .Some((rs | rt, (op >> 11) & 31))
+            0x0f => .Some((0u32, 0u32))
+            _ => .None
+        }
+        0x08 | 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x0e | 0x18 | 0x19 | 0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x37 => .Some((rs, (op >> 16) & 31))
+        0x0f => .Some((0u32, (op >> 16) & 31))
+        _ => .None
+    }
+}
+
+/// Whether the branch `op` at `pc` closes a loop that only waits: nothing is stored, no other
+/// branch is in it, and no register carries a value from one round into the next.
+@overflow(wrap)
+pub fn Machine.only_waits(m: Machine, op: u32, pc: u32) -> bool needs { std.Unsafe } {
+    let reads: u32 = match op >> 26 {
+        0x04 | 0x05 => (1u32 << ((op >> 21) & 31)) | (1u32 << ((op >> 16) & 31))
+        0x06 | 0x07 => 1u32 << ((op >> 21) & 31)
+        0x01 => if ((op >> 16) & 31) < 2 { 1u32 << ((op >> 21) & 31) } else { return false }
+        _ => return false
+    }
+    let top = pc + 4 + (sx16(op.to_u16()) << 2)
+    if top > pc || pc - top > 64 { return false }
+    let written: u32 = 0
+    // Read before anything in the loop wrote it, so it comes from before the loop or the last round.
+    let carried: u32 = 0
+    let at = top
+    while at <= pc + 4 {
+        if at == pc { carried |= reads & ~written } else {
+            let .Some((uses, sets)) = harmless(m.mem.word(at)) else { return false }
+            carried |= uses & ~written
+            written |= 1u32 << sets
+        }
+        at += 4
+    }
+    (carried & written & 0xfffffffe) == 0
+}
