@@ -5,7 +5,7 @@ const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--within MS]
                  [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]...
                  [--png FILE] [--tape FILE [--tape-from N]] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
-                 [--window | --background] [--metal | --hands N]
+                 [--window | --background] [--mute] [--metal | --hands N]
                  [FILE.elf | FILE.irx]
            bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --card | --hands N] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
@@ -22,6 +22,7 @@ const HELP: str = """
       --window     play it: arrows, S D A W for cross, circle, square and triangle, Return for start,
                    Tab for select, Q E 1 3 for the shoulders, or a controller
       --background the same without taking the keyboard, with --press, and sums at the end
+      --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac
       --hands N    how many more cores draw. 3 without it
     """
@@ -46,6 +47,7 @@ pub struct Options {
     times: str = ""
     hands: u32 = USUAL_HANDS
     metal: bool = false
+    mute: bool = false
     cards: Vec<str> = []
     /// From this picture on, these buttons.
     presses: Vec<(u64, u64)> = []
@@ -72,7 +74,7 @@ fn options(args: Vec<str>) -> Options {
             if parts.len() == 3 { o.parts.push((parts[0].clone(), std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0)) }
         } else {
             took = false
-            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
+            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
                 o.window = true
                 o.background = true
             } else { o.path = args[i].clone() }
@@ -111,6 +113,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let console = fork { console_beside(o) }
             provide { std.mem.Arena } {
                 let start = try { std.ffi.CStr.from_str(first)? } catch { _ => c"" }
+                if o.mute { Window.mute() }
                 Window.run(start, if o.background { 1 } else { 0 })
             }
             code = console.join_ok()
