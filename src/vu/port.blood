@@ -219,6 +219,11 @@ pub fn Machine.cop2(mut m: Machine, op: u32, pc: u32) -> bool needs { std.Unsafe
     // With the interlock bit it waits for the program, and moving into VU0 waits for its M bit too.
     if (op & 1) != 0 && !m.vu0_wait(pc, rs == 5 || rs == 6) { return true }
     m.vu_catch_up(0)
+    if !m.vu.unit[0].running {
+        // A quotient may have arrived meanwhile.
+        if m.vu.unit[0].time < m.cpu.cycles { m.vu.unit[0].time = m.cpu.cycles }
+        m.vu.unit[0].settle()
+    }
     match rs {
         1 => m.cpu.set_q(rt, m.vu.unit[0].quadword(rd))
         2 => {
@@ -255,6 +260,8 @@ fn Machine.macro_op(mut m: Machine, op: u32) -> bool needs { std.Unsafe, Host } 
     }
     if m.vu.unit[0].time < m.cpu.cycles { m.vu.unit[0].time = m.cpu.cycles }
     let mem = m.mem
+    // Results of translated code may still stand for their flags. They come before this one's.
+    m.vu.unit[0].gather()
     m.vu.unit[0].settle()
     if low < 0x30 || (low >= 0x3c && special(op) < 0x30) {
         let up = m.vu.unit[0].upper(op)
@@ -359,4 +366,26 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
         _ => {}
     }
     let _ = pc
+}
+
+/// What is different between VU0 in two consoles, for `--compare`. Works on copies, so that nothing that
+/// was put off is done by looking. While a program runs, or a quotient is on its way, they may have come
+/// to different places.
+pub fn vu0_differs(a: Vu, b: Vu) -> str {
+    if a.running || b.running || a.q_at != 0 || b.q_at != 0 || a.q_soon != 0 || b.q_soon != 0 { return "" }
+    let x = a
+    let y = b
+    x.flush()
+    y.flush()
+    x.gather()
+    y.gather()
+    for i in 0u64..128u64 { if x.vf[i] != y.vf[i] { return "VU0's VF${i / 4} field ${i & 3} is ${hex(x.vf[i])} and should be ${hex(y.vf[i])}" } }
+    for i in 0u64..16u64 { if x.vi[i] != y.vi[i] { return "VU0's VI$i is ${hex(x.vi[i])} and should be ${hex(y.vi[i])}" } }
+    if x.acc != y.acc { return "VU0's accumulator" }
+    if x.status != y.status { return "VU0's status is ${hex(x.status)} and should be ${hex(y.status)}" }
+    if x.mac != y.mac { return "VU0's flags are ${hex(x.mac)} and should be ${hex(y.mac)}" }
+    if x.clip != y.clip { return "VU0's clip flags are ${hex(x.clip)} and should be ${hex(y.clip)}" }
+    if x.q != y.q { return "VU0's Q is ${hex(x.q)} and should be ${hex(y.q)}" }
+    if x.i != y.i || x.r != y.r { return "VU0's I and R are ${hex(x.i)}, ${hex(x.r)} and should be ${hex(y.i)}, ${hex(y.r)}" }
+    ""
 }

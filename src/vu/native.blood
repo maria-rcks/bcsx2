@@ -212,43 +212,6 @@ fn VuWork.see_macs(mut w: VuWork, upto: u32) {
     w.a.put32(w.a.plan.t0, VU_ARRIVED)
     w.macs_seen = upto
 }
-/// Turns them into flags, as `gather` does, for an instruction that reads some.
-@overflow(wrap)
-fn VuWork.gather(mut w: VuWork) {
-    let t0 = w.a.plan.t0
-    let t2 = w.a.plan.t2
-    let cpu = w.a.plan.cpu
-    w.a.get32(t0, VU_ARRIVED)
-    w.a.compare_imm(t0, 0)
-    let none = w.a.jump_if(.Eq)
-    w.a.q_get(2, VU_FLAGS_LAST)
-    w.a.vu_flags(cpu, 15)
-    w.a.vu_under_flags(cpu)
-    // Any since the last time: a bit for zeros, one for signs, one for underflows.
-    w.a.get32(t0, VU_STATUS)
-    w.a.put32(t0, VU_SPARE)
-    for (from, bit) in [(VU_ANY_ZERO, 6u32), (VU_ANY_SIGN, 7u32), (VU_ANY_UNDER, 8u32)] {
-        w.a.q_get(3, from)
-        if from == VU_ANY_UNDER { w.a.q_shift(.Left, 2, 3, 3, 31) }
-        w.a.q_shift(.Signed, 2, 3, 3, 31)
-        w.a.vu_bits(t2, 3, cpu)
-        w.a.compare_imm(t2, 0)
-        w.a.set_if(.Ne, t2)
-        w.a.shift(.Left, true, t2, t2, bit)
-        w.a.get32(t0, VU_SPARE)
-        w.a.alu(.Or, t0, t0, t2)
-        w.a.put32(t0, VU_SPARE)
-    }
-    w.a.put32(t0, VU_STATUS)
-    w.a.q_zero(3)
-    w.a.q_put(3, VU_ANY_SIGN)
-    w.a.q_put(3, VU_ANY_ZERO)
-    w.a.q_put(3, VU_ANY_UNDER)
-    w.a.imm(t0, 0)
-    w.a.put32(t0, VU_ARRIVED)
-    let here = w.a.here()
-    w.a.aim(none, here)
-}
 @overflow(wrap)
 fn VuWork.see_clips(mut w: VuWork, upto: u32) {
     if upto == w.clips_seen { return }
@@ -771,7 +734,7 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
         let reads_clip = !immediate && (s.lower >> 31) == 0 && ((s.lower >> 25) == 0x10 || (s.lower >> 25) == 0x12 || (s.lower >> 25) == 0x13 || (s.lower >> 25) == 0x1c)
         // Each kind has 8 slots, and at most 4 are on their way.
         if reads_mac || k.macs - k.macs_seen >= 7 { k.see_macs(s.macs) }
-        if reads_mac { k.gather() }
+        if reads_mac { k.a.vu_gather(k.a.plan.cpu) }
         if reads_clip || k.clips - k.clips_seen >= 7 { if k.clips_seen < s.clips { k.see_clips(s.clips) } }
         let state = VuSide { block: number, step: i.to_u32(), macs: k.macs, macs_seen: k.macs_seen, clips: k.clips, clips_seen: k.clips_seen, behind: if (i > 0 || (pc & VU_ENDING) != 0) && i + 1 == plan.steps.len() { plan.exit } else { .Full } }
         // VU0's window into VU1 is for the interpreter.

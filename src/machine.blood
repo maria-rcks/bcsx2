@@ -219,10 +219,16 @@ pub fn Machine.run_compared(mut m: Machine, mut check: Machine, cycles: u64) -> 
                 while m.mem.word(at) == check.mem.word(at) { at += 4 }
                 return "after the block at ${hex(from)}, ${m.cpu.cycles} cycles: memory at ${hex(at)} is ${hex(m.mem.word(at))} and should be ${hex(check.mem.word(at))}"
             }
+            if m.jit.single {
+                let vu0 = vu0_differs(m.vu.unit[0], check.vu.unit[0])
+                if !vu0.is_empty() { return "after the block at ${hex(from)}, ${m.cpu.cycles} cycles: $vu0" }
+            }
         }
     }
     let bad = Host.compare(m.mem.ram, check.mem.ram, RAM_SIZE)
-    if bad != 0 { "memory differs after ${m.cpu.cycles} cycles" } else { "" }
+    if bad != 0 { return "memory differs after ${m.cpu.cycles} cycles" }
+    let vu0 = vu0_differs(m.vu.unit[0], check.vu.unit[0])
+    if vu0.is_empty() { "" } else { "after ${m.cpu.cycles} cycles: $vu0" }
 }
 
 fn differ(a: Cpu, b: Cpu) -> str {

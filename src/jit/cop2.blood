@@ -74,7 +74,8 @@ fn Work.q_leave(mut w: Work) -> bool {
         return false
     }
     let state = w.vu0()
-    w.a.imm(w.a.plan.t0, (w.q_due - w.done).to_u64())
+    // The block counts the cycles before an instruction, and the interpreter also its own.
+    w.a.imm(w.a.plan.t0, (w.q_due - w.done + 1).to_u64())
     w.a.word_at(true, w.a.plan.t0, state, VU_Q_SOON)
     true
 }
@@ -127,7 +128,8 @@ fn Work.cop2(mut w: Work, op: u32) {
         }
         let state = w.vu0()
         let made = VuMade { outs: [], calls: [], divides: [] }
-        w.a.vu_macro(op, state, mut made)
+        w.a.vu_macro(op, state, !w.vu0_flags, mut made)
+        if use_of_upper(op).mac { w.vu0_flags = true }
         for from in made.outs { w.f_side(from) }
         for from in made.calls { w.vu_losts.push(from) }
         return
@@ -148,6 +150,7 @@ fn Work.cop2(mut w: Work, op: u32) {
             // Two of the status flags are the divider's.
             if rd == 16 { w.q_unless_waiting() }
             let state = w.vu0()
+            if rd == 16 || rd == 17 { w.gather_flags(state) }
             if rt == 0 { return }
             w.a.word_at(false, w.a.plan.t0, state, match rd { 16 => VU_STATUS, 17 => VU_MAC, 18 => VU_CLIP, _ => VU_VI + rd * 4 })
             let d = w.write(rt)
@@ -156,7 +159,11 @@ fn Work.cop2(mut w: Work, op: u32) {
         _ => {
             // Of the status flags only the sticky half can be written, also by games that clear them for
             // every triangle.
-            if rd == 16 { w.q_unless_waiting() }
+            if rd == 16 {
+                w.q_unless_waiting()
+                let state = w.vu0()
+                w.gather_flags(state)
+            }
             let s = w.read(rt)
             w.a.mov(w.a.plan.t0, s)
             w.a.word_and(w.a.plan.t0, if rd == 16 { 0xfc0 } else { 0xffff })
@@ -177,6 +184,12 @@ fn Work.vu0_after(mut w: Work, x: u32) -> u32 {
     let state = w.vu0()
     w.a.f_to_bits(x, 0)
     state
+}
+
+/// For an instruction that looks at VU0's flags or clears some.
+fn Work.gather_flags(mut w: Work, state: u32) {
+    w.a.vu_gather(state)
+    w.vu0_flags = false
 }
 
 /// LQC2 and SQC2.

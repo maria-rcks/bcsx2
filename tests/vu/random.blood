@@ -150,7 +150,7 @@ fn Machine.lone_instruction(mut m: Machine, op: u32, state: u64, at: u64) needs 
     let made = VuMade { outs: [], calls: [], divides: [] }
     if (op & 63) >= 0x3c && special(op) == 0x38 { a.vu_divide(op, s, mut made) } else if (op & 63) >= 0x3c && special(op) == 0x39 {
         a.vu_root((((op >> 16) & 31) * 4 + ((op >> 23) & 3)) * 4, s, mut made)
-    } else { a.vu_macro(op, s, mut made) }
+    } else { a.vu_macro(op, s, true, mut made) }
     a.imm(a.plan.t0, 7)
     let done = a.jump()
     let out = a.here()
@@ -197,6 +197,7 @@ fn Machine.random_instructions(mut m: Machine, seed: u64, count: u64, seconds: u
             m.vu.unit[0].clip = d.below(0x1000000)
             let old = m.vu.unit[0]
             let answer = Host.visit(m.jit.base, state, m.mem.base, 1000, at)
+            m.vu.unit[0].gather()
             let new = m.vu.unit[0]
             ran += 1
             m.vu.unit[0] = old
@@ -293,6 +294,97 @@ fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs {
     true
 }
 
+/// One instruction for a block of the main processor: mostly COP2, with loads, stores, moves, flags and
+/// quotients between them, and a few of its own floats. Register 8 has the address of some memory.
+@overflow(wrap)
+fn Dice.for_main(mut d: Dice, left: u32) -> u32 {
+    let mine = 9 + d.below(7)
+    let vector = d.register()
+    let kind = d.below(32)
+    if kind < 17 { return 0x4a000000 | (d.upper() & 0x1ffffff) }
+    if kind < 20 {
+        // VMOVE, VMR32, VDIV, VSQRT, VRSQRT, VWAITQ and the four for random numbers
+        let ids: [u32; 12] = [0x30, 0x31, 0x38, 0x38, 0x38, 0x39, 0x3a, 0x3b, 0x3b, 0x40, 0x41, 0x43]
+        let id = ids[d.below(12).to_u64()]
+        return 0x4a00003c | (d.below(16) << 21) | (d.register() << 16) | (vector << 11) | ((id & 0x7c) << 4) | (id & 3)
+    }
+    if kind < 24 {
+        // CFC2 and CTC2, mostly of the flags
+        let from: [u32; 10] = [16, 16, 16, 16, 17, 17, 18, 21, 22, 3]
+        return 0x48000000 | (if d.below(2) == 0 { 2u32 } else { 6 } << 21) | (mine << 16) | (from[d.below(10).to_u64()] << 11)
+    }
+    if kind < 26 { return 0x48000000 | (if d.below(2) == 0 { 1u32 } else { 5 } << 21) | (mine << 16) | (vector << 11) }
+    if kind < 29 { return (if d.below(2) == 0 { 0xd8000000u32 } else { 0xf8000000 }) | (8 << 21) | (vector << 16) | (d.below(16) * 16) }
+    if kind == 29 { return 0x46000000 | (d.below(8) << 16) | (d.below(8) << 11) | (d.below(8) << 6) | d.below(4) }
+    if kind == 30 { return (if d.below(2) == 0 { 0xc4000000u32 } else { 0xe4000000 }) | (8 << 21) | (d.below(8) << 16) | (d.below(64) * 4) }
+    // DADDU, or a branch over some of the rest, also a likely one
+    if d.below(2) == 0 || left < 4 { return 0x2d | (mine << 11) | ((9 + d.below(7)) << 16) | ((9 + d.below(7)) << 21) }
+    (if d.below(2) == 0 { 0x10000000u32 } else { 0x50000000 }) | (mine << 21) | ((9 + d.below(2)) << 16) | (1 + d.below((left - 2).to_u64()))
+}
+
+/// Runs `count` random programs of the main processor in translated code, and beside it in a second
+/// console that interprets. Compares both processors after every visit.
+@overflow(wrap)
+fn Machine.random_macros(mut m: Machine, mut check: Machine, seed: u64, count: u64, seconds: u64) -> bool needs { std.Unsafe, Host, Code, CacheLinux, CacheMac, std.sys.Stdio } {
+    let d = Dice.of(seed)
+    let start: u32 = 0x100000
+    let place: u32 = 0x200000
+    let begun = std.perf.now_ns()
+    let done: u64 = 0
+    let visits: u64 = 0
+    while done < count && std.perf.now_ns() - begun < seconds * 1000000000 {
+        let size = 8 + d.below(40)
+        for i in 0u32..size + 2 {
+            let op = if i < size { d.for_main(size - i) } else if i == size { 0x10000000 | ((0u32 - size - 1) & 0xffff) } else { 0 }
+            // Nothing but a plain instruction may stand behind a branch.
+            if i > 0 && ((m.mem.word(start + i * 4 - 4) >> 26) & 0x2f) == 4 && ((op >> 26) & 0x2f) == 4 { op = 0 }
+            poke32(m.mem.ram + (start + i * 4).to_u64(), op)
+            poke32(check.mem.ram + (start + i * 4).to_u64(), op)
+        }
+        m.forget_all()
+        for _round in 0..4 {
+            for i in 4u64..128u64 { m.vu.unit[0].vf[i] = d.float(false) }
+            for i in 0u64..4u64 { m.vu.unit[0].acc[i] = d.float(false) }
+            m.vu.unit[0].i = d.float(false)
+            m.vu.unit[0].r = d.below(0x800000)
+            check.vu.unit[0].vf = m.vu.unit[0].vf
+            check.vu.unit[0].acc = m.vu.unit[0].acc
+            check.vu.unit[0].i = m.vu.unit[0].i
+            check.vu.unit[0].r = m.vu.unit[0].r
+            for i in 0u32..64u32 {
+                let x = d.float(false)
+                poke32(m.mem.ram + (place + i * 4).to_u64(), x)
+                poke32(check.mem.ram + (place + i * 4).to_u64(), x)
+            }
+            m.cpu.set(8, place.to_u64())
+            for i in 9u32..16u32 { m.cpu.set(i, sx(if d.below(3) == 0 { d.below(2) } else { d.float(false) })) }
+            m.cpu.pc = start
+            m.cpu.next = start + 4
+            check.cpu.gpr = m.cpu.gpr
+            check.cpu.pc = start
+            check.cpu.next = start + 4
+            let end = m.cpu.cycles + (size * 3 + 40).to_u64()
+            while m.cpu.cycles < end {
+                m.limit = end
+                m.native_visit()
+                while check.cpu.cycles < m.cpu.cycles { check.interpret_one() }
+                visits += 1
+                let why = differ(m.cpu, check.cpu)
+                if why.is_empty() { why = vu0_differs(m.vu.unit[0], check.vu.unit[0]) }
+                if why.is_empty() && Host.compare(m.mem.ram + place.to_u64(), check.mem.ram + place.to_u64(), 256) != 0 { why = "memory" }
+                if !why.is_empty() {
+                    vu_say("WRONG in main program $done of seed $seed, now at ${hex(m.cpu.pc)}: $why")
+                    for i in 0u32..size + 2 { vu_say("  ${hex(start + i * 4)} ${hex(m.mem.word(start + i * 4))}") }
+                    return false
+                }
+            }
+        }
+        done += 1
+    }
+    vu_say("macros, seed $seed: $done main programs, $visits visits, ${m.jit.interpreted} instructions left to the interpreter")
+    true
+}
+
 /// What the added line in `main` calls: a seed and how many, or a file and how many rounds, and then
 /// the seconds that it may take.
 fn by_chance(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac } {
@@ -309,6 +401,15 @@ fn by_chance(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs
     if !m.jit_open(true) {
         vu_say("${m.jit.refused}, error ${last_error()}")
         return 1
+    }
+    if args[0] == "macros" {
+        let .Some(other) = Mem.open(mut why) else {
+            vu_say("no memory: $why")
+            return 1
+        }
+        let check = Machine.new(other)
+        check.pad_input(0, 0xffff, [0x80; 4])
+        return if m.random_macros(mut check, first, count, seconds) { 0 } else { 1 }
     }
     let good = if args[0] == "programs" { m.random_programs(first, count, seconds) } else if args[0] == "instructions" { m.random_instructions(first, count, seconds) } else { m.full_load(std.sys.Fs.read(args[1]) ?? [], count) }
     if good { 0 } else { 1 }

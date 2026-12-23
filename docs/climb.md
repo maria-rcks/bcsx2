@@ -107,6 +107,8 @@ The loop that never rests hides what real programs need, so they decide the orde
 | ps2gl `performance` | 1.12 | 1.19 | the same changes, but no difference that the noise lets through |
 | ps2gl `tricked_out` | 0.27 | 0.30 | no difference either |
 
+COP2 instructions in the main processor's blocks leave their flags for whoever looks, as the units' own programs do. Old and new in turns, all drawing on one core: the dungeon game runs 174.5 instead of 184.0 billion host instructions in 20 s, and `teapot` 50.2 instead of 50.7 in 6 s. In time that is little: the main processor takes 3.32 instead of 3.39 ms per picture in the dungeon, less than the noise, and 5.33 instead of 5.59 in `teapot`.
+
 The samples themselves hardly load the units. For 2 s of console time they took with the first machine code, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters. With the changes above and the main processor's divisions in machine code they take 0.09 and 0.75 s.
 
 # The climb of the main processor
