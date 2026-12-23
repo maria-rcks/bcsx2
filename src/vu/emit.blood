@@ -254,8 +254,7 @@ fn Asm.vu_bits(mut a: Asm, d: u32, n: u32, state: u32) {
     a.i(0x1e260000 | (4u32 << 5) | d)
 }
 
-/// The flags of the result in v2, in place at once, as after a COP2 instruction. Overflow and
-/// underflow have left before.
+/// The flags of the result in v2, put into place. An overflow has left before.
 @overflow(wrap)
 fn Asm.vu_flags(mut a: Asm, state: u32, dest: u32) {
     let t0 = a.plan.t0
@@ -313,6 +312,66 @@ fn Asm.vu_under_flags(mut a: Asm, state: u32) {
     a.word_at(true, t0, state, VU_STATUS)
 }
 
+/// Turns results that stand for flags into flags, as `Vu.gather` does, for an instruction that reads
+/// some. The unit's state is in register `state`. Uses t0, t2 and vector registers 2 to 5.
+@overflow(wrap)
+fn Asm.vu_gather(mut a: Asm, state: u32) {
+    let t0 = a.plan.t0
+    let t2 = a.plan.t2
+    a.word_at(false, t0, state, VU_ARRIVED)
+    a.compare_imm(t0, 0)
+    let none = a.jump_if(.Eq)
+    a.q_get_at(2, state, VU_FLAGS_LAST)
+    a.vu_flags(state, 15)
+    a.vu_under_flags(state)
+    // Any since the last time: a bit for zeros, one for signs, one for underflows.
+    a.word_at(false, t0, state, VU_STATUS)
+    a.word_at(true, t0, state, VU_SPARE)
+    for (from, bit) in [(VU_ANY_ZERO, 6u32), (VU_ANY_SIGN, 7u32), (VU_ANY_UNDER, 8u32)] {
+        a.q_get_at(3, state, from)
+        if from == VU_ANY_UNDER { a.q_shift(.Left, 2, 3, 3, 31) }
+        a.q_shift(.Signed, 2, 3, 3, 31)
+        a.vu_bits(t2, 3, state)
+        a.compare_imm(t2, 0)
+        a.set_if(.Ne, t2)
+        a.shift(.Left, true, t2, t2, bit)
+        a.word_at(false, t0, state, VU_SPARE)
+        a.alu(.Or, t0, t0, t2)
+        a.word_at(true, t0, state, VU_SPARE)
+    }
+    a.word_at(true, t0, state, VU_STATUS)
+    a.q_zero(3)
+    a.q_put_at(3, state, VU_ANY_SIGN)
+    a.q_put_at(3, state, VU_ANY_ZERO)
+    a.q_put_at(3, state, VU_ANY_UNDER)
+    a.imm(t0, 0)
+    a.word_at(true, t0, state, VU_ARRIVED)
+    let here = a.here()
+    a.aim(none, here)
+}
+/// The result in v2 stands for its flags until somebody gathers them. The next instruction mostly
+/// replaces them unseen. `first` says that nothing in this block has done so yet. Uses registers 3 to 5
+/// and t0.
+fn Asm.vu_flags_later(mut a: Asm, state: u32, dest: u32, first: bool) {
+    let v: u32 = if dest == 15 { 2 } else { 3 }
+    if dest != 15 {
+        // Fields that aren't written count as 1.0, without any flags.
+        a.q_get_at(3, state, VU_ONES)
+        a.q_blend_words(3, 2, lanes(dest))
+    }
+    a.q_put_at(v, state, VU_FLAGS_LAST)
+    a.vu_with(.Or, 4, v, state, VU_ANY_SIGN)
+    a.q_put_at(4, state, VU_ANY_SIGN)
+    a.q_zero(4)
+    a.q(.FEqual, 2, 4, 4, v)
+    a.vu_with(.Or, 4, 4, state, VU_ANY_ZERO)
+    a.q_put_at(4, state, VU_ANY_ZERO)
+    if first {
+        a.imm(a.plan.t0, 1)
+        a.word_at(true, a.plan.t0, state, VU_ARRIVED)
+    }
+}
+
 /// What the instructions with flags do: v2 = the result for v0 and v1, and for the accumulator at
 /// `acc` in the state, or in register `held` if that isn't 0. Leaves for whatever the host can't do
 /// like the console. `spare` is a vector register to use, or 0 for none.
@@ -359,9 +418,10 @@ pub fn vu_can(op: u32) -> bool {
 }
 
 /// Code for one COP2 instruction, with the address of VU0's state in register `state`, which isn't
-/// t0, t1 or t2. It reads and writes that state only.
+/// t0, t1 or t2. It reads and writes that state only. The flags are put off, and `first` is for
+/// `vu_flags_later`.
 @overflow(wrap)
-pub fn Asm.vu_macro(mut a: Asm, op: u32, state: u32, mut made: VuMade) {
+pub fn Asm.vu_macro(mut a: Asm, op: u32, state: u32, first: bool, mut made: VuMade) {
     let dest = (op >> 21) & 15
     let ft = (op >> 16) & 31
     let fs = (op >> 11) & 31
@@ -388,7 +448,7 @@ pub fn Asm.vu_macro(mut a: Asm, op: u32, state: u32, mut made: VuMade) {
             _ => {}
         }
         a.vu_math(plan.math, state, mask, round, 0, 0, mut made)
-        a.vu_flags(state, dest)
+        a.vu_flags_later(state, dest, first)
         if plan.acc { a.vu_write(state, VU_ACC, dest) } else if fd != 0 { a.vu_write(state, fd * 16, dest) }
         return
     }
@@ -401,7 +461,7 @@ pub fn Asm.vu_macro(mut a: Asm, op: u32, state: u32, mut made: VuMade) {
         a.q_words(0, 0, [1, 2, 0, 3])
         a.q_words(1, 1, [2, 0, 1, 3])
         a.vu_math(if low == 0x2e { .Msub } else { .Mul }, state, 7, ft == 0, 0, 0, mut made)
-        a.vu_flags(state, 14)
+        a.vu_flags_later(state, 14, first)
         if low != 0x2e { a.vu_write(state, VU_ACC, 14) } else if fd != 0 { a.vu_write(state, fd * 16, 14) }
         return
     }

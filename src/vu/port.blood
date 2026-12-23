@@ -260,6 +260,8 @@ fn Machine.macro_op(mut m: Machine, op: u32) -> bool needs { std.Unsafe, Host } 
     }
     if m.vu.unit[0].time < m.cpu.cycles { m.vu.unit[0].time = m.cpu.cycles }
     let mem = m.mem
+    // Results of translated code may still stand for their flags. They come before this one's.
+    m.vu.unit[0].gather()
     m.vu.unit[0].settle()
     if low < 0x30 || (low >= 0x3c && special(op) < 0x30) {
         let up = m.vu.unit[0].upper(op)
@@ -383,6 +385,7 @@ pub fn vu0_differs(a: Vu, b: Vu) -> str {
     if x.status != y.status { return "VU0's status is ${hex(x.status)} and should be ${hex(y.status)}" }
     if x.mac != y.mac { return "VU0's flags are ${hex(x.mac)} and should be ${hex(y.mac)}" }
     if x.clip != y.clip { return "VU0's clip flags are ${hex(x.clip)} and should be ${hex(y.clip)}" }
-    if x.q != y.q || x.i != y.i || x.r != y.r { return "VU0's Q, I or R" }
+    if x.q != y.q { return "VU0's Q is ${hex(x.q)} and should be ${hex(y.q)}" }
+    if x.i != y.i || x.r != y.r { return "VU0's I and R are ${hex(x.i)}, ${hex(x.r)} and should be ${hex(y.i)}, ${hex(y.r)}" }
     ""
 }

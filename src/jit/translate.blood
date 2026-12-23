@@ -101,6 +101,8 @@ struct Work {
     q_seen: bool = false
     /// This block has looked whether VU0 runs.
     vu0_seen: bool = false
+    /// A result of this block stands for VU0's flags, and nobody has gathered them since.
+    vu0_flags: bool = false
     /// Numbers for the first join and site of this block.
     first_join: u32
     first_site: u32
