@@ -29,6 +29,9 @@ pub struct Card {
     off: u32 = 0
 }
 
+/// Behind the cards of the two ports there is a place that is always empty, for slots that nothing has.
+const NO_CARD: u64 = 2
+
 pub struct Sio2 {
     pub pads: Vec<Pad>
     pub cards: Vec<Card>
@@ -53,6 +56,7 @@ pub fn Sio2.new() -> Sio2 {
         pads.push(Pad {})
         cards.push(Card {})
     }
+    cards.push(Card {})
     Sio2 { pads: move pads, cards: move cards, into: [], out: [] }
 }
 
@@ -183,7 +187,9 @@ fn bytes_in_hex(d: [u8]) -> str {
 fn Machine.sio2_run(mut m: Machine) -> u64 needs { std.Unsafe } {
     let from: u64 = 0
     let time: u64 = 0
-    let connected = false
+    // One bit for each order that nobody answered.
+    let silent: u32 = 0
+    let orders: u32 = 0
     m.iop.sio.out.clear()
     m.iop.sio.out_at = 0
     let step = m.iop.sio.step.to_u64()
@@ -200,11 +206,10 @@ fn Machine.sio2_run(mut m: Machine) -> u64 needs { std.Unsafe } {
         let rx: Vec<u8> = []
         if who == 1 && m.iop.sio.pads[port].here {
             rx = m.iop.sio.pads[port].talk(tx)
-            connected = true
         } else if who == 0x81 && m.iop.sio.cards[port].at != 0 {
             rx = m.iop.sio.cards[port].talk(tx)
-            connected = true
-        }
+        } else { silent |= 0x10000u32 << i.to_u32() }
+        orders += 1
         if m.trace { m.note("serial $port: ${bytes_in_hex(tx)} -> ${bytes_in_hex(rx)}") }
         let start = m.iop.sio.out.len()
         for k in 0u64..answer { m.iop.sio.out.push(if k < rx.len() { rx[k] } else if rx.is_empty() { 0xff } else { 0 }) }
@@ -212,7 +217,7 @@ fn Machine.sio2_run(mut m: Machine) -> u64 needs { std.Unsafe } {
         // 250 kHz for controllers, and far faster for cards.
         time += size * (if who == 0x81 { 74 } else { 1180 })
     }
-    m.iop.sio.state1 = if connected { 0x1100 } else { 0x1d100 }
+    m.iop.sio.state1 = if silent == 0 && orders > 0 { 0x1100 } else { 0xd100 | (if orders > 0 { silent } else { 0x10000 }) }
     m.iop.sio.into.clear()
     time
 }

@@ -7,8 +7,8 @@ pub struct CardLibrary {
     /// The later one of the two servers.
     new: bool = false
     /// Where the program stands on each card, and whether it knows the card that is in.
-    here: [str; 2] = ["", ""]
-    known: [bool; 2] = [false; 2]
+    here: [str; 3] = ["", "", ""]
+    known: [bool; 3] = [false; 3]
     open: Vec<CardFile>
     /// Cycles that the work so far takes on a real card.
     cost: u64 = 0
@@ -178,11 +178,16 @@ fn Machine.serve_cards(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
     }
     // Calls with a name have the port first, the others the number of the file.
     let named = match what { 0x71 | 0x76 | 0x79 | 0x7b | 0x7c | 0x112 => true, _ => false }
-    let p = (if named { w[0] & 1 } else { w[1] & 1 }).to_u64()
+    // Then the slot. Only a multitap has more than one, so in the others there is no card.
+    let of_file = match what { 0x70 | 0x72 | 0x73 | 0x173 | 0x74 | 0x75 | 0x7a | 0x114 => true, _ => false }
+    let slot = if named { w[1] } else { w[2] }
+    let p = if slot != 0 && !of_file { NO_CARD } else { (if named { w[0] & 1 } else { w[1] & 1 }).to_u64() }
     if m.trace { m.note("iop card ${hex(what)} (${w[0]}, ${w[1]}, ${w[2]}, ${w[3]}) ${if named { m.iop_text(b + 20, 64) } else { "" }}") }
-    let x: u32 = match what {
+    // Without a card, the calls that need one all say so.
+    let missing = (named || what == 0x77 || what == 0x80) && m.iop.sio.cards[p].at == 0
+    let x: u32 = if missing { m.card_state(p) } else { match what {
         0x70 => {
-            m.iop.k.services.cards.known = [false; 2]
+            m.iop.k.services.cards.known = [false; 3]
             0
         }
         0x71 => m.card_open(p, m.iop_text(b + 20, 1023), w[2])
@@ -203,11 +208,11 @@ fn Machine.serve_cards(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
         0x73 | 0x173 => m.card_serve_read(w)
         0x74 => m.card_serve_write(w, b)
         0x76 => m.card_serve_listing(p, w, b)
-        0x77 => if m.iop.sio.cards[p].at == 0 { err(5) } else {
+        0x77 => {
             m.card_format(p)
             0
         }
-        0x80 => if m.iop.sio.cards[p].at == 0 { err(5) } else {
+        0x80 => {
             for i in 0u32..m.iop.sio.cards[p].pages / 16 { let _ = m.iop.sio.cards[p].talk([0x81, 0x21, (i * 16).to_u8(), (i >> 4).to_u8(), 0, 0, 0, 0, 0])
                 let _ = m.iop.sio.cards[p].talk([0x81, 0x82, 0, 0]) }
             0
@@ -251,7 +256,7 @@ fn Machine.serve_cards(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
         }
         // A call that this server doesn't have changes nothing: the answer is the one before.
         _ => m.iop.k.services.cards.last
-    }
+    } }
     m.card_reply(x)
 }
 
