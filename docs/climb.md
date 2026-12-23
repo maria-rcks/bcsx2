@@ -131,4 +131,6 @@ What was tried to make its translated code faster, and what it brought. Measured
 
 On an Apple M2 the two steps before these, the status flags and the division in registers, together took the dungeon game's main processor from 2.71 (3.10) to 2.36 (2.56) ms per picture, median (99%), measured in the order new, old, new. With the graphics card the whole picture went from 3.09 (3.49) to 2.71 (2.92) ms, and none was late. `bench/ee-float.elf` went from 29 to 26 ms.
 
+With the step without a jump, `bench/ee-float.elf` takes 23 ms on the M2, after 26 before it. Other changes came in between, and the two weren't run in turns.
+
 What the time goes into now: in the dungeon game the largest part is the vector unit's instructions in the main processor's code. About 36 of roughly 85 host instructions for each only make flags that the next one overwrites.
