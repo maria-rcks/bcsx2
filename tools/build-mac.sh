@@ -95,9 +95,9 @@ if [ -f game.iso ]; then
   done
   set +o pipefail
 fi
-# Without its activity, or asked for in the wrong order, macOS puts the thread on slow cores in more
-# than half of them. In the right order it was 0 to 19.
-sed -n 's/.*, \([0-9]*\) of the first [0-9]* partly on slow cores.*/\1/p' windows | while read -r n; do [ "$n" -le 40 ] || echo "FAIL on slow cores in $n pictures at the beginning"; done
+# On slow cores is no failure: that is where macOS saves the battery, and light work is right there. Late is one. A single
+# late picture happens at a start.
+sed -n 's/^[0-9]* pictures in [0-9]* ms: \([0-9]*\) not ready in time.*/\1/p' windows | while read -r n; do [ "$n" -le 3 ] || echo "FAIL $n pictures late in a window"; done
 for p in int long mem float; do
   [ -f programs/bench-ee-$p.elf ] && nice -n 10 ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p: /"
 done

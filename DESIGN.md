@@ -103,4 +103,6 @@ The last one is the fastest and wastes the most. It is worth another look for a 
 
 **The order counts.** The console's own thread has to ask for the activity, and only then for its time constraint. When another thread asked for it a moment later, about 130 of the first 200 pictures were done partly on slow cores, as without it, and 15 to 48 of 760 came late. In the right order it was 0 to 19 on slow cores, and 1 or 2 late, in two rounds each. After about 200 pictures macOS had learned it by itself in every case.
 
-A game waits while its window is minimised or the app is hidden. Then the thread gives both back, and asks again in the same order when it goes on. `run.sh` of the Mac's package checks the beginning and the time after a rest.
+A game waits while its window is minimised or the app is hidden. Then the thread gives both back, and asks again in the same order when it goes on. `run.sh` of the Mac's package fails when pictures come late, at the beginning or after a rest.
+
+Slow cores alone are no fault. With this order the dungeon game had 1 of its first 200 pictures partly there, and 1 of 760 late, where it had been 33. Games with 1 to 3.5 ms of work for each picture had 53 to 163 there and none late. That is macOS saving the battery, and it should.
