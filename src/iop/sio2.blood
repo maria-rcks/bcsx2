@@ -217,6 +217,9 @@ fn Machine.sio2_run(mut m: Machine) -> u64 needs { std.Unsafe } {
         // 250 kHz for controllers, and far faster for cards.
         time += size * (if who == 0x81 { 74 } else { 1180 })
     }
+    // From bit 16 on, one bit for each silent order: ps2sdk's padman (padData.c, readStat6cBit and readSio2OutBuffer) asks both
+    // ports at once and looks at the bit of each. Bit 13 would mean for it that the whole transfer failed. Its mcman (mcsio2.c)
+    // wants bits 12 to 15 to be 1, and asks one card at a time. ps2tek has 0x1100 and 0x1d100 for a single order.
     m.iop.sio.state1 = if silent == 0 && orders > 0 { 0x1100 } else { 0xd100 | (if orders > 0 { silent } else { 0x10000 }) }
     m.iop.sio.into.clear()
     time
