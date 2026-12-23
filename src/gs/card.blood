@@ -1169,6 +1169,11 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
 }
 /// Whether the card may still be busy with what was drawn at another scale.
 pub fn GsPort.old_work(g: GsPort) -> bool { g.old_left > 0 }
+/// The same in words, for the last picture that is done, without taking it away from `card_time`.
+pub fn GsPort.card_last(g: GsPort) -> str needs { std.Unsafe } {
+    let n = seen(g.team + CARD + 56)
+    if n == 0 { "not known yet" } else { "${peek64(g.team + CARD + 64) / 1000} us for picture $n" }
+}
 /// The card's own time for a picture, in nanoseconds, if a new one is done since the last call, or 0.
 @overflow(wrap)
 pub fn GsPort.card_time(mut g: GsPort) -> u64 needs { std.Unsafe } {

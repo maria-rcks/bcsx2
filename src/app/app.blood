@@ -165,10 +165,11 @@ pub fn wait_for_window(card: u64, memory: u64) needs { std.Unsafe, Host, Window 
     while card_state(card) == 0 && Window.closing() == 0 && std.perf.now_ns() - since < CARD_PATIENCE { Window.sleep(1000000) }
 }
 
-/// What the picture that was just shown took, for `--first`.
+/// What the picture that was just shown took, for `--first`. The card finishes a picture later than that, so its own time is
+/// that of the last one it has finished. The card counts its pictures from 1 on.
 pub fn Machine.first_line(m: Machine, s: Show, memory: u64) -> str needs { std.Unsafe } {
     let took = (std.perf.now_ns() - s.begun) / 1000
-    let who = if m.gs.card { "the card at ${m.gs.scale}x, which was waited for ${(m.gs.waited - s.waited) / 1000} us, the general shader helped ${card_general(memory)} times so far" } else { "the processor" }
+    let who = if m.gs.card { "the card at ${m.gs.scale}x, which was waited for ${(m.gs.waited - s.waited) / 1000} us, the general shader helped ${card_general(memory)} times so far, its own time ${m.gs.card_last()}" } else { "the processor" }
     "first ${s.pictures}: $took us, drawn by $who\n"
 }
 
