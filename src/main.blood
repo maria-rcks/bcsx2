@@ -2,7 +2,7 @@
 namespace bcsx2
 
 const HELP: str = """
-    usage: bcsx2 [--seconds N] [--interpret | --compare] [--log] [--trace] [--png FILE] [--tape FILE] FILE.elf
+    usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--png FILE] [--tape FILE] FILE.elf
            bcsx2 play [--png DIR] [--field N] [--sums] [--times N] TAPE
       --png FILE   write the last picture
       --tape FILE  record everything that the graphics chip gets, for `play`
@@ -15,6 +15,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let trace = false
     let interpret = false
     let compare = false
+    let single = false
     let path = ""
     let png = ""
     let tape = ""
@@ -30,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } else if args[i] == "--tape" && i + 1 < args.len() {
             tape = args[i + 1].clone()
             i += 1
-        } else if args[i] == "--log" { log = true } else if args[i] == "--compare" { compare = true } else if args[i] == "--interpret" { interpret = true } else if args[i] == "--trace" { trace = true } else { path = args[i].clone() }
+        } else if args[i] == "--log" { log = true } else if args[i] == "--single" { single = true } else if args[i] == "--compare" { compare = true } else if args[i] == "--interpret" { interpret = true } else if args[i] == "--trace" { trace = true } else { path = args[i].clone() }
         i += 1
     }
     if path.is_empty() {
@@ -51,6 +52,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         m.start(entry)
         if !interpret && !m.jit_open() { std.sys.Stdio.eprintln("bcsx2: no executable memory, so this will be slow") }
+        m.jit.single = single
         if compare {
             let .Some(second) = Mem.open() else { return 1 }
             let check = Machine.new(second)

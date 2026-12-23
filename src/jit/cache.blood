@@ -56,6 +56,8 @@ pub struct Jit {
     pub skipped: u64 = 0
     /// Which instructions went to the interpreter how often, when somebody wants to know.
     pub count: bool = false
+    /// Come back after every block, to find out which one is wrong.
+    pub single: bool = false
     pub counted: Map<u32, u64>
 }
 pub fn Jit.off() -> Jit { Jit { blocks: [], source: [], by_pc: Map.new(), joins: [], sites: [], counted: Map.new() } }
@@ -279,8 +281,10 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
         return
     }
     let entry = m.jit.table + ((pc >> 2) & 0xffff).to_u64() * 16
-    poke64(entry, pc.to_u64())
-    poke64(entry + 8, code)
+    if !m.jit.single {
+        poke64(entry, pc.to_u64())
+        poke64(entry + 8, code)
+    }
     let answer = Code.visit(m.jit.base, mut m.cpu, m.mem.base, (m.limit - m.cpu.cycles).to_i64(), code)
     m.cpu.cycles = m.limit - m.cpu.left.to_u64()
     let n = answer >> 8
@@ -289,7 +293,7 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
             let join = m.jit.joins[n]
             let resets = m.jit.resets
             let to = m.code_for(join.pc)
-            if to != 0 && resets == m.jit.resets { m.connect(join.at, to) }
+            if to != 0 && resets == m.jit.resets && !m.jit.single { m.connect(join.at, to) }
         }
         SLOW => {
             // From now on it goes to its stub at once, without a fault.
