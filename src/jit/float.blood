@@ -394,8 +394,7 @@ fn Work.float(mut w: Work, op: u32) {
         0x03 | 0x04 => {
             let nothing: u32 = 0
             let is_zero = false
-            // A root is taken in double precision, then half of the last place is added and the rest cut
-            // off: to the nearest. A quotient is the console's own kind of rounding, in a routine.
+            // Both have the console's own kind of rounding, in a routine.
             let m = w.f_read(ft)
             w.f_check_operand(m)
             w.a.f_to_bits(x, m)
@@ -405,8 +404,11 @@ fn Work.float(mut w: Work, op: u32) {
             if f == 4 {
                 w.a.compare_word(x, 0x80000000)
                 w.f_unless(.AtLeast)
-                w.a.f_widen(0, m)
-                w.a.f_root(2, 0)
+                w.a.get64(y, AT_DIVIDER)
+                w.a.f_to_bits(x, m)
+                w.a.word_at(true, x, y, VU_DIVIDE + 4)
+                w.a.imm(x, 1)
+                w.a.word_at(true, x, y, VU_WANTS_ROOT)
             } else {
                 let n = w.f_read(fs)
                 w.f_check_operand(n)
@@ -430,19 +432,12 @@ fn Work.float(mut w: Work, op: u32) {
                 w.a.word_at(true, x, y, VU_DIVIDE)
                 w.a.f_to_bits(x, m)
                 w.a.word_at(true, x, y, VU_DIVIDE + 4)
-                w.vu_divided.push(w.a.here())
-                let _ = w.a.subroutine()
-                w.a.get64(y, AT_DIVIDER)
-                w.a.word_at(false, x, y, VU_Q_NEW)
-                w.a.f_from_bits(2, x)
             }
-            if f == 4 {
-                w.a.bits_of_double(x, 2)
-                w.a.imm(y, 0x10000000)
-                w.a.alu(.Add, x, x, y)
-                w.a.double_of_bits(2, x)
-                w.a.f_narrow(2, 2)
-            }
+            w.vu_divided.push(w.a.here())
+            let _ = w.a.subroutine()
+            w.a.get64(y, AT_DIVIDER)
+            w.a.word_at(false, x, y, VU_Q_NEW)
+            w.a.f_from_bits(2, x)
             w.f_check_big(2)
             w.a.f_to_bits(x, 2)
             w.a.word_and(x, 0x7f800000)

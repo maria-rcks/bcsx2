@@ -13,22 +13,23 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 tests/vu/run.sh source "$w/src"
 (cd "$w/src" && blood --db "${MAC_STORE:-/tmp/bcsx2-mac-vu-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null)
-f=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt")
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "clang -c $f \$1 -o $out/parts/\$(basename \$1 .ll).o" _ {}
+tools/mac-objects.sh "$w/ir" "$out/parts"
 cp "${files[@]}" "$out/programs/"
 grep -v '^#' tests/vu/seeds | awk '{print $1, $2, $3}' > "$out/seeds"
 echo "$(basename "${files[0]}")" > "$out/load"
 cat > "$out/run.sh" <<'END'
 #!/bin/bash
-# At most 40 s, at low priority. The last line is the result.
+# At most 40 s. The speed is measured at normal priority, alone and in a few seconds, because at a low one
+# macOS may use a slow core. Everything after it runs at low priority. The last line is the result.
 cd "$(dirname "$0")" || exit 2
-renice -n 10 $$ >/dev/null 2>&1
 [ -x bcsx2 ] || clang -O2 -Wl,-dead_strip parts/*.o -lobjc -o bcsx2 || { echo "RESULT: it could not be linked"; exit 2; }
 SECONDS=0
 rm -rf out; mkdir out
 # First what is measured, with nothing beside it.
-./bcsx2 load "programs/$(cat load)" 3 2>&1 | grep "full load"
+./bcsx2 load "programs/$(cat load)" 5 2>&1 | grep "full load"
+echo "on $(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m), load $(uptime | sed 's/.*averages*: *//')"
 for p in programs/*.elf; do echo "$(basename "$p"), 2 s of console time: $(./bcsx2 --seconds 2 --within 6000 --log "$p" 2>&1 | grep -o 'in [0-9]* ms' | head -n 1)"; done
+renice -n 10 $$ >/dev/null 2>&1
 left=$((32 - SECONDS)); [ $left -gt 20 ] && left=20
 if [ $left -lt 2 ]; then echo "RESULT: no time was left for the random programs"; exit 1; fi
 n=0

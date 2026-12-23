@@ -11,7 +11,7 @@ const PLAY_HELP: str = """
       --times N    draw the whole tape N times and print the fastest
     """
 
-pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } {
+pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } {
     let png = ""
     let only: u64 = 0
     let times: u64 = 1
@@ -54,7 +54,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, std.tasks.Tasks,
     if file.len() > 0 { let _ = Host.copy_in(begin, file, file.len()) }
     let hands = if simple || card { 0 } else { hands_here(asked) }
     let team = if hands == 0 && !card { 0 } else { team_open() }
-    let memory = if card { Host.map(0, CARD_MEMORY, 3, quiet, -1, 0) } else { 0 }
+    let memory = if card { card_memory() } else { 0 }
     scope {
         // Those beyond `hands` go home at once.
         let a = fork { team_work(team, at, 0, hands) }
@@ -63,10 +63,10 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, std.tasks.Tasks,
         let d = fork { team_work(team, at, 3, hands) }
         let e = fork { team_work(team, at, 4, hands) }
         let f = fork { team_work(team, at, 5, hands) }
-        let g = fork { card_work(team, at, memory) }
+        let g = fork { card_work(if memory == 0 { 0 } else { team }, at, memory) }
         let out: u8 = 1
-        if card && !card_there(team) { std.sys.Stdio.eprintln("bcsx2: there is no graphics card that can draw this. ${reason(memory)}") } else {
-            out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands)
+        if card && (memory == 0 || !card_there(team)) { std.sys.Stdio.eprintln("bcsx2: there is no graphics card that can draw this. ${reason(memory)}") } else {
+            out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands, memory)
         }
         team_close(team)
         a.join_ok()
@@ -80,13 +80,13 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, std.tasks.Tasks,
     }
 }
 
-fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, simple: bool, png: str, team: u64, hands: u32) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.Fs } {
+fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, simple: bool, png: str, team: u64, hands: u32, memory: u64) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.Fs } {
     let best = std.u64.MAX
     let shown = ""
     for round in 0..times {
         let g = GsPort.new(at)
         g.simple = simple
-        if hands == 0 && team != 0 { g.hire_card(team) } else { g.hire(team, hands) }
+        if hands == 0 && team != 0 { g.hire_card(team, memory) } else { g.hire(team, hands) }
         let reel = Reel { at: begin, end: begin + size }
         if !g.load(mut reel) {
             std.sys.Stdio.eprintln("bcsx2: this isn't a tape")
@@ -94,6 +94,7 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
         }
         let spent: u64 = 0
         let fields: u64 = 0
+        let before: [u64; 5] = if g.card { g.card_did() } else { [0; 5] }
         let on = true
         while on {
             let start = std.perf.now_ns()
@@ -114,18 +115,25 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
             }
         }
         if spent < best { best = spent }
-        shown = "$fields fields, ${g.count.prims} primitives, ${g.pixels()} pixels, ${g.count.uploaded} bytes uploaded, ${g.count.waits} waits for $hands more cores"
+        shown = "$fields fields, ${g.count.prims} primitives, ${g.pixels()} pixels, ${g.count.uploaded} bytes uploaded, ${g.count.waits} waits for ${if g.card { card_line(before, g.card_did()) } else { "$hands more cores" }}"
     }
     std.sys.Stdio.eprintln("$shown in ${best / 1000} us")
     0
 }
 
+/// Why the card couldn't be opened, as far as `memory` says it.
 fn reason(memory: u64) -> str needs { std.Unsafe } {
     let out = std.bytes.Bytes.new()
+    if memory == 0 { return "" }
     for i in 0u64..4000u64 {
         let c = peek8(memory + i)
         if c == 0 { break }
         out.push_byte(c)
     }
     std.text.from_utf8_lossy(out)
+}
+
+/// What the card did in this round.
+fn card_line(a: [u64; 5], b: [u64; 5]) -> str {
+    "the card: ${b[0] - a[0]} passes and ${b[2] - a[2]} uploads in ${b[1] - a[1]} command buffers, busy ${(b[3] - a[3]) / 1000} us, its worker ${(b[4] - a[4]) / 1000} us"
 }

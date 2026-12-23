@@ -6,18 +6,19 @@
 
 - **Plan first** (`plan.blood`). A block is planned for its address and for what is still on its way in the pipelines when it begins, packed into two numbers (`VuShape`). From that, every wait, the arrival of Q and P, and which flags an instruction sees are fixed. So the same instructions can be several blocks, and a jump goes straight to the one that fits.
 - **Arithmetic** (`emit.blood`). Sums and products of four floats, exact to the bit: the adder's cut with shifts per field, and the multiplier's lost carry in a shared routine that is only called when the low bits of the product allow one. COP2 in the main processor's blocks uses the same code.
-- **Division** in a shared routine that finds the same 25 digits as `f_quotient`.
-- **Flags** of an instruction go to one of 8 slots, and into place when something reads them or the block ends.
+- **Division and roots** in a shared routine with the results of `f_quotient` and `f_root`. It starts from the host's exact quotient or root and goes back from the last digit (`docs/floats.md`).
+- **Registers** of the units stay in host registers across a block.
+- **Flags** of an instruction are kept as its result in one of 8 slots, and turned into bits when something reads them or the block ends.
 - **Way out.** Before anything of an instruction is written, a block can leave it to the interpreter: for a number at the limit, an underflow, or VU0's window into VU1. The state of the pipelines at that point is worked out again from the plan.
 - **Blocks are kept by content.** The code memory has one number for all it holds, so a program that is uploaded again finds its blocks.
 - **Translating is done by the main loop.** A block that is missing is noted and interpreted meanwhile.
 
-Still interpreted: SQRT, RSQRT, the elementary functions, random numbers, and the bits D, T and M.
+Still interpreted: the elementary functions, random numbers, and the bits D, T and M.
 
 ## How it is checked
 
 - `--compare` runs every block of the units a second time in the interpreter, from the state before it, and compares registers, flags, pipelines, time and data memory.
-- Few programs at hand use the units, so `tests/vu/run.sh` makes random ones: 120,000 programs with 29 million blocks, 6 million single instructions and 60 million divisions in 20 s. They found four mistakes that no sample had shown: the largest number less a lost carry, mixed-up clip bits, a quotient that arrives exactly behind a block, and in the interpreter a wait for VI00. `tests/vu/seeds` has the seeds that find them again.
+- Few programs at hand use the units, so `tests/vu/run.sh` makes random ones: 120,000 programs with 29 million blocks, 6 million single instructions, 60 million divisions and 6 million roots in 20 s. They found four mistakes that no sample had shown: the largest number less a lost carry, mixed-up clip bits, a quotient that arrives exactly behind a block, and in the interpreter a wait for VI00. `tests/vu/seeds` has the seeds that find them again.
 
 **Not proven by any program from a console:** that a branch sees the old value of a whole-number register calculated right before it. Both the interpreter and the translator do it that way, after Play!.
 
@@ -36,8 +37,9 @@ Commercial games weren't measured, and they are known to reach the limits.
 
 ## Next
 
-Under full load, with the vertex loop of the `vu1` sample running back to back, VU1 doesn't reach the console's speed yet. `docs/climb.md` has the numbers. The time goes to the block itself (44%), the division (40%) and lost carries (15%).
+On the x86-64 VM, VU1 under full load is past 150% of the console. `docs/climb.md` has the numbers. What counts is the Apple M2, and there only the first machine code has been measured (54%). Ideas for arm64, none of them tried:
 
-1. Keep registers in registers across a block, and compute MAC and status flags only where something can read them.
-2. Only the last digits of a quotient depend on how the rest is kept. Most divisions could start from the host's exact remainder.
-3. The rows for lost carries need 16 bits, so eight fit where four are now.
+1. Keep the constants of the arithmetic in registers instead of loading them each time.
+2. Cut for the adder in the way that has the shortest chain on the M2.
+3. Hold whole-number registers across a block too.
+4. Save fewer registers around the routine for quotients.

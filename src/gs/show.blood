@@ -8,8 +8,11 @@ pub struct Picture {
     pub rgba: Vec<u8> = []
 }
 
+/// Behind the graphics memory: room for a line of each circuit.
+const TWO_LINES: u64 = 0x430000
+
 /// One of the two circuits, from DISPFB and DISPLAY.
-@derive(Copy) struct Circuit {
+@derive(Copy) pub struct Circuit {
     on: bool = false
     l: Layout = Layout {}
     base: u32 = 0
@@ -45,26 +48,72 @@ fn circuit(on: bool, fb: u64, place: u64) -> Circuit {
     }
 }
 
-/// The circuit's color at a place of the screen, or `.None` outside of it.
+/// Writes the circuit's colors in line `y` of the screen to `to`, for `w` pixels that begin at `left`
+/// and are `step` apart. Returns the first of them that it covers and the one behind the last.
 @overflow(wrap)
-fn Circuit.color(c: Circuit, vram: u64, x: u32, y: u32, halved: bool) -> Option<u32> needs { std.Unsafe } {
-    if !c.on || x < c.x || y < c.y || x >= c.x + c.w || y >= c.y + c.h { return .None }
+fn Circuit.line(c: Circuit, vram: u64, y: u32, left: u32, step: u32, w: u32, halved: bool, to: u64) -> (u32, u32) needs { std.Unsafe } {
+    if !c.on || y < c.y || y >= c.y + c.h { return (0, 0) }
+    let from = (if c.x > left { c.x - left } else { 0 } + step - 1) / step
+    let end = (c.x + c.w - left + step - 1) / step
+    if end > w { end = w }
+    if from >= end { return (0, 0) }
     let line = (y - c.y) / c.mag_y
     if halved { line = line >> 1 }
-    let row = c.l.row(c.base, c.bw, (c.from_y + line) & 2047)
-    .Some(from_frame(c.l, c.l.get(vram, c.l.at(row, (c.from_x + (x - c.x) / c.mag_x) & 2047))))
+    let row = c.l.line(c.base, c.bw, (c.from_y + line) & 2047)
+    let table = vram + X_TABLES + (c.l.kind() + (row >> 31).to_u64()) * 8192
+    let start = row & 0x7fffffff
+    let even = step == c.mag_x
+    let first = (left + from * step - c.x) / c.mag_x
+    let l = c.l
+    if even && l.low == 0 && l.bits >= 16 && c.from_x + first + (end - from) <= 2048 {
+        // One loop for each format, with what `from_frame` does.
+        let places = table + (c.from_x + first).to_u64() * 4
+        let out = to + from.to_u64() * 4
+        let n = (end - from).to_u64()
+        if l.bits == 16 {
+            for i in 0u64..n {
+                let x = peek16(vram + ((start + peek32(places + i * 4)) & 0x1fffff).to_u64() * 2).to_u32()
+                poke32(out + i * 4, ((x & 0x1f) << 3) | ((x & 0x3e0) << 6) | ((x & 0x7c00) << 9) | ((x & 0x8000) << 16))
+            }
+        } else {
+            let all = if l.bits == 24 { 0x80000000u32 } else { 0u32 }
+            for i in 0u64..n { poke32(out + i * 4, peek32(vram + ((start + peek32(places + i * 4)) & 0xfffff).to_u64() * 4) | all) }
+        }
+        return (from, end)
+    }
+    for i in from..end {
+        let column = if even { first + (i - from) } else { (left + i * step - c.x) / c.mag_x }
+        let at = start + peek32(table + ((c.from_x + column) & 2047).to_u64() * 4)
+        poke32(to + i.to_u64() * 4, from_frame(l, l.get(vram, at & ((1u32 << l.units) - 1))))
+    }
+    (from, end)
 }
 
-/// What is on the screen now. Both fields of an interlaced picture are in it.
+/// What the display registers ask for.
+@derive(Copy) pub struct Screen {
+    one: Circuit = Circuit {}
+    two: Circuit = Circuit {}
+    /// The first column, in units of the video clock, the first line, and the units per pixel.
+    left: u32 = 0
+    top: u32 = 0
+    step: u32 = 1
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// Each line of the buffer is shown in both fields.
+    halved: bool = false
+    /// Behind the first circuit is only the background, never the second.
+    bare: bool = false
+    back: u32 = 0
+    /// The first circuit counts with `weight`, or with its own alpha.
+    fixed: bool = false
+    weight: u32 = 0
+}
 @overflow(wrap)
-pub fn GsPort.picture(mut g: GsPort) -> Picture needs { std.Unsafe, Host } {
-    g.catch_up()
+pub fn GsPort.screen(g: GsPort) -> Screen {
     let mode = g.regs[0]
     let one = circuit((mode & 1) != 0, g.regs[7], g.regs[8])
     let two = circuit((mode & 2) != 0, g.regs[9], g.regs[10])
-    if !one.on && !two.on { return Picture {} }
-    // With INT and FFMD set, each field shows every line of the buffer.
-    let halved = (g.regs[2] & 3) == 3
+    if !one.on && !two.on { return Screen {} }
     let first = if one.on { one } else { two }
     let other = if two.on { two } else { one }
     let left = if first.x < other.x { first.x } else { other.x }
@@ -72,33 +121,85 @@ pub fn GsPort.picture(mut g: GsPort) -> Picture needs { std.Unsafe, Host } {
     let right = if first.x + first.w > other.x + other.w { first.x + first.w } else { other.x + other.w }
     let bottom = if first.y + first.h > other.y + other.h { first.y + first.h } else { other.y + other.h }
     let step = if first.mag_x < other.mag_x { first.mag_x } else { other.mag_x }
-    let w = (right - left) / step
-    let h = bottom - top
-    let back = g.regs[14].to_u32() & 0xffffff
-    let fixed = (mode & 0x20) != 0
-    let weight = field(mode, 8, 8)
-    let rgba: Vec<u8> = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    Screen {
+        one, two, left, top, step, w: (right - left) / step, h: bottom - top
+        // With INT and FFMD set.
+        halved: (g.regs[2] & 3) == 3
+        bare: (mode & 0x80) != 0, back: g.regs[14].to_u32() & 0xffffff, fixed: (mode & 0x20) != 0, weight: field(mode, 8, 8)
+    }
+}
+
+/// What is on the screen now. Both fields of an interlaced picture are in it.
+@overflow(wrap)
+pub fn GsPort.picture(mut g: GsPort) -> Picture needs { std.Unsafe, Host } {
+    let s = g.screen()
+    if s.w == 0 || s.h == 0 { return Picture {} }
+    if g.card && s.fits_page() { return g.picture_by_card(s) }
+    g.catch_up()
+    let Screen { one, two, left, top, step, w, h, halved, bare, back, fixed, weight } = s
+    let wide = w.to_u64() * 4
+    let rgba: Vec<u8> = Vec.filled(wide * h.to_u64(), 0u8)
+    let front = g.vram + TWO_LINES
+    let behind = front + 0x8000
     for j in 0u32..h {
-        for i in 0u32..w {
-            let x = left + i * step
-            let a = one.color(g.vram, x, top + j, halved)
-            let under = if (mode & 0x80) != 0 { back } else { two.color(g.vram, x, top + j, halved) ?? back }
-            let out = under
-            if a is .Some(over) {
-                let part = if fixed { weight } else { capped((over >> 24) * 2) }
-                out = 0
-                for k in 0u32..3u32 {
-                    let s = k * 8
-                    out |= ((((over >> s) & 255) * part + ((under >> s) & 255) * (255 - part) + 127) / 255) << s
-                }
-            }
-            rgba.push(out.to_u8())
-            rgba.push((out >> 8).to_u8())
-            rgba.push((out >> 16).to_u8())
-            rgba.push(255)
+        let b = if bare { (0u32, 0u32) } else { two.line(g.vram, top + j, left, step, w, halved, behind) }
+        let a = one.line(g.vram, top + j, left, step, w, halved, front)
+        // Usually one circuit covers everything, and nothing shines through.
+        let alone = if a.0 == a.1 && b.0 == 0 && b.1 == w { behind } else if fixed && weight == 255 && a.0 == 0 && a.1 == w { front } else { 0 }
+        if alone != 0 {
+            for i in 0u64..w.to_u64() / 8 { uput(front + i * 32, uget(alone + i * 32) | us(0xff000000)) }
+            for i in w.to_u64() / 8 * 8..w.to_u64() { poke32(front + i * 4, peek32(alone + i * 4) | 0xff000000) }
+        } else {
+            // Only the first circuit may be a part of the line. Everywhere else, what is under it shows.
+            if b.0 > 0 { for i in 0u32..b.0 { poke32(behind + i.to_u64() * 4, back) } }
+            for i in b.1..w { poke32(behind + i.to_u64() * 4, back) }
+            for i in 0u32..a.0 { poke32(front + i.to_u64() * 4, peek32(behind + i.to_u64() * 4) | 0xff000000) }
+            for i in a.1..w { poke32(front + i.to_u64() * 4, peek32(behind + i.to_u64() * 4) | 0xff000000) }
+            mix_line(front, behind, a.0.to_u64(), a.1.to_u64(), fixed, weight)
         }
+        let _ = Host.copy_out(mut rgba.items.slice_mut(j.to_u64() * wide, (j + 1).to_u64() * wide), front, wide)
     }
     Picture { w, h, rgba: move rgba }
+}
+
+/// Pixels `from` to `to` of a line: the one in `front` over the one in `behind`, by `weight` or by
+/// twice its own alpha. Red and blue go through together, 16 bits apart. A sum x of two products is
+/// divided by 255 and rounded as (t + t / 256) / 256 with t = x + 128, which is exact for all x here.
+@overflow(wrap)
+fn mix_line(front: u64, behind: u64, from: u64, to: u64, fixed: bool, weight: u32) needs { std.Unsafe } {
+    let i = from
+    let low = us(0xff00ff)
+    let half = us(0x800080)
+    // Eight at a time need a place that is a multiple of 32 bytes.
+    while i < to && i % 8 != 0 {
+        mix_pixel(front + i * 4, behind + i * 4, fixed, weight)
+        i += 1
+    }
+    while i + 8 <= to {
+        let over = uget(front + i * 4)
+        let under = uget(behind + i * 4)
+        let part = if fixed { us(weight) } else { std.simd.u32x8.min((over >> 24) * us(2), us(255)) }
+        let rest = us(255) - part
+        let rb = (over & low) * part + (under & low) * rest + half
+        let g = ((over >> 8) & us(255)) * part + ((under >> 8) & us(255)) * rest + us(128)
+        let red_blue = ((rb + ((rb >> 8) & low)) >> 8) & low
+        let green = (g + (g >> 8)) & us(0xff00)
+        uput(front + i * 4, red_blue | green | us(0xff000000))
+        i += 8
+    }
+    while i < to {
+        mix_pixel(front + i * 4, behind + i * 4, fixed, weight)
+        i += 1
+    }
+}
+@overflow(wrap)
+fn mix_pixel(front: u64, behind: u64, fixed: bool, weight: u32) needs { std.Unsafe } {
+    let over = peek32(front)
+    let under = peek32(behind)
+    let part = if fixed { weight } else { capped((over >> 24) * 2) }
+    let rb = (over & 0xff00ff) * part + (under & 0xff00ff) * (255 - part) + 0x800080
+    let g = ((over >> 8) & 255) * part + ((under >> 8) & 255) * (255 - part) + 128
+    poke32(front, (((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((g + (g >> 8)) & 0xff00) | 0xff000000)
 }
 
 fn big(mut to: std.bytes.Bytes, x: u32) { to.push_u32_be(x) }

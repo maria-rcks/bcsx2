@@ -101,38 +101,7 @@ pub fn f_mul(a: u32, b: u32) -> F {
     join(sign, ea + eb - 127, (product >> 23).to_u32())
 }
 
-/// The root of the size of `a`. A negative number raises the invalid flag.
-@overflow(wrap)
-pub fn f_sqrt(a: u32) -> F {
-    let e = exponent(a)
-    if e == 0 { return F { bits: 0 } }
-    let flags = if (a >> 31) != 0 { INVALID } else { 0 }
-    let half = e - 127
-    let m = mantissa(a).to_u64()
-    if (half & 1) != 0 {
-        m <<= 1
-        half -= 1
-    }
-    // One more bit than fits, to round to the nearest.
-    let out = join(0, half / 2 + 127, ((root(m << 25) + 1) >> 1).to_u32())
-    F { bits: out.bits, flags: out.flags | flags }
-}
-
-/// The whole part of the root.
-@overflow(wrap)
-fn root(m: u64) -> u64 {
-    let out: u64 = 0
-    let bit: u64 = 1u64 << 31
-    while bit != 0 {
-        let next = out | bit
-        if next * next <= m { out = next }
-        bit >>= 1
-    }
-    out
-}
-
-// ---- The divider, digit by digit. `f_div` and `f_sqrt` above round to the nearest instead, which
-// comes out the same most of the time.
+// ---- The divider, digit by digit.
 
 /// Bits behind the point of the rest, and all bits of it.
 const REST: u32 = 26
@@ -172,27 +141,31 @@ fn quotient(a: u32, b: u32) -> u64 {
     q
 }
 
-/// The same for a root. `x` lies from 1/4 to 1 with 26 bits behind the point.
+/// The same for a root, with the rest as one exact number. `x` lies from 1/4 to 1 with 26 bits behind
+/// the point.
 @overflow(wrap)
 fn root_digits(x: u64) -> u64 {
-    let s = (x - (1u64 << REST.to_u64())) & REST_BITS
-    let c: u64 = 0
-    // What was found so far, and as a number of digits.
-    let r: u64 = 1u64 << REST.to_u64()
+    // What was found so far, and as a number of digits. The first one is 1.
+    let r: i64 = 1i64 << REST.to_i64()
     let q: u64 = 1
+    let rest = x.to_i64() - r
     for i in 1u32..26u32 {
-        s = (s << 1) & REST_BITS
-        c = (c << 1) & REST_BITS
-        let seen = glance(s, c, 1)
-        let unit = 1u64 << (REST - i).to_u64()
-        let (s1, c1) = if seen >= 0 { keep(s, c, ~(2 * r + unit) & REST_BITS, 1) } else if seen >= -2 { keep(s, c, 0, 0) } else { keep(s, c, 2 * r - unit, 0) }
-        s = s1
-        c = c1
-        if seen >= 0 { r += unit } else if seen < -2 { r -= unit }
-        q = if seen >= 0 { q * 2 + 1 } else if seen >= -2 { q * 2 } else { q * 2 - 1 }
+        rest *= 2
+        let unit = 1i64 << (REST - i).to_i64()
+        if rest >= 0 {
+            rest -= 2 * r + unit
+            r += unit
+            q = q * 2 + 1
+        } else if rest >= ROOT_LIMIT { q *= 2 } else {
+            rest += 2 * r - unit
+            r -= unit
+            q = q * 2 - 1
+        }
     }
     q
 }
+/// Below -13/16 the digit is -1.
+const ROOT_LIMIT: i64 = -54525952
 
 /// 24 bits of `q`, and how many more it had.
 @overflow(wrap)
@@ -211,7 +184,8 @@ pub fn f_quotient(a: u32, b: u32) -> F {
     join((a ^ b) & 0x80000000, exponent(a) - exponent(b) + 126 + more, m)
 }
 
-/// The root of the size of `a` as the vector units take it. A negative number raises the invalid flag.
+/// The root of the size of `a` as the console takes it, in the main processor and in the vector units.
+/// A negative number raises the invalid flag.
 @overflow(wrap)
 pub fn f_root(a: u32) -> F {
     let e = exponent(a)

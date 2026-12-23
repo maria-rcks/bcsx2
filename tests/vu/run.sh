@@ -32,4 +32,4 @@ seed=${SEED:-1000}
   for i in $(seq "$(nproc)"); do echo "programs $((seed + i)) $((15000 * n))"; done
   for i in $(seq "$(nproc)"); do echo "instructions $((seed + i)) $((2500 * n))"; done
 } | xargs -P "$(nproc)" -L 1 "$w/test" > "$w/out" 2>&1 || { grep -A 60 WRONG "$w/out" | head -n 70; echo "The units differ from their interpreter."; exit 1; }
-awk '/^programs/ {p += $4; b += $5} /^instructions/ {r += $4; d += $13} END {print p, "programs with", b, "blocks,", r, "instructions and", d, "divisions: no difference"}' "$w/out"
+awk '/^programs/ {p += $4; b += $5} /^instructions/ {r += $4; d += $13; q += $15} END {print p, "programs with", b, "blocks,", r, "instructions,", d, "divisions and", q, "roots: no difference"}' "$w/out"

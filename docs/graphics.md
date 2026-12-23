@@ -37,7 +37,8 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 | Triangles and sprites cover the pixels whose upper left corner is inside, with the left and upper edge and without the right and lower | assumed (program 1) |
 | Lines take the nearest pixel in each step along the longer direction and leave out the last | assumed (1) |
 | Points take the nearest pixel | assumed (1) |
-| AA1 adds the pixels just outside, with their coverage as alpha, always blended and without writing depth | assumed (1) |
+| AA1 adds the pixels just outside, always blended and without writing depth. They count with their coverage, or, when the primitive is blended anyway, with their own alpha times the coverage | assumed (1). The dungeon game of glampert's ps2-homebrew draws its flames like that: with the coverage in place of the alpha, black lines surround every particle |
+| The alpha test looks at the pixel's own alpha, not at its coverage | assumed (1), for the same reason: the clear edges of those particles have to fail |
 
 ## Values inside a primitive
 
@@ -77,6 +78,11 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 
 ## On the graphics card
 
-`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. So far only `play` uses it. Lines, points, smooth edges and primitives that read what they write are still drawn by the processor, after waiting for the card.
+`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way.
 
-The shader is plain enough to be compiled as C++ on Linux with a small stand-in for Metal's header, which is how it was tested before it ran on a Mac.
+- The card reads and writes the graphics memory where it is. A pass loads the part of the picture that it touches into the card's tiles, draws, and stores it.
+- What a later rectangle covers completely isn't drawn, and then nothing has to be loaded either.
+- Uploads are a compute step between passes. The finished picture is another one: it goes into memory that the window shows, without a copy and without the main thread waiting.
+- Only primitives that read what they write are left to the processor, which waits for the card first.
+
+The shader is plain enough to be compiled as C++ on Linux with a small stand-in for Metal's header. That is how every change is tested before it runs on a Mac.

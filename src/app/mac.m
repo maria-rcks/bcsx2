@@ -222,6 +222,31 @@ void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) {
     dispatch_async(presenter, ^{ present(page); });
   }
 }
+// The same for a picture that `commands`, a command buffer of Metal that isn't committed yet, will have
+// written to `at`. That memory is shared with the graphics card, so nothing is copied. `row` pixels lie
+// between the beginnings of two lines.
+void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h, uint32_t row) {
+  static id<MTLBuffer> memory[3];
+  static id<MTLTexture> ready[3];
+  if (!commands || !w || !h || !draw || atomic_load(&closing)) return;
+  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1); return; }
+  @autoreleasepool {
+    int n = 0;
+    while (n < 2 && memory[n] && (uint64_t)memory[n].contents != at) n++;
+    if (!memory[n] || (uint64_t)memory[n].contents != at || ready[n].width != w || ready[n].height != h) {
+      uint64_t size = ((uint64_t)row * 4 * h + 16383) & ~16383ull;
+      memory[n] = [device newBufferWithBytesNoCopy:(void *)at length:size options:MTLResourceStorageModeShared deallocator:nil];
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+      d.storageMode = MTLStorageModeShared;
+      d.usage = MTLTextureUsageShaderRead;
+      ready[n] = [memory[n] newTextureWithDescriptor:d offset:0 bytesPerRow:row * 4];
+    }
+    id<MTLTexture> page = ready[n];
+    if (!page) { atomic_fetch_add(&missed, 1); return; }
+    atomic_fetch_add(&presenting, 1);
+    [(__bridge id<MTLCommandBuffer>)(void *)commands addCompletedHandler:^(id<MTLCommandBuffer> c) { dispatch_async(presenter, ^{ present(page); }); }];
+  }
+}
 // Adds `frames` pairs of samples. Returns how many are waiting now.
 uint64_t bcsx2_app_sound(const uint8_t *samples, uint64_t frames) {
   uint64_t at = atomic_load(&written), waiting = at - atomic_load(&played);

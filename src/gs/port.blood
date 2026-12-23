@@ -54,6 +54,18 @@ pub struct GsPort {
     pub staff: u32 = 0
     /// The one worker is a graphics card (card.blood).
     pub card: bool = false
+    /// Its finished pictures, the last one used, and the order that asked for it.
+    pub pages: u64 = 0
+    pub page: u32 = 0
+    pub shown: u32 = 0
+    /// Single pixels are only listed, with their place and coverage.
+    pub listing: bool = false
+    pub dots: Vec<(i32, i32, u32)> = []
+    /// Small uploads that are still on their way, for palettes: the newest is number `upload_small`.
+    pub small: [Sent; 32] = [Sent {}; 32]
+    pub upload_small: u32 = 0
+    /// For each page, how many orders there were when a primitive last wrote to it.
+    pub drawn_at: [u32; 512] = [0; 512]
     /// Jobs on the ring so far, and how many the slowest worker has surely done.
     pub sent: u32 = 0
     pub slowest: u32 = 0

@@ -9,6 +9,8 @@ pub shareable extern service Window {
     fn disc(@ptr mut to: [u8], most: u64) -> u64 = "bcsx2_app_disc"
     fn end() = "bcsx2_app_end"
     fn show(@ptr rgba: [u8], w: u32, h: u32) = "bcsx2_app_show"
+    /// The same for a picture that `commands`, a command buffer of Metal, will have written to `at`.
+    fn show_after(commands: u64, at: u64, w: u32, h: u32, row: u32) = "bcsx2_app_show_after"
     fn sound(@ptr samples: [u8], frames: u64) -> u64 = "bcsx2_app_sound"
     fn silent() -> u64 = "bcsx2_app_silent"
     fn missed() -> u64 = "bcsx2_app_missed"
@@ -50,8 +52,15 @@ pub fn Machine.show(mut m: Machine, mut s: Show) needs { std.Unsafe, Host, Windo
     m.spu_catch_up()
     let waiting = Window.sound(m.iop.spu.out, m.iop.spu.out.len() / 4)
     m.iop.spu.out.clear()
-    let p = m.gs.picture()
-    if p.w > 0 { Window.show(p.rgba, p.w, p.h) }
+    // The card puts its picture into the window by itself.
+    if !m.gs.show_by_card() {
+        // Waiting for what is still being drawn is the graphics' time, not the window's.
+        let _ = m.spend(SPENT_GS)
+        m.gs.catch_up()
+        let _ = m.spend(SPENT_SHOW)
+        let p = m.gs.picture()
+        if p.w > 0 { Window.show(p.rgba, p.w, p.h) }
+    }
     s.pictures += 1
     // The sound card's clock isn't ours. A picture is a little longer or shorter to stay beside it.
     s.due += if waiting > SOUND_HIGH { PICTURE_NS + PICTURE_NS / 400 } else if waiting < SOUND_LOW { PICTURE_NS - PICTURE_NS / 400 } else { PICTURE_NS }

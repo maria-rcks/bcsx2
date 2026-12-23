@@ -33,18 +33,20 @@ The console doesn't round quotients and roots to the nearest: they are off by up
 
 | | Digits | Gives 1 from | Gives -1 below | Right |
 |---|---|---|---|---|
-| Root (`f_root`) | 25 | 0 | -1 | all 19 different ones |
+| Root (`f_root`) | 25 | 0 | -13/16 | all 19 different ones |
 | Quotient (`f_quotient`) | 25 | 3/8 | -1/4 | 46 of 49 |
 
-The rest is kept as a sum and its carries, doubled before each digit, and compared by its upper bits. Divisors lie from 1/2 to 1. `f_rsqrt` divides by the finished root.
+The rest is doubled before each digit. A quotient's rest is kept as a sum and its carries, and compared by its upper bits. A root's is one exact number here. Any limit from -48/64 to -54/64 gives all recorded roots, so -13/16, in the middle, is a choice and not a finding. Divisors lie from 1/2 to 1. `f_rsqrt` divides by the finished root.
 
 **Not solved:** 1 / 0x4096cbe4, 1 / 0x410297f3 and 1 / 0x5eadbeef are one too small. They are the three lines of `vu/lower/efu` that differ. Other widths, starts, signs of the rest, limits that depend on the divisor's upper bits, a last correction, and digits picked in groups of 2 to 4 were tried and don't give all 49 either. Rounding to the nearest is right for about 38.
 
 There is a shorter way to the same result. The digits come to the exact quotient cut off, or one more, and that is decided by the last step that could go either way. Going back from the end, with the exact quotient's lowest bit and the rest of the division: with bit 0, a rest from 3/8 on means one more. With bit 1, a rest more than 1/4 below the divisor means cut off. Otherwise the step before decides, with half the rest, or half of rest and divisor. It takes 1.8 steps on average. Only 1 in 11 divisions comes so close to a limit that the digits have to be worked out.
 
+A root has such a way back as well, and it always decides. `vu_root_part` in `src/vu/emit.blood` uses it.
+
 This also shows why the three are hard: 1 / 0x4096cbe4 and 1 / 0x5f1677e2 have nearly the same divisor (0.589 and 0.588) and nearly the same rest in their last step, but the console gives one more for the first and cuts off the second. So the console's choice hangs on something further back than these rules look.
 
-The main processor divides the same way (`f_quotient`), in the interpreter and in translated code. All 360 recorded lines of its division test agree with that, and so does a quotient measured on a console that rounding to the nearest missed (0x3ecccccd / 0x40400000 = 0x3e088888). Its `f_sqrt` still rounds to the nearest. All its recorded roots agree with that.
+The main processor divides the same way (`f_quotient`), in the interpreter and in translated code. All 360 recorded lines of its division test agree with that, and so does a quotient measured on a console that rounding to the nearest missed (0x3ecccccd / 0x40400000 = 0x3e088888). It takes roots the same way too (`f_root`). Rounding to the nearest gives 17 of the 19 recorded roots.
 
 ## The elementary functions
 

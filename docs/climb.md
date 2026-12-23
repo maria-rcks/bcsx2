@@ -15,8 +15,29 @@ On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217
 | The same blocks for 16-bit pictures and depth, whose words hold two blocks each, so the row path is gone. Mipmaps with a single level count as none | `clut` 3771 to 764, `textures` 1479 to 544, `font` 393 to 172, `fb` 1283 to 803, others 1 to 10% less |
 | More cores draw, each its own strips of 16 rows (`src/gs/team.blood`) | Time for a tape in ms with 0, 1, 2 and 3 workers, best of 6 on 4 shared virtual cores: teapot 109, 85, 53, 58. Cube 33, 35, 22, 19. `clut` 135, 177, 122, 96. `fb` 108, 131, 98, 78. `textures` 64, 78, 86, 61. Small plain sprites 46, 59, 40, 25. The first worker only replaces the thread that prepares |
 | Upload a row at a time, with the format chosen once per row | cycles without workers: `clut` -14%, `fb` -12% |
+| Uploads over memory in use go onto the ring with their data, and the workers write them together. They meet on the ring, instead of the main thread waiting, when a new picture becomes a texture | SuperTux uploads its whole picture as a texture (`bench/game.sh`): 1 wait of the main thread in 90 seconds instead of 2,119 |
+| Rectangles that take nothing but writing are written block by block | with the row above, the drawing of that game's 90 seconds takes 3.0 s instead of 11.2 with 3 workers |
+| Convert the finished picture line by line, with a way of its own for a single visible circuit | 3.65 to 0.6 ms per picture |
 
-Races are tested with 16 more tapes, which draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits, all 16 come out wrong. The 40 other tapes had not noticed that.
+On an Apple M2, 3 workers are the best number: a fourth gets a slow core, and everybody waits for it.
+
+On the graphics card, measured on an M2 in ms per tape, best of 5, next to 3 workers in the same run:
+
+| Tape | First version | Edges, lines, points, uploads and palettes on the card too | 3 workers |
+|---|---|---|---|
+| teapot | 18.8 | 27.2 | 38.3 |
+| textured cube | 11.2 | 11.3 | 19.7 |
+| cube | 79.9 | 20.1 | 17.0 |
+| gsKit basic | 64.0 | 16.8 | 25.0 |
+| `clut` | 71.5 | 42.7 | 79.6 |
+| `fb` | 81.9 | 38.0 | 43.7 |
+| `font` | 11.6 | 10.4 | 1.6 |
+| small plain sprites | 131.0 | 18.4 | 26.0 |
+| SuperTux, 2 s of a level | | 101.9 | 67.3 |
+
+The teapot got slower. That version gives the card its work in many more command buffers, 36 for the tape, which may be why.
+
+`tests/graphics/random_tape.py` makes the random tapes. With `--races` they draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits that the first version had, all of them came out wrong. The other tapes had not noticed that.
 
 ## Tried and undone
 
@@ -29,7 +50,7 @@ Races are tested with 16 more tapes, which draw much into one place and then at 
 
 Measured is VU1 under full load: the vertex loop of ps2sdk's `vu1` sample with its own data, started again as soon as it ends, with XGKICK taken out so that nothing is drawn. The best of 5 rounds of 0.4 s on an 8-core VM. The same program differs from itself by less than 1%. The console does 294.9 million cycles per second. Every change has to leave the random programs of `docs/vu-recompiler.md` and all console tests as they are.
 
-No opponent has been measured yet. On an Apple M2 the first machine code did 160 million (54%) and its interpreter 38, exact in 64,000 random programs. The M2 is what counts in the end, at 150%.
+No opponent has been measured yet. On an Apple M2 the first machine code did 160 million (54%) and its interpreter 38. With all changes up to 456 below it did 387 million (131%), while the Mac had other work (load 4 to 5) and its interpreter did 34. Both were exact in 64,000 random programs. The M2 is what counts in the end, at 150%.
 
 | Change | Million cycles per second | Of the console |
 |---|---|---|
@@ -37,8 +58,9 @@ No opponent has been measured yet. On an Apple M2 the first machine code did 160
 | First machine code, registers in memory | 204 | 69% |
 | Divide on the host and go back from the last digit, instead of working out 25 digits forward | 320 | 108% |
 | Hold vector registers across a block, keep an instruction's result as its flags until something reads them, find limits and underflows with one comparison, cut for the adder by adding and taking away a power of two | 388 | 132% |
+| Work out lost carries two rows at a time, with the digits cut out of the second factor by masks. Cut for the adder with a mask on x86-64. Don't rebuild the pipelines' tables at the start and end of a program | 456 | 154% |
 
-The samples themselves hardly load the units. For 2 s of console time they take, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters.
+The samples themselves hardly load the units. For 2 s of console time they took with the first machine code, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters. With the changes above and the main processor's divisions in machine code they take 0.09 and 0.75 s.
 
 # The climb of the main processor
 
