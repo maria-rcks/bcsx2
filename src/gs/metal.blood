@@ -4,6 +4,8 @@ namespace bcsx2
 /// An object of Objective-C.
 @derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
 
+@repr(C) @derive(Copy) pub struct Extent { w: u64, h: u64, d: u64 }
+
 @target(os: "macos")
 pub shareable extern service Metal {
     fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
@@ -46,6 +48,13 @@ pub shareable extern service Metal {
     @objc("setFragmentBuffer:offset:atIndex:") fn fragment_buffer(e: Obj, b: Obj, offset: u64, i: u64)
     @objc("drawPrimitives:vertexStart:vertexCount:") fn draw(e: Obj, kind: u64, start: u64, count: u64)
     @objc("endEncoding") fn end(e: Obj)
+    @objc("newComputePipelineStateWithFunction:error:") fn kernel(device: Obj, f: Obj, mut error: u64) -> Option<Obj>
+    @objc("computeCommandEncoder") fn compute(commands: Obj) -> Obj
+    @objc("setComputePipelineState:") fn use_kernel(e: Obj, p: Obj)
+    @objc("setBuffer:offset:atIndex:") fn compute_buffer(e: Obj, b: Obj, offset: u64, i: u64)
+    @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(e: Obj, move all: Extent, move group: Extent)
+    @objc("GPUStartTime") fn started(c: Obj) -> f64
+    @objc("GPUEndTime") fn ended(c: Obj) -> f64
     @objc("commit") fn commit(c: Obj)
     @objc("waitUntilCompleted") fn wait(c: Obj)
     @objc("status") fn status(c: Obj) -> u64
@@ -53,6 +62,9 @@ pub shareable extern service Metal {
 
 const R32_UINT: u64 = 53
 const NOTHING: Obj = Obj { raw: 0 }
+
+/// How often, and the card's own time in nanoseconds.
+@derive(Copy) pub struct CardCount { pub passes: u64 = 0, pub commits: u64 = 0, pub uploads: u64 = 0, pub ns: u64 = 0 }
 
 @derive(Copy) pub struct Gpu {
     pub there: bool = false
@@ -63,6 +75,7 @@ const NOTHING: Obj = Obj { raw: 0 }
     load: Obj = NOTHING
     draw: Obj = NOTHING
     store: Obj = NOTHING
+    fill: Obj = NOTHING
     /// The tiles' two images, and their size.
     color: Obj = NOTHING
     depth: Obj = NOTHING
@@ -71,6 +84,7 @@ const NOTHING: Obj = Obj { raw: 0 }
     /// What is being written, and what each arena was last given to.
     commands: Obj = NOTHING
     given: [Obj; 3] = [NOTHING; 3]
+    pub count: CardCount = CardCount {}
 }
 
 fn pipeline(device: Obj, library: Obj, vertex: std.ffi.CStr, fragment: std.ffi.CStr, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
@@ -122,6 +136,12 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
             let .Some(load) = pipeline(device, library, c"whole_v", c"load_f", memory) else { return c }
             let .Some(draw) = pipeline(device, library, c"prim_v", c"prim_f", memory) else { return c }
             let .Some(store) = pipeline(device, library, c"whole_v", c"store_f", memory) else { return c }
+            let .Some(f) = Metal.function(library, Metal.string(Metal.string_class(), c"load_k")) else { return c }
+            let .Some(fill) = Metal.kernel(device, f, mut error) else {
+                say(memory, error)
+                return c
+            }
+            c.fill = fill
             c.load = load
             c.draw = draw
             c.store = store
@@ -145,6 +165,7 @@ fn Gpu.pass(mut c: Gpu, arena: u32, prims: u64, states: u64, pass: u64, places: 
     if std.os.target() is .MacOs {
         let pool = Metal.pool_push()
         defer Metal.pool_pop(pool)
+        c.count.passes += 1
         if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
         if c.w != w || c.h != h {
             if c.w != 0 {
@@ -186,11 +207,29 @@ fn Gpu.pass(mut c: Gpu, arena: u32, prims: u64, states: u64, pass: u64, places: 
         Metal.end(e)
     }
 }
+/// Writes `n` pixels of an upload. `what` and `data` are places in the card's memory.
+fn Gpu.upload(mut c: Gpu, what: u64, data: u64, places: u64, n: u64) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        c.count.uploads += 1
+        if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
+        let e = Metal.compute(c.commands)
+        Metal.use_kernel(e, c.fill)
+        Metal.compute_buffer(e, c.vram, 0, 0)
+        Metal.compute_buffer(e, c.memory, what, 1)
+        Metal.compute_buffer(e, c.memory, data, 2)
+        Metal.compute_buffer(e, c.memory, places, 4)
+        Metal.dispatch(e, Extent { w: n, h: 1, d: 1 }, Extent { w: 256, h: 1, d: 1 })
+        Metal.end(e)
+    }
+}
 /// Gives the card everything written so far. The last of it uses arena `k`.
 fn Gpu.commit(mut c: Gpu, k: u32) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         if c.commands.raw == 0 { return }
         Metal.commit(c.commands)
+        c.count.commits += 1
         let i = (k % ARENAS).to_u64()
         if c.given[i].raw != 0 { Metal.drop(c.given[i]) }
         c.given[i] = c.commands
@@ -205,6 +244,7 @@ fn Gpu.wait(mut c: Gpu, k: u32) needs { std.Unsafe, Metal } {
         let pool = Metal.pool_push()
         Metal.wait(c.given[i])
         Metal.pool_pop(pool)
+        c.count.ns += ((Metal.ended(c.given[i]) - Metal.started(c.given[i])) * 1000000000.0).to_u64()
         Metal.drop(c.given[i])
         c.given[i] = NOTHING
     }

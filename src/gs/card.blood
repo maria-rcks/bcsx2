@@ -4,11 +4,10 @@
 /// The graphics memory stays where it is, and the card reads and writes it there. A pass begins by
 /// taking the picture into the card's tiles and ends by writing it back. So a texture that was just
 /// drawn only needs a new pass, and the software renderer can take over at any time, once the card
-/// is done. It draws what the card doesn't do yet: lines, points, smooth edges, and primitives that
-/// read what they write.
+/// is done. It draws primitives that read what they write.
 namespace bcsx2
 
-const PRIM: u64 = 272
+const PRIM: u64 = 280
 const PRIMS: u32 = 32768
 const STATE_SIZE: u64 = 1360
 const STATES_HERE: u32 = 2048
@@ -16,9 +15,12 @@ const PASS: u64 = 256
 const PASSES: u32 = 1024
 /// Numbers for the card lie in one of three arenas, so that one can be filled while others are drawn.
 pub const ARENAS: u32 = 3
-const ARENA: u64 = 0xc00000
-const STATES_AT: u64 = 0x880000
-const PASSES_AT: u64 = 0xb80000
+const ARENA: u64 = 0x1800000
+const STATES_AT: u64 = 0x900000
+const PASSES_AT: u64 = 0xc00000
+/// Data of uploads.
+const DATA_AT: u64 = 0x1000000
+const DATA_SIZE: u64 = 0x800000
 const WHERE_AT: u64 = ARENA * 3
 pub const CARD_MEMORY: u64 = ARENA * 3 + 0x4000
 
@@ -33,6 +35,9 @@ struct Collected {
     prims: u32 = 0
     states: u32 = 0
     passes: u32 = 0
+    data: u64 = 0
+    /// Passes that the card doesn't know yet.
+    new_ones: u32 = 0
     /// The first primitive of the open pass, and what it draws into.
     first: u32 = 0
     open: bool = false
@@ -76,6 +81,8 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
     show(team + CARD, 1)
     let c = Collected {}
     let done = peek32(team + DONE)
+    // Works out which pixels a line or a soft edge has.
+    let hand = GsPort { vram, listing: true }
     let known = Known { draw: Draw {}, how_sampled: 0, indexed: false }
     while true {
         let granted = peek32(team + GRANTED)
@@ -85,28 +92,49 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
             if peek32(at) == 0 {
                 let from = team + STATES + peek32(at + 4).to_u64() * STATE
                 known = std.ffi.Ptr.from_raw<Known>(from).read()
+                hand.draw = known.draw
                 if c.states == STATES_HERE || c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
                 c.new_state(mut card, memory, known.draw)
                 write_state(memory + c.arena.to_u64() * ARENA + STATES_AT + c.states.to_u64() * STATE_SIZE, known, from + 1024)
                 c.states += 1
-            } else if peek32(at) >= UPLOAD {
-                // An upload, over something that is still in use.
+            } else if peek32(at) == UPLOAD {
+                // Passes run one after the other, so nobody has to wait here.
+                let l = layout(peek32(at + 40))
+                let n = peek64(at + 32)
+                let size = (n * l.bits.to_u64() + 7) / 8
                 c.end_pass(mut card, memory)
-                card.commit(c.arena)
-                for k in 0u32..ARENAS { card.wait(k) }
-                if peek32(at) == UPLOAD { write_rows(vram, at, 0, 1) }
-            } else {
-                if c.prims == PRIMS {
-                    c.next_arena(mut card, memory)
-                    c.new_state(mut card, memory, known.draw)
-                    let from = team + STATES + peek32(team + CARD + 8).to_u64() * STATE
-                    write_state(memory + c.arena.to_u64() * ARENA + STATES_AT, known, from + 1024)
-                    c.states = 1
+                if c.data + size > DATA_SIZE || c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
+                let arena = c.arena.to_u64() * ARENA
+                let _ = Host.copy(memory + arena + DATA_AT + c.data, peek64(at + 16), size)
+                let what = arena + PASSES_AT + c.passes.to_u64() * PASS
+                write_layout(memory + what, l)
+                let p = Pen { at: memory + what + 32 }
+                for x in [peek32(at + 44), peek32(at + 48), peek32(at + 52), peek32(at + 56), peek32(at + 64), peek64(at + 24).to_u32()] { p.u(x) }
+                card.upload(what, arena + DATA_AT + c.data, WHERE_AT, n)
+                c.passes += 1
+                c.data += (size + 255) & ~255u64
+            } else if peek32(at) < UPLOAD {
+                let j = std.ffi.Ptr.from_raw<Order>(at + 16).read()
+                let again = team + STATES + peek32(team + CARD + 8).to_u64() * STATE + 1024
+                if j.kind < 3 {
+                    let right = if j.kind == 2 { j.p.1 } else { up(greatest(j.p.0, j.q.0, j.r.0)) - 1 }
+                    if right > known.draw.right { right = known.draw.right }
+                    // What is drawn later in a row of the buffer goes first.
+                    let turn = if right < 0 { 0u32 } else { right.to_u32() / (known.draw.bw * 64) }
+                    while turn > 0 {
+                        c.add(mut card, memory, known, again, j, 0, turn)
+                        turn -= 1
+                    }
+                    c.add(mut card, memory, known, again, j, 0, 0)
                 }
-                // After everything was drawn for somebody who waited, the same state goes on.
-                if !c.open { c.new_state(mut card, memory, known.draw) }
-                write_prim(memory + c.arena.to_u64() * ARENA + c.prims.to_u64() * PRIM, std.ffi.Ptr.from_raw<Order>(at + 16).read(), c.states - 1)
-                c.prims += 1
+                if j.kind >= 3 || j.edges {
+                    hand.dots.clear()
+                    if j.kind == 3 { hand.trace_line(j.shape, j.p, j.q) } else if j.kind == 4 { hand.dot(j.shape, j.p.0, j.p.1) } else { hand.soften_all(j) }
+                    for i in 0..hand.dots.len() {
+                        let (x, y, cover) = hand.dots[i]
+                        c.add(mut card, memory, known, again, Order { kind: 2, first: y, last: y, p: (x, x), shape: j.shape }, if cover == 256 { 0 } else { cover }, x.to_u32() / (known.draw.bw * 64))
+                    }
+                }
             }
             if peek32(at) == 0 { poke32(team + CARD + 8, peek32(at + 4)) }
             done += 1
@@ -117,6 +145,7 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
             c.end_pass(mut card, memory)
             card.commit(c.arena)
             for k in 0u32..ARENAS { card.wait(k) }
+            for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, card.count.uploads), (24u64, card.count.ns)] { poke64(team + CARD + 16 + i, x) }
             show(team + GRANTED, wish)
         }
         if peek32(team + CLOSED) != 0 {
@@ -143,6 +172,24 @@ fn card_next(team: u64, old: u32, granted: u32) -> u32 needs { std.Unsafe, Host 
     poke32(team + ASLEEP, peek32(team + ASLEEP) - 1)
     let _ = Host.unlock(team + LOCK)
     seen(team + HANDED)
+}
+
+@inline fn greatest(a: i32, b: i32, c: i32) -> i32 { if a > b { if a > c { a } else { c } } else if b > c { b } else { c } }
+
+/// Adds a primitive, or a single pixel of one that is covered by `cover` of 128. `pal` is where the
+/// palette of its state is.
+@overflow(wrap)
+fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal: u64, j: Order, cover: u32, turn: u32) needs { std.Unsafe, Host, Metal } {
+    if c.prims == PRIMS { c.next_arena(mut card, memory) }
+    // In a new arena, and after everything was drawn for somebody who waited, the same state goes on.
+    if !c.open { c.new_state(mut card, memory, known.draw) }
+    let arena = memory + c.arena.to_u64() * ARENA
+    if c.states == 0 {
+        write_state(arena + STATES_AT, known, pal)
+        c.states = 1
+    }
+    write_prim(arena + c.prims.to_u64() * PRIM, j, c.states - 1, cover, turn)
+    c.prims += 1
 }
 
 /// Goes on in the next arena, as soon as the card has drawn what was in it.
@@ -197,6 +244,12 @@ fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.
     card.pass(c.arena, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, n)
     c.passes += 1
     c.first = c.prims
+    // The card shouldn't have to wait for the end of everything.
+    c.new_ones += 1
+    if c.new_ones >= 4 || n >= 4096 {
+        card.commit(c.arena)
+        c.new_ones = 0
+    }
 }
 
 /// Writes numbers one after the other.
@@ -251,7 +304,7 @@ fn write_state(at: u64, k: Known, pal: u64) needs { std.Unsafe, Host } {
 }
 /// `Prim` in shader.blood.
 @overflow(wrap)
-fn write_prim(at: u64, j: Order, state: u32) needs { std.Unsafe } {
+fn write_prim(at: u64, j: Order, state: u32, cover: u32, turn: u32) needs { std.Unsafe } {
     let p = Pen { at }
     if j.kind == 1 {
         for x in [j.p.0, j.q.0, j.r.0, j.p.1, j.q.1, j.r.1] { p.u(x.to_u32()) }
@@ -270,4 +323,12 @@ fn write_prim(at: u64, j: Order, state: u32) needs { std.Unsafe } {
     for v in [s.s, s.t, s.q] { for x in [v.at, v.dx, v.dy] { p.u(x.to_bits()) } }
     p.u(s.x0.to_bits())
     p.u(s.y0.to_bits())
+    p.u(cover)
+    p.u(turn)
+}
+
+/// What the card did, when everything is drawn.
+pub fn GsPort.card_numbers(g: GsPort) -> str needs { std.Unsafe } {
+    let at = g.team + CARD + 16
+    "the card, which had ${peek64(at)} passes and ${peek64(at + 16)} uploads in ${peek64(at + 8)} command buffers and worked ${peek64(at + 24) / 1000} us"
 }

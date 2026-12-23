@@ -114,7 +114,7 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
             }
         }
         if spent < best { best = spent }
-        shown = "$fields fields, ${g.count.prims} primitives, ${g.pixels()} pixels, ${g.count.uploaded} bytes uploaded, ${g.count.waits} waits for $hands more cores"
+        shown = "$fields fields, ${g.count.prims} primitives, ${g.pixels()} pixels, ${g.count.uploaded} bytes uploaded, ${g.count.waits} waits for ${if hands == 0 && team != 0 { g.card_numbers() } else { "$hands more cores" }}"
     }
     std.sys.Stdio.eprintln("$shown in ${best / 1000} us")
     0
