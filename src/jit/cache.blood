@@ -1,0 +1,351 @@
+/// Keeps translated code, runs it, and deals with every reason for which it comes back.
+namespace bcsx2
+
+const CODE_SIZE: u64 = 0x4000000
+const TABLE_ENTRIES: u64 = 0x10000
+/// One piece of memory that is aligned to its size, so that the fault handler finds it from its
+/// own stack: first what it needs to know, then the list of instructions that may fault, and the
+/// handler's stack at the end of the first part.
+const FAULT_STACK: u64 = 0x10000
+const MAGIC: u64 = 0x32787363626a6974
+
+pub extern service Code {
+    @indirect fn visit(at: u64, mut cpu: Cpu, memory: u64, left: i64, code: u64) -> u64
+}
+pub extern service Signals {
+    fn sigaction(signal: i32, @ptr act: [u64], old: u64) -> i32 = "sigaction"
+    fn sigaltstack(@ptr stack: [u64], old: u64) -> i32 = "sigaltstack"
+    @c_symbol("bcsx2_fault_x64") fn on_x64() -> std.ffi.CFn<u64>
+    @c_symbol("bcsx2_fault_arm64") fn on_arm64() -> std.ffi.CFn<u64>
+}
+@target(os: "linux")
+pub extern service CacheLinux { fn clear(from: u64, to: u64) = "__clear_cache" }
+@target(os: "macos")
+pub extern service CacheMac {
+    fn protect(on: i32) = "pthread_jit_write_protect_np"
+    fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
+}
+
+@derive(Copy) struct Block { pc: u32, words: u32, source: u32, code: u64 }
+@derive(Copy) struct Far { at: u64, pc: u32 }
+
+pub struct Jit {
+    pub on: bool = false
+    arm: bool = false
+    base: u64 = 0
+    used: u64 = 0
+    /// Where the shared pieces are.
+    end: u64 = 0
+    find: u64 = 0
+    first: u64 = 0
+    table: u64 = 0
+    faults: u64 = 0
+    blocks: Vec<Block>
+    source: Vec<u32>
+    /// Block number plus one by address, or 0 where the first instruction has to be interpreted.
+    by_pc: Map<u32, u32>
+    joins: Vec<Far>
+    sites: Vec<Far>
+    pub translated: u64 = 0
+    pub resets: u64 = 0
+    pub slow: u64 = 0
+    pub interpreted: u64 = 0
+    /// The waiting loop that was seen last, and how many events there had been by then.
+    idle_at: u32 = 0
+    idle_events: u64 = 0
+    pub skipped: u64 = 0
+}
+pub fn Jit.off() -> Jit { Jit { blocks: [], source: [], by_pc: Map.new(), joins: [], sites: [] } }
+
+fn is_arm() -> bool {
+    if std.os.target_os() == 1u8 { return true }
+    std.os.host_arch_raw() is .Some(std.os.CpuArch.Aarch64)
+}
+
+/// Gets executable memory and catches faults. False when the system refuses: then everything is
+/// interpreted.
+@overflow(wrap)
+pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
+    let mac = std.os.target() is .MacOs
+    let base = Host.map(0, CODE_SIZE, 7, if mac { 0x1802 } else { 0x4022 }, -1, 0)
+    let table = Host.map(0, TABLE_ENTRIES * 16, 3, if mac { 0x1002 } else { 0x22 }, -1, 0)
+    let area = Host.map(0, FAULT_STACK * 2 + 0x1000000, 3, if mac { 0x1002 } else { 0x4022 }, -1, 0)
+    if base == std.u64.MAX || table == std.u64.MAX || area == std.u64.MAX { return false }
+    m.jit.arm = is_arm()
+    m.jit.base = base
+    m.jit.table = table
+    m.jit.faults = (area + FAULT_STACK - 1) & ~(FAULT_STACK - 1)
+    m.cpu.table = table
+    poke64(m.jit.faults, MAGIC)
+    poke64(m.jit.faults + 8, base)
+    poke64(m.jit.faults + 16, 0)
+    let stack: [u64; 3] = [m.jit.faults + 256, FAULT_STACK - 256, 0]
+    // The size and the flags stand the other way round on Linux.
+    if !mac {
+        stack[1] = 0
+        stack[2] = FAULT_STACK - 256
+    }
+    if Signals.sigaltstack(stack, 0) != 0 { return false }
+    let act: [u64; 19] = [0; 19]
+    act[0] = if m.jit.arm { Signals.on_arm64().raw() } else { Signals.on_x64().raw() }
+    // SA_SIGINFO | SA_ONSTACK
+    if mac { act[1] = 0x41u64 << 32 } else { act[17] = 0x08000004 }
+    if Signals.sigaction(11, act, 0) != 0 || Signals.sigaction(if mac { 10 } else { 7 }, act, 0) != 0 { return false }
+
+    let a = Asm.new(m.jit.arm)
+    let end = a.visit()
+    let find = a.here()
+    let t0 = a.plan.t0
+    let t1 = a.plan.t1
+    let t2 = a.plan.t2
+    // The console's address is in t0, and the comparison of the cycles left with zero is fresh.
+    let stop = a.jump_if(.Le)
+    a.shift(.Left, true, t1, t0, 46)
+    a.shift(.Right, true, t1, t1, 48)
+    a.shift(.Left, true, t1, t1, 4)
+    a.get64(t2, AT_TABLE)
+    a.alu(.Add, t1, t1, t2)
+    a.get_at(t2, t1, 0)
+    a.compare(t2, t0)
+    let miss = a.jump_if(.Ne)
+    a.get_at(t2, t1, 8)
+    a.jump_to_register(t2)
+    let out = a.here()
+    a.aim(stop, out)
+    a.aim(miss, out)
+    a.put32(t0, 692)
+    a.word_step(t0)
+    a.put32(t0, 696)
+    a.put64(a.plan.left, AT_LEFT)
+    a.imm(t0, LOOKUP)
+    let last = a.jump()
+    a.aim(last, end)
+    m.write_code(base, a.out)
+    m.jit.end = base + end.to_u64()
+    m.jit.find = base + find.to_u64()
+    m.jit.first = (a.out.len() + 63) & ~63u64
+    m.jit.used = m.jit.first
+    m.jit.on = true
+    true
+}
+
+/// d = the 64 bits at register n + off.
+@overflow(wrap)
+fn Asm.get_at(mut a: Asm, d: u32, n: u32, off: u32) {
+    if a.arm { return a.i(0xf9400000 | ((off / 8) << 10) | (n << 5) | d) }
+    a.b(0x48 | ((d >> 3) << 2) | (n >> 3))
+    a.b(0x8b)
+    a.b(0x80 | ((d & 7) << 3) | (n & 7))
+    a.out.push_u32_le(off)
+}
+
+fn Machine.write_code(mut m: Machine, at: u64, code: [u8]) needs { Host, CacheLinux, CacheMac } {
+    if std.os.target() is .MacOs {
+        CacheMac.protect(0)
+        let _ = Host.copy_in(at, code, code.len())
+        CacheMac.protect(1)
+        CacheMac.flush(at, code.len())
+    } else {
+        let _ = Host.copy_in(at, code, code.len())
+        CacheLinux.clear(at, at + code.len())
+    }
+}
+
+/// Points the jump at `at` to `to`.
+@overflow(wrap)
+fn Machine.connect(mut m: Machine, at: u64, to: u64) needs { Host, CacheLinux, CacheMac } {
+    let out = std.bytes.Bytes.new()
+    if m.jit.arm { out.push_u32_le(aimed(0x14000000, (at - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else {
+        out.push_byte(0xe9)
+        out.push_u32_le((to - at - 5).to_u32())
+    }
+    m.write_code(at, out)
+}
+
+fn Machine.forget_all(mut m: Machine) needs { std.Unsafe, Host } {
+    m.jit.used = m.jit.first
+    m.jit.blocks.clear()
+    m.jit.source.clear()
+    m.jit.by_pc.clear()
+    m.jit.joins.clear()
+    m.jit.sites.clear()
+    let _ = Host.fill(m.jit.table, 0, TABLE_ENTRIES * 16)
+    poke64(m.jit.faults + 16, 0)
+    m.jit.resets += 1
+}
+
+/// The program says that it wrote instructions. Programs have to, because the console's own
+/// instruction cache would go on with the old ones otherwise.
+pub fn Machine.code_changed(mut m: Machine) needs { std.Unsafe, Host } {
+    if !m.jit.on { return }
+    // What couldn't be translated wasn't kept, so look at it again.
+    for b in m.jit.blocks {
+        for i in 0u32..b.words {
+            if m.mem.word(b.pc + i * 4) != m.jit.source[(b.source + i).to_u64()] { return m.forget_all() }
+        }
+    }
+    let kept: Map<u32, u32> = Map.new()
+    for i in 0..m.jit.blocks.len() { kept.insert(m.jit.blocks[i].pc, i.to_u32() + 1) }
+    m.jit.by_pc = move kept
+}
+
+/// The machine code for `pc`, translated now if need be, or 0.
+@overflow(wrap)
+fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, CacheLinux, CacheMac } {
+    if m.jit.by_pc.get_cloned(pc) is .Some(n) { return if n == 0 { 0 } else { m.jit.blocks[(n - 1).to_u64()].code } }
+    if m.jit.used + 0x10000 > CODE_SIZE || m.jit.sites.len() + 512 > 0x100000 { m.forget_all() }
+    let words: Vec<u32> = []
+    for i in 0u32..130u32 {
+        let at = pc + i * 4
+        if m.mem.at(at) == 0 { break }
+        words.push(m.mem.word(at))
+    }
+    let waits = false
+    for i in 0u32..words.len().to_u32() {
+        if is_branch(words[i.to_u64()]) {
+            waits = m.only_waits(words[i.to_u64()], pc + i * 4)
+            break
+        }
+    }
+    let made = translate(m.jit.arm, words, pc, m.jit.joins.len().to_u32(), m.jit.sites.len().to_u32(), waits)
+    let .Some(t) = made else {
+        m.jit.by_pc.insert(pc, 0)
+        return 0
+    }
+    let at = m.jit.base + m.jit.used
+    for j in t.joins { m.jit.joins.push(Far { at: at + j.at.to_u64(), pc: j.pc }) }
+    let first = m.jit.sites.len()
+    for s in t.sites { m.jit.sites.push(Far { at: at + s.at.to_u64(), pc: s.stub }) }
+    // Jumps out of the block need its place.
+    let code = std.mem.take(mut t.code)
+    for (list, to) in [(t.ends.clone(), m.jit.end), (t.finds.clone(), m.jit.find)] {
+        for from in list {
+            let here = at + from.to_u64()
+            if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(0x14000000, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }
+        }
+    }
+    m.write_code(at, code)
+    // The list for the fault handler: instruction and stub, in the order of their addresses.
+    for i in first..m.jit.sites.len() {
+        let entry = m.jit.faults + FAULT_STACK + i * 16
+        poke64(entry, m.jit.sites[i].at)
+        poke64(entry + 8, at + m.jit.sites[i].pc.to_u64())
+    }
+    poke64(m.jit.faults + 16, m.jit.sites.len())
+    m.jit.used = (m.jit.used + code.len() + 15) & ~15u64
+    let n = m.jit.blocks.len().to_u32()
+    let source = m.jit.source.len().to_u32()
+    for i in 0u32..t.words { m.jit.source.push(words[i.to_u64()]) }
+    m.jit.blocks.push(Block { pc, words: t.words, source, code: at })
+    m.jit.by_pc.insert(pc, n + 1)
+    m.jit.translated += 1
+    at
+}
+
+/// The fast version of `interpret`: runs until `limit`, a little past it at most.
+@overflow(wrap)
+pub fn Machine.run_native(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
+    while m.cpu.cycles < m.limit {
+        let pc = m.cpu.pc
+        let code = if m.cpu.next == pc + 4 { m.code_for(pc) } else { 0 }
+        if code == 0 {
+            m.jit.interpreted += 1
+            m.interpret_one()
+            continue
+        }
+        let entry = m.jit.table + ((pc >> 2) & 0xffff).to_u64() * 16
+        poke64(entry, pc.to_u64())
+        poke64(entry + 8, code)
+        let answer = Code.visit(m.jit.base, mut m.cpu, m.mem.base, (m.limit - m.cpu.cycles).to_i64(), code)
+        m.cpu.cycles = m.limit - m.cpu.left.to_u64()
+        let n = answer >> 8
+        match answer & 0xff {
+            LINK => {
+                let join = m.jit.joins[n]
+                let resets = m.jit.resets
+                let to = m.code_for(join.pc)
+                if to != 0 && resets == m.jit.resets { m.connect(join.at, to) }
+            }
+            SLOW => {
+                // From now on it goes to its stub at once, without a fault.
+                m.jit.slow += 1
+                let site = m.jit.sites[n]
+                let stub = peek64(m.jit.faults + FAULT_STACK + n * 16 + 8)
+                m.connect(site.at, stub)
+                m.interpret_one()
+            }
+            IDLE => {
+                // One whole round without an event in between shows that the next is the same.
+                // A clock that the loop reads would change by itself.
+                if m.jit.idle_at == m.cpu.pc && m.jit.idle_events == m.events && !m.unsteady {
+                    if m.cpu.cycles < m.limit {
+                        m.jit.skipped += m.limit - m.cpu.cycles
+                        m.cpu.cycles = m.limit
+                    }
+                } else {
+                    m.jit.idle_at = m.cpu.pc
+                    m.jit.idle_events = m.events
+                    m.unsteady = false
+                }
+            }
+            INTERPRET => {
+                m.jit.interpreted += 1
+                m.interpret_one()
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- Faults
+
+priv shareable extern service Peek {
+    fn load(mut out: u64, from: u64, len: u64) -> u64 = "memcpy"
+    fn save(to: u64, value: Long, len: u64) -> u64 = "memcpy"
+    fn default(signal: i32, handler: u64) -> u64 = "signal"
+}
+@repr(C) @derive(Copy) priv struct Long { value: u64 }
+
+/// Sends the program counter at `at` from the instruction that faulted to its stub.
+@overflow(wrap)
+priv fn redirect(signal: i32, context: u64, at: u64) needs { Peek } {
+    let faults = context & ~(FAULT_STACK - 1)
+    let magic: u64 = 0
+    let pc: u64 = 0
+    let count: u64 = 0
+    let _ = Peek.load(mut magic, faults, 8)
+    let _ = Peek.load(mut pc, at, 8)
+    if magic == MAGIC {
+        let _ = Peek.load(mut count, faults + 16, 8)
+        let low: u64 = 0
+        let high = count
+        while low < high {
+            let middle = (low + high) / 2
+            let here: u64 = 0
+            let _ = Peek.load(mut here, faults + FAULT_STACK + middle * 16, 8)
+            if here == pc {
+                let stub: Long = Long { value: 0 }
+                let _ = Peek.load(mut stub.value, faults + FAULT_STACK + middle * 16 + 8, 8)
+                let _ = Peek.save(at, stub, 8)
+                return
+            }
+            if here < pc { low = middle + 1 } else { high = middle }
+        }
+    }
+    // Not ours: let it end the program as it would have.
+    let _ = Peek.default(signal, 0)
+}
+
+@c_fn("bcsx2_fault_x64", signal_safe: true)
+@overflow(wrap)
+priv fn on_fault_x64(signal: i32, _info: u64, context: u64) needs { Peek } { redirect(signal, context, context + 168) }
+
+@c_fn("bcsx2_fault_arm64", signal_safe: true)
+@overflow(wrap)
+priv fn on_fault_arm64(signal: i32, _info: u64, context: u64) needs { Peek } {
+    if std.os.target_os() == 1u8 {
+        let machine: u64 = 0
+        let _ = Peek.load(mut machine, context + 48, 8)
+        redirect(signal, context, machine + 272)
+    } else { redirect(signal, context, context + 440) }
+}

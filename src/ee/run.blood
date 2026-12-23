@@ -54,14 +54,17 @@ pub fn Machine.write128(mut m: Machine, a: u32, x: Q) needs { std.Unsafe, Host }
 /// Runs instructions until `limit`.
 @overflow(wrap)
 pub fn Machine.interpret(mut m: Machine) needs { std.Unsafe, Host } {
-    while m.cpu.cycles < m.limit {
-        let pc = m.cpu.pc
-        let op = m.mem.word(pc)
-        m.cpu.pc = m.cpu.next
-        m.cpu.next = m.cpu.pc + 4
-        m.cpu.cycles += 1
-        m.step(op, pc)
-    }
+    while m.cpu.cycles < m.limit { m.interpret_one() }
+}
+@inline
+@overflow(wrap)
+pub fn Machine.interpret_one(mut m: Machine) needs { std.Unsafe, Host } {
+    let pc = m.cpu.pc
+    let op = m.mem.word(pc)
+    m.cpu.pc = m.cpu.next
+    m.cpu.next = m.cpu.pc + 4
+    m.cpu.cycles += 1
+    m.step(op, pc)
 }
 
 /// Branches when `yes`. A likely branch that isn't taken skips the instruction after it.

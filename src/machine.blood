@@ -34,8 +34,13 @@ pub struct Machine {
     pub gs: GsPort = GsPort {}
     pub vu: VuPort = VuPort {}
     pub kernel: Kernel
+    pub jit: Jit
     pub sif: Sif
     pub frames: u64 = 0
+    /// How many events and interrupts there were.
+    pub events: u64 = 0
+    /// Something was read that changes with time alone, such as a timer.
+    pub unsteady: bool = false
     pub stopped: bool = false
     pub exit_code: u32 = 0
     /// What the program used that isn't there yet, and how often. Only names, never its data.
@@ -51,7 +56,7 @@ pub fn Machine.new(mem: Mem) -> Machine {
     let io: Vec<u32> = []
     for _i in 0..16384 { io.push(0) }
     Machine {
-        mem, io: move io, kernel: Kernel.new(), sif: Sif { waiting: [], open: [] },
+        mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif { waiting: [], open: [] },
         missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
     }
 }
@@ -106,7 +111,7 @@ fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
 
 /// Runs until the program ends or `cycles` have passed.
 @overflow(wrap)
-pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host } {
+pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
     let end = m.cpu.cycles + cycles
     if !m.planned(.VblankOn) { m.plan(.VblankOn, SHOWN) }
     while !m.stopped && m.cpu.cycles < end {
@@ -116,6 +121,7 @@ pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host } {
                 if at <= m.cpu.cycles {
                     m.queue.due[e.slot()] = NEVER
                     m.queue.settle()
+                    m.events += 1
                     m.happen(e)
                 }
             }
@@ -128,7 +134,7 @@ pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host } {
             continue
         }
         m.limit = until
-        m.interpret()
+        if m.jit.on { m.run_native() } else { m.interpret() }
     }
 }
 

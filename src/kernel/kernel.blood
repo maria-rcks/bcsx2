@@ -130,6 +130,7 @@ fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.perf = m.cpu.perf
     saved.perf_since = m.cpu.perf_since
     saved.tlb = m.cpu.tlb
+    saved.table = m.cpu.table
     m.cpu = move saved
 }
 
@@ -419,6 +420,7 @@ fn Machine.run_calls(mut m: Machine, move calls: Vec<Call>) {
     if calls.is_empty() { return m.look() }
     calls.reverse()
     if m.trace { m.note("interrupt, first handler ${hex(calls[calls.len() - 1].entry)}") }
+    m.events += 1
     m.kernel.calls = move calls
     m.kernel.before = m.cpu.clone()
     m.kernel.in_handler = true
@@ -657,7 +659,12 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         0x5d => m.switch_handlers(false, a0, false)
         0x5e => m.switch_handlers(true, a0, true)
         0x5f => m.switch_handlers(true, a0, false)
-        0x61 | 0x62 | 0x64 | 0x68 | 0x66 | 0x6a => m.answer(0)
+        0x61 | 0x62 | 0x66 | 0x6a => m.answer(0)
+        0x64 | 0x68 => {
+            // 0 writes back and 1 forgets data. The others are about instructions.
+            if a0 > 1 { m.code_changed() }
+            m.answer(0)
+        }
         0x63 | 0x67 => m.answer(sx(m.cpu.cop0[(a0 & 31).to_u64()]))
         0x70 => m.answer(m.gs.imr)
         0x71 => {

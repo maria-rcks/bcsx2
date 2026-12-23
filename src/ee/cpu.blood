@@ -22,6 +22,9 @@ pub struct Cpu {
     pub perf_since: u64 = 0
     /// The address map as the program set it: page mask, high, even and odd half of each entry.
     pub tlb: [u32; 192] = [0; 192]
+    /// For translated code: the cycles left when it came back, and where it looks up addresses.
+    pub left: i64 = 0
+    pub table: u64 = 0
 }
 
 @inline pub fn Cpu.r(c: Cpu, i: u32) -> u64 { c.gpr[((i & 31) * 2).to_u64()] }
