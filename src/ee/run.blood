@@ -71,6 +71,14 @@ pub fn Cpu.branch(mut c: Cpu, op: u32, pc: u32, yes: bool, likely: bool) {
     if yes { c.next = pc + 4 + (sx16(op.to_u16()) << 2) } else if likely { c.jump(pc + 8) }
 }
 
+/// A trap ends a program: compilers write one behind each division, for a divisor of zero.
+fn Machine.trap_if(mut m: Machine, yes: bool) {
+    if !yes { return }
+    m.miss("ee.trap taken")
+    m.stopped = true
+    m.look()
+}
+
 fn Machine.unknown(mut m: Machine, op: u32, pc: u32) {
     let _ = op
     m.miss("ee.instruction ${hex(op & 0xfc00003f)}")
@@ -233,7 +241,12 @@ fn Machine.special(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } 
         0x2b => m.cpu.set(rd, if s < t { 1 } else { 0 })
         0x2c | 0x2d => m.cpu.set(rd, s + t)
         0x2e | 0x2f => m.cpu.set(rd, s - t)
-        0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x36 => m.miss("ee.trap")
+        0x30 => m.trap_if(s.to_i64() >= t.to_i64())
+        0x31 => m.trap_if(s >= t)
+        0x32 => m.trap_if(s.to_i64() < t.to_i64())
+        0x33 => m.trap_if(s < t)
+        0x34 => m.trap_if(s == t)
+        0x36 => m.trap_if(s != t)
         0x38 => m.cpu.set(rd, t << sa.to_u64())
         0x3a => m.cpu.set(rd, t >> sa.to_u64())
         0x3b => m.cpu.set(rd, (t.to_i64() >> sa.to_i64()).to_u64())
@@ -248,7 +261,14 @@ fn Machine.special(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } 
 fn Machine.regimm(mut m: Machine, op: u32, pc: u32) {
     let s = m.cpu.r((op >> 21) & 31)
     let which = (op >> 16) & 31
+    let imm = sx(sx16(op.to_u16()))
     match which {
+        0x08 => m.trap_if(s.to_i64() >= imm.to_i64())
+        0x09 => m.trap_if(s >= imm)
+        0x0a => m.trap_if(s.to_i64() < imm.to_i64())
+        0x0b => m.trap_if(s < imm)
+        0x0c => m.trap_if(s == imm)
+        0x0e => m.trap_if(s != imm)
         0x18 => m.cpu.sa = (s.to_u32() ^ op) & 15
         0x19 => m.cpu.sa = ((s.to_u32() ^ op) & 7) * 2
         0x00 | 0x01 | 0x02 | 0x03 | 0x10 | 0x11 | 0x12 | 0x13 => {
@@ -309,7 +329,7 @@ fn Machine.cop0(mut m: Machine, op: u32, pc: u32) {
                 }
                 m.look()
             }
-            0x01 | 0x02 | 0x06 | 0x08 => m.miss("ee.tlb")
+            0x01 | 0x02 | 0x06 | 0x08 => if m.cpu.tlb_step(op & 63) { m.miss("ee.tlb.map ${hex(m.cpu.cop0[10])} to ${hex(m.cpu.cop0[2])}") }
             _ => m.unknown(op, pc)
         }
     }

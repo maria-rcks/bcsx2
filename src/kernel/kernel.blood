@@ -129,6 +129,7 @@ fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.cop0 = m.cpu.cop0
     saved.perf = m.cpu.perf
     saved.perf_since = m.cpu.perf_since
+    saved.tlb = m.cpu.tlb
     m.cpu = move saved
 }
 
@@ -399,7 +400,7 @@ pub fn Machine.interrupts(mut m: Machine) {
     // Between a branch and the instruction after it, wait one more.
     if !idle && m.cpu.next != m.cpu.pc + 4 { return }
     let intc = m.intc_stat & m.intc_mask
-    let dma = m.dmac.stat & (m.dmac.stat >> 16) & 0x3ff
+    let dma = m.dmac.stat & (m.dmac.stat >> 16) & 0x63ff
     if intc == 0 && dma == 0 { return }
     let calls: Vec<Call> = []
     if intc != 0 {
