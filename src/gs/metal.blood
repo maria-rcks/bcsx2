@@ -128,6 +128,7 @@ pub struct Gpu {
     planes: Obj = NOTHING
     pub scale: u32 = 1
     copy: Obj = NOTHING
+    inside: Obj = NOTHING
     /// The pipelines that can draw anything, and triangles in any state.
     any: Obj = NOTHING
     any_triangles: Obj = NOTHING
@@ -180,8 +181,55 @@ fn pipeline_from(device: Obj, recipe: Obj, memory: u64) -> Option<Obj> needs { s
 }
 
 /// Builds pipelines, in a thread of its own. Metal's device and library may be used by many.
-@derive(Copy) pub struct Builder { device: Obj, library: Obj, archive: Obj }
-fn Gpu.builder(c: Gpu) -> Builder { Builder { device: c.device, library: c.library, archive: NOTHING } }
+@derive(Copy) pub struct Builder { device: Obj, library: Obj, archive: Obj, vram: Obj }
+fn Gpu.builder(c: Gpu) -> Builder { Builder { device: c.device, library: c.library, archive: NOTHING, vram: c.vram } }
+
+/// Builds what drawing with `scale` needs besides the pipelines for states: a kit. False when it can't be had.
+fn Builder.kit(b: Builder, memory: u64, scale: u32) -> bool needs { std.Unsafe, Host, Metal } { b.kit_with(memory, memory + B_WORDS, scale) }
+fn Builder.kit_with(b: Builder, memory: u64, words: u64, scale: u32) -> bool needs { std.Unsafe, Host, Metal } {
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        // The scale is part of every pipeline.
+        let key = (scale - 1).to_u64() << 60
+        let at = kit_at(memory, scale) + 8
+        for (v, f) in [(c"whole_v", c"load_f"), (c"whole_v", c"store_f"), (c"prim_v", c"prim_f"), (c"tri_v", c"prim_f")] {
+            let .Some(p) = pipeline_from(b.device, recipe_with(b.library, words, key, v, f), memory) else { return false }
+            poke64(at, p.raw)
+            at += 8
+        }
+        for f in [c"load_k", c"picture_k", c"spread_k", c"copy_k"] {
+            let .Some(p) = kernel(b.device, b.library, f, key, words, memory) else { return false }
+            poke64(at, p.raw)
+            at += 8
+        }
+        let planes = b.vram
+        if scale > 1 {
+            let more = (scale * scale - 1).to_u64() * 0x400000
+            let room = Host.map(0, more, 3, 0x1002, -1, 0)
+            if room == std.u64.MAX { return false }
+            let .Some(made) = Metal.buffer(b.device, room, more, 0, 0) else { return false }
+            planes = made
+        }
+        poke64(at, planes.raw)
+        return true
+    }
+    false
+}
+/// Draws with a kit that is ready.
+fn Gpu.use_kit(mut c: Gpu, memory: u64, scale: u32) needs { std.Unsafe, Metal } {
+    let at = kit_at(memory, scale) + 8
+    c.scale = scale
+    c.load = Obj { raw: peek64(at) }
+    c.store = Obj { raw: peek64(at + 8) }
+    c.any = Obj { raw: peek64(at + 16) }
+    c.any_triangles = Obj { raw: peek64(at + 24) }
+    c.fill = Obj { raw: peek64(at + 32) }
+    c.screen = Obj { raw: peek64(at + 40) }
+    c.copy = Obj { raw: peek64(at + 48) }
+    c.inside = Obj { raw: peek64(at + 56) }
+    c.planes = Obj { raw: peek64(at + 64) }
+}
 
 /// Begins with the archive at `path`, or with a new one if there is none or the path is empty.
 fn Builder.open(mut b: Builder, path: str) needs { std.Unsafe, Metal } {
@@ -276,9 +324,9 @@ fn recipe_with(library: Obj, words: u64, key: u64, vertex: std.ffi.CStr, fragmen
     NOTHING
 }
 
-fn kernel(device: Obj, library: Obj, name: std.ffi.CStr, key: u64, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
+fn kernel(device: Obj, library: Obj, name: std.ffi.CStr, key: u64, words: u64, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
-        let .Some(f) = function_with(library, memory + WORDS_AT, key, name) else { return .None }
+        let .Some(f) = function_with(library, words, key, name) else { return .None }
         let error: u64 = 0
         let made = Metal.kernel(device, f, mut error)
         if made is .None { say(memory, error) }
@@ -313,8 +361,6 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Host, Metal 
         let error: u64 = 0
         let library = NOTHING
         c.scale = peek32(memory + SCALE_AT)
-        // The scale is part of every pipeline.
-        let plain_key = (c.scale - 1).to_u64() << 60
         provide { std.mem.Arena } {
             let source = try { std.ffi.CStr.from_str(SHADER)? } catch { _ => return c }
             let .Some(built) = Metal.library(device, Metal.string(Metal.string_class(), source), options, mut error) else {
@@ -322,39 +368,22 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Host, Metal 
                 return c
             }
             library = built
-            let .Some(load) = pipeline_from(device, recipe_with(library, memory + WORDS_AT, plain_key, c"whole_v", c"load_f"), memory) else { return c }
-            let .Some(store) = pipeline_from(device, recipe_with(library, memory + WORDS_AT, plain_key, c"whole_v", c"store_f"), memory) else { return c }
-            let .Some(fill) = kernel(device, library, c"load_k", plain_key, memory) else { return c }
-            let .Some(screen) = kernel(device, library, c"picture_k", plain_key, memory) else { return c }
-            let .Some(copy) = kernel(device, library, c"spread_k", plain_key, memory) else { return c }
-            c.copy = copy
-            c.screen = screen
-            c.fill = fill
             let .Some(flat) = pipeline(device, library, c"prim_v", c"flat_f", memory) else { return c }
             c.flat = flat
-            c.load = load
-            c.store = store
         }
         let .Some(shared) = Metal.buffer(device, vram, 0x400000, 0, 0) else { return c }
         let .Some(numbers) = Metal.buffer(device, memory, CARD_MEMORY, 0, 0) else { return c }
         c.device = device
         c.library = library
         // Without the pipelines that can draw anything, there is no card.
-        let .Some(any) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, plain_key, 0), memory) else { return c }
-        let .Some(any_triangles) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, plain_key, 2), memory) else { return c }
-        c.any = any
-        c.any_triangles = any_triangles
+        // Without what can draw anything, there is no card.
+        let first = Builder { device, library, archive: NOTHING, vram: shared }
+        if !first.kit_with(memory, memory + WORDS_AT, c.scale) { return c }
+        show(kit_at(memory, c.scale), 2)
+        c.use_kit(memory, c.scale)
         c.queue = Metal.queue(device)
         if peek32(memory + NOTING_AT) != 0 { c.watch() }
         c.vram = shared
-        c.planes = shared
-        if c.scale > 1 {
-            let more = (c.scale * c.scale - 1).to_u64() * 0x400000
-            let at = Host.map(0, more, 3, 0x1002, -1, 0)
-            if at == std.u64.MAX { return c }
-            let .Some(planes) = Metal.buffer(device, at, more, 0, 0) else { return c }
-            c.planes = planes
-        }
         c.memory = numbers
         c.memory_at = memory
         c.there = true
@@ -501,19 +530,38 @@ fn Gpu.tell(c: Gpu, memory: u64) needs { std.Unsafe, Metal } {
         }
     }
 }
-/// Writes `n` pixels of an upload. `what` and `data` are places in the card's memory.
-fn Gpu.upload(mut c: Gpu, what: u64, data: u64, places: u64, n: u64) needs { std.Unsafe, Metal } {
+/// Writes `n` pixels of an upload, into all planes or only the console's. `what` and `data` are places in
+/// the card's memory.
+fn Gpu.upload(mut c: Gpu, what: u64, data: u64, places: u64, n: u64, all: bool) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         let pool = Metal.pool_push()
         defer Metal.pool_pop(pool)
         c.count.uploads += 1
-        // Each plane gets the same.
-        for k in 0u64..(c.scale * c.scale).to_u64() { c.compute(c.fill, if k == 0 { c.vram } else { c.planes }, if k == 0 { 0 } else { (k - 1) * 0x400000 }, what, data, places, n, if k == 0 { c.note(c.memory_at, 1, n.to_u32()) } else { .None }) }
+        for k in 0u64..(if all { c.scale * c.scale } else { 1 }).to_u64() { c.compute(c.fill, if k == 0 { c.vram } else { c.planes }, if k == 0 { 0 } else { (k - 1) * 0x400000 }, what, data, places, n, if k == 0 { c.note(c.memory_at, 1, n.to_u32()) } else { .None }) }
     }
 }
 /// Turns graphics memory into the picture for the screen, `n` pixels, at place `to` of the card's memory.
 fn Gpu.picture(mut c: Gpu, what: u64, to: u64, places: u64, n: u64) needs { std.Unsafe, Metal } { c.compute(c.screen, c.vram, 0, what, to, places, n, .None) }
-/// Copies pages into all other planes, `words` in a row for each. `what` says which.
+/// Copies `n` pixels inside graphics memory: 0 in the console's plane, 1 from there into all, 2 in each.
+fn Gpu.copy_inside(mut c: Gpu, what: u64, places: u64, n: u64, how: u32) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        for k in 0u64..(if how == 0 { 1 } else { c.scale * c.scale }).to_u64() {
+            if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
+            let e = Metal.compute(c.commands)
+            Metal.use_kernel(e, c.inside)
+            let own = if k == 0 { 0 } else { (k - 1) * 0x400000 }
+            Metal.compute_buffer(e, if k == 0 { c.vram } else { c.planes }, own, 0)
+            Metal.compute_buffer(e, c.memory, what, 1)
+            if how == 2 && k > 0 { Metal.compute_buffer(e, c.planes, own, 2) } else { Metal.compute_buffer(e, c.vram, 0, 2) }
+            Metal.compute_buffer(e, c.memory, places, 4)
+            Metal.dispatch(e, Extent { w: n, h: 1, d: 1 }, Extent { w: 256, h: 1, d: 1 })
+            Metal.end(e)
+        }
+    }
+}
+/// Copies blocks into all other planes, `words` in a row for each. `what` says which.
 fn Gpu.spread(mut c: Gpu, what: u64, words: u64) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         if c.scale < 2 { return }

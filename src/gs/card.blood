@@ -15,6 +15,8 @@ const EDGE: u32 = 3 + 8
 const STATES_HERE: u32 = 2048
 const PASS: u64 = 256
 const PASSES: u32 = 1024
+/// So many are left when a new arena begins: a pass and all that has to be filled in before it.
+const SPARE: u32 = 96
 /// Numbers for the card lie in one of three arenas, so that one can be filled while others are drawn.
 pub const ARENAS: u32 = 3
 const ARENA: u64 = 0x1800000
@@ -25,9 +27,16 @@ const DATA_AT: u64 = 0x1000000
 const DATA_SIZE: u64 = 0x800000
 const WHERE_AT: u64 = ARENA * 3
 /// Behind the tables for places: whether to note times, a few words for Metal, and what each pass cost.
-/// For a higher resolution: a byte for each block of graphics memory, 1 when it was drawn into since
-/// its last upload, so that the planes differ there.
+/// For a higher resolution: a byte for each block of graphics memory. ALL_SAME when all planes hold the
+/// same, ALL_OWN when it was drawn into, so that each holds something else, and ONE_ONLY when only the
+/// console's plane is up to date, because something was uploaded that nothing needed elsewhere yet.
+const ALL_SAME: u32 = 0
+const ALL_OWN: u32 = 1
+const ONE_ONLY: u32 = 2
 const DRAWN_AT: u64 = WHERE_AT + 0x28000
+/// For each scale: 0 nobody asked, 1 being built, 2 ready, 3 can't be had. Then the objects of Metal.
+const KITS_AT: u64 = WHERE_AT + 0x30000
+@inline fn kit_at(memory: u64, scale: u32) -> u64 { memory + KITS_AT + (scale - 1).to_u64() * 128 }
 const NOTING_AT: u64 = WHERE_AT + 0x1400
 /// How many pixels stand for one of the console's in each direction (docs/resolution.md).
 const SCALE_AT: u64 = WHERE_AT + 0x1404
@@ -43,8 +52,12 @@ const PAGE: u64 = 0xc00000
 pub const CARD_MEMORY: u64 = PAGES_AT + PAGE * 3
 /// An order that isn't a primitive: a picture for the screen.
 const SHOW: u32 = 7
-/// Another: the processor changed some pages, which all planes have to get.
+/// Another: the processor changed some pages.
 const SPREAD: u32 = 8
+/// Another: a copy inside graphics memory.
+const COPY_INSIDE: u32 = 9
+/// Another: from now on with another scale.
+const RESCALE: u32 = 10
 
 // In the team's memory: a wish to have everything drawn, its answer, and whether there is a card.
 const WISH: u64 = 512
@@ -89,8 +102,9 @@ struct Collected {
     again: bool = true
 }
 /// `n` pixels of an upload, from number `first` on. Their data is at `data` in the card's memory.
-@derive(Copy, Eq) struct Waiting { psm: u32, base: u32, bw: u32, x: u32, y: u32, w: u32, h: u32, first: u64, n: u64, data: u64 }
-fn Waiting.place(i: Waiting) -> Waiting { Waiting { first: 0, n: 0, data: 0, ..i } }
+/// `all`: it has to go into all planes.
+@derive(Copy, Eq) struct Waiting { all: bool = false, psm: u32, base: u32, bw: u32, x: u32, y: u32, w: u32, h: u32, first: u64, n: u64, data: u64 }
+fn Waiting.place(i: Waiting) -> Waiting { Waiting { all: false, first: 0, n: 0, data: 0, ..i } }
 fn Waiting.whole(i: Waiting) -> bool { i.first == 0 && i.n == i.w.to_u64() * i.h.to_u64() }
 fn Waiting.blocks(i: Waiting) -> (u32, u32) { layout(i.psm).blocks(i.base, i.bw, i.x + i.w, i.y + i.h) }
 /// The pages that it reaches.
@@ -150,6 +164,31 @@ pub fn GsPort.hire_card(mut g: GsPort, team: u64, memory: u64) needs { std.Unsaf
 }
 /// Before the card is opened: how many pixels stand for one of the console's in each direction, 1 to 3.
 pub fn card_scale(memory: u64, scale: u32) needs { std.Unsafe } { poke32(memory + SCALE_AT, scale) }
+/// Asks for everything that drawing with `scale` needs, without waiting: 1 while it is being built, 2 when
+/// `rescale` may be called, 3 when it can't be had.
+pub fn card_kit(memory: u64, scale: u32) -> u32 needs { std.Unsafe, Host } {
+    let at = kit_at(memory, scale)
+    if seen(at) == 0 {
+        show(at, 1)
+        builder_wake(memory)
+    }
+    seen(at)
+}
+/// Draws with another scale from now on. Between two pictures nothing is lost.
+@overflow(wrap)
+pub fn GsPort.rescale(mut g: GsPort, memory: u64, scale: u32) needs { std.Unsafe, Host } {
+    if !g.card || g.scale == scale { return }
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+    poke32(at, RESCALE)
+    poke32(at + 16, scale)
+    g.sent += 1
+    g.any_busy = true
+    g.scale = scale
+    g.any_touched = false
+    g.touched = [false; 512]
+    poke32(memory + SCALE_AT, scale)
+}
 /// Notes that the processor changed these pages.
 fn GsPort.touch(mut g: GsPort, p: (u32, u32)) {
     if g.scale < 2 || !g.card { return }
@@ -157,7 +196,7 @@ fn GsPort.touch(mut g: GsPort, p: (u32, u32)) {
     for i in p.0..last { g.touched[(i & 511).to_u64()] = true }
     g.any_touched = true
 }
-/// Asks the card to copy the changed pages into the other planes, before anything that may need them.
+/// Tells the card which pages changed, before anything that may need them.
 @overflow(wrap)
 fn GsPort.spread(mut g: GsPort) needs { std.Unsafe, Host } {
     if !g.any_touched { return }
@@ -186,7 +225,9 @@ fn GsPort.wait_for_card(mut g: GsPort) needs { std.Unsafe, Host } {
     let n = peek32(g.team + WISH).wrapping_add(1)
     show(g.team + WISH, n)
     team_wake(g.team)
+    let begun = std.perf.now_ns()
     while seen(g.team + GRANTED) != n {}
+    g.waited += std.perf.now_ns() - begun
 }
 
 /// The card worker. `memory` is CARD_MEMORY large. Pipelines are kept in `folder`, unless that is empty.
@@ -248,9 +289,17 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                     first: peek64(at + 24), n: peek64(at + 32), data: 0
                 }
                 c.receive(mut card, memory, i, peek64(at + 16), (i.n * l.bits.to_u64() + 7) / 8)
+            } else if peek32(at) == RESCALE {
+                c.end_pass(mut card, memory)
+                card.use_kit(memory, peek32(at + 16))
+                // Only the console's own plane goes on.
+                mark_blocks(memory, (0, 16384), ONE_ONLY)
+                builds_common(memory, card.scale)
+                c.again = true
             } else if peek32(at) == SHOW {
                 c.end_pass(mut card, memory)
-                if c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
+                if card.scale > 1 { for k in 0u64..2u64 { c.fill_in(mut card, memory, (peek32(at + 32 + k * 8), peek32(at + 36 + k * 8))) } }
+                if c.passes + SPARE > PASSES { c.next_arena(mut card, memory) }
                 let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
                 let w = peek32(at + 24)
                 let h = peek32(at + 28)
@@ -266,16 +315,11 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 card.wait_for_picture()
                 card.pictured = card.count.commits
             } else if peek32(at) == SPREAD {
-                c.end_pass(mut card, memory)
-                if c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
-                let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
-                let words = peek32(at + 20) * 2048
-                let p = Pen { at: memory + what }
-                for x in [peek32(at + 16) * 2048, words, 0, 0] { p.u(x) }
-                card.spread(what, words.to_u64())
-                mark_blocks(memory, (peek32(at + 16) * 32, (peek32(at + 16) + peek32(at + 20)) * 32), 0)
-                c.passes += 1
+                // Nothing on its way uses these pages, or the processor would have waited.
+                mark_blocks(memory, (peek32(at + 16) * 32, (peek32(at + 16) + peek32(at + 20)) * 32), ONE_ONLY)
                 c.again = true
+            } else if peek32(at) == COPY_INSIDE {
+                c.copy_inside(mut card, memory, std.ffi.Ptr.from_raw<Inside>(at + 16).read())
             } else if peek32(at) < UPLOAD {
                 let j = std.ffi.Ptr.from_raw<Order>(at + 16).read()
                 let again = team + STATES + peek32(team + CARD + 8).to_u64() * STATE + 1024
@@ -513,7 +557,7 @@ fn Collected.next_arena(mut c: Collected, mut card: Gpu, memory: u64) needs { st
 /// Writes a state for the next primitives.
 @overflow(wrap)
 fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal: u64) needs { std.Unsafe, Host, Metal } {
-    if c.states == STATES_HERE || c.passes.to_u64() + c.images.len() + 2 > PASSES { c.next_arena(mut card, memory) }
+    if c.states == STATES_HERE || c.passes.to_u64() + c.images.len() + SPARE.to_u64() > PASSES { c.next_arena(mut card, memory) }
     let d = known.draw
     if c.open && !c.goes_on(d) { c.end_pass(mut card, memory) }
     let deep = d.z_write || d.z_test != 1
@@ -525,6 +569,12 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
             c.end_pass(mut card, memory)
             break
         } }
+    }
+    let drawn = card.scale > 1 && (d.mode & TEXTURED) != 0 && d.tex.has(memory, ALL_OWN)
+    if drawn && d.tex.has(memory, ONE_ONLY) {
+        // A part was drawn and another uploaded since. All planes need both.
+        c.end_pass(mut card, memory)
+        for k in 0u32..d.tex.sizes() { c.fill_in(mut card, memory, d.tex.blocks(k)) }
     }
     let from = if (d.mode & TEXTURED) != 0 { c.texture_from(d.tex) } else { (0u64, 0u32, 0u32) }
     if from.1 == ELSEWHERE {
@@ -539,7 +589,6 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
         c.height = d.reach.to_u32() + 1
     }
     let arena = memory + c.arena.to_u64() * ARENA
-    let drawn = card.scale > 1 && (d.mode & TEXTURED) != 0 && d.tex.was_drawn(memory)
     write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, drawn, from.0, from.1, from.2)
     c.states += 1
     c.again = false
@@ -591,24 +640,27 @@ fn Collected.texture_from(c: Collected, t: Texture) -> (u64, u32, u32) {
 /// the pass ends.
 @overflow(wrap)
 fn Collected.receive(mut c: Collected, mut card: Gpu, memory: u64, i: Waiting, from: u64, size: u64) needs { std.Unsafe, Host, Metal } {
-    if c.data + size + 256 > DATA_SIZE || c.passes.to_u64() + c.images.len() + 2 > PASSES { c.next_arena(mut card, memory) }
+    if c.data + size + 256 > DATA_SIZE || c.passes.to_u64() + c.images.len() + SPARE.to_u64() > PASSES { c.next_arena(mut card, memory) }
     if c.open {
         let o = c.draw
         if !apart(i.pages(), o.fb.pages(o.fb_base, o.bw, c.height - 1)) || (c.deep && !apart(i.pages(), o.zb.pages(o.z_base, o.bw, c.height - 1))) { c.end_pass(mut card, memory) }
     }
+    let i = i
+    if card.scale > 1 { i.all = i.settle_marks(memory) }
     let arena = c.arena.to_u64() * ARENA + DATA_AT
     let bits = layout(i.psm).bits.to_u64()
     let last = c.images.len()
     // The next part of the same upload lies right behind the one before.
     if last > 0 && c.images[last - 1].place() == i.place() && c.images[last - 1].first + c.images[last - 1].n == i.first &&
         c.images[last - 1].data + c.images[last - 1].n * bits / 8 == arena + c.data {
-        c.images[last - 1].n = c.images[last - 1].n + i.n
+        let both = Waiting { n: c.images[last - 1].n + i.n, all: c.images[last - 1].all || i.all, ..c.images[last - 1] }
+        // Now that it is complete, it can be judged as one.
+        if card.scale > 1 && both.whole() { both.all = both.settle_marks(memory) }
+        c.images[last - 1] = both
     } else {
         c.data = (c.data + 255) & ~255u64
         c.images.push(Waiting { data: arena + c.data, ..i })
     }
-    // All of it is there with its last part.
-    if card.scale > 1 && i.first + i.n == i.w.to_u64() * i.h.to_u64() { i.mark_uploaded(memory) }
     let _ = Host.copy(memory + arena + c.data, from, size)
     c.data += size
     c.again = true
@@ -628,7 +680,7 @@ fn Collected.write_images(mut c: Collected, mut card: Gpu, memory: u64) needs { 
         write_layout(memory + what, layout(i.psm))
         let p = Pen { at: memory + what + 32 }
         for x in [i.base, i.bw, i.x, i.y, i.w, i.first.to_u32()] { p.u(x) }
-        card.upload(what, i.data, WHERE_AT, i.n)
+        card.upload(what, i.data, WHERE_AT, i.n, i.all)
         c.passes += 1
     }
     c.images.clear()
@@ -652,13 +704,20 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
     if n == 0 { return }
     let arena = c.arena.to_u64() * ARENA
     let at = arena + PASSES_AT + c.passes.to_u64() * PASS
-    write_layout(memory + at, c.draw.fb)
-    write_layout(memory + at + 32, c.draw.zb)
     let w = c.draw.bw * 64
     if card.scale > 1 {
-        mark_blocks(memory, rows_of(c.draw.fb, c.draw.fb_base, c.draw.bw, c.top, c.bottom), 1)
-        if c.deep { mark_blocks(memory, rows_of(c.draw.zb, c.draw.z_base, c.draw.bw, c.top, c.bottom), 1) }
+        let f = rows_of(c.draw.fb, c.draw.fb_base, c.draw.bw, c.top, c.bottom)
+        c.fill_in(mut card, memory, f)
+        mark_blocks(memory, f, ALL_OWN)
+        if c.deep {
+            let z = rows_of(c.draw.zb, c.draw.z_base, c.draw.bw, c.top, c.bottom)
+            c.fill_in(mut card, memory, z)
+            mark_blocks(memory, z, ALL_OWN)
+        }
+        at = arena + PASSES_AT + c.passes.to_u64() * PASS
     }
+    write_layout(memory + at, c.draw.fb)
+    write_layout(memory + at + 32, c.draw.zb)
     let i: u64 = 64
     for x in [c.draw.fb_base, c.draw.bw, c.draw.z_base, if c.deep { 1 } else { 0 }, w, c.height, card.scale] {
         poke32(memory + at + i, x)
@@ -678,10 +737,41 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
     c.new_ones += if n >= 4096 { 4 } else { 1 }
 }
 
-/// Marks blocks as drawn (1) or uploaded (0).
-fn mark_blocks(memory: u64, p: (u32, u32), as_what: i32) needs { std.Unsafe, Host } {
+/// Marks blocks as ALL_SAME, ALL_OWN or ONE_ONLY.
+fn mark_blocks(memory: u64, p: (u32, u32), as_what: u32) needs { std.Unsafe, Host } {
     let last = if p.1 > 16384 { 16384 } else { p.1 }
-    if last > p.0 { let _ = Host.fill(memory + DRAWN_AT + p.0.to_u64(), as_what, (last - p.0).to_u64()) }
+    if last > p.0 { let _ = Host.fill(memory + DRAWN_AT + p.0.to_u64(), as_what.to_i32(), (last - p.0).to_u64()) }
+}
+@inline fn mark_of(memory: u64, block: u32) -> u32 needs { std.Unsafe } { peek8(memory + DRAWN_AT + (block & 16383).to_u64()).to_u32() }
+/// Brings all planes up to date where only the console's is. Works between passes. 1920 blocks fit into
+/// the numbers for one step, so it never takes more than nine.
+@overflow(wrap)
+fn Collected.fill_in(mut c: Collected, mut card: Gpu, memory: u64, p: (u32, u32)) needs { std.Unsafe, Host, Metal } {
+    let last = if p.1 > 16384 { 16384 } else { p.1 }
+    let from = p.0
+    while from < last {
+        if mark_of(memory, from) != ONE_ONLY {
+            from += 1
+            continue
+        }
+        let to = if last - from > 1920 { from + 1920 } else { last }
+        let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
+        let _ = Host.fill(memory + what, 0, 256)
+        let end = from
+        for i in from..to {
+            if mark_of(memory, i) != ONE_ONLY { continue }
+            let bit = memory + what + 16 + ((i - from) >> 5).to_u64() * 4
+            poke32(bit, peek32(bit) | (1u32 << ((i - from) & 31)))
+            poke8(memory + DRAWN_AT + i.to_u64(), 0)
+            end = i + 1
+        }
+        let words = (end - from) * 64
+        poke32(memory + what, from * 64)
+        poke32(memory + what + 4, words)
+        card.spread(what, words.to_u64())
+        c.passes += 1
+        from = to
+    }
 }
 /// The blocks of the pages that rows `top` to `bottom` of a buffer lie in.
 @overflow(wrap)
@@ -689,34 +779,116 @@ fn rows_of(l: Layout, base: u32, bw: u32, top: i32, bottom: i32) -> (u32, u32) {
     let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
     ((base >> 5) * 32 + (top.to_u32() >> l.high) * across * 32, l.pages(base, bw, bottom.to_u32()).1 * 32)
 }
-/// Whether any of it was drawn.
-fn Texture.was_drawn(t: Texture, memory: u64) -> bool needs { std.Unsafe } {
+/// Whether any of its blocks has this mark.
+fn Texture.has(t: Texture, memory: u64, mark: u32) -> bool needs { std.Unsafe } {
     for k in 0u32..t.sizes() {
         let p = t.blocks(k)
         let last = if p.1 > 16384 { 16384 } else { p.1 }
-        for i in p.0..last { if peek8(memory + DRAWN_AT + i.to_u64()) != 0 { return true } }
+        for i in p.0..last { if mark_of(memory, i) == mark { return true } }
     }
     false
 }
-/// The blocks that an upload replaces completely are the same in all planes again.
+/// Marks the blocks that an upload changes, and says whether it has to go into all planes: only when
+/// it changes a part of a block that was drawn, since the rest of that differs from plane to plane.
+/// Of an upload in several parts, drawn blocks keep their marks until all of it is there.
 @overflow(wrap)
-fn Waiting.mark_uploaded(i: Waiting, memory: u64) needs { std.Unsafe } {
+fn Waiting.settle_marks(i: Waiting, memory: u64) -> bool needs { std.Unsafe } {
     let l = layout(i.psm)
-    // Of 24 bits, and of those in the upper byte, the rest of each word stays.
-    if (l.units == 20 && l.bits != 32) || i.bw == 0 { return }
     // A block's size: 8 by 8 pixels of 32 bits, 16 by 8 of 16, 16 by 16 of 8 and 32 by 16 of 4.
     let wide: u32 = if l.units == 20 { 8 } else if l.units == 23 { 32 } else { 16 }
     let high: u32 = if l.units < 22 { 8 } else { 16 }
-    let y = (i.y + high - 1) / high * high
-    while y + high <= i.y + i.h {
-        let x = (i.x + wide - 1) / wide * wide
-        let row = l.row(i.base, i.bw, y & 2047)
-        while x + wide <= i.x + i.w {
-            poke8(memory + DRAWN_AT + (l.at(row, x & 2047) >> (l.units - 14)).to_u64(), 0)
-            x += wide
+    // Of 24 bits, and of those in the upper byte, the rest of each word stays.
+    let words = l.units != 20 || l.bits == 32
+    let all = false
+    // First whether there is a drawn block that keeps a part, then the marks.
+    for change in [false, true] {
+        let y = i.y / high * high
+        while y < i.y + i.h {
+            let x = i.x / wide * wide
+            let row = l.row(i.base, i.bw, y & 2047)
+            while x < i.x + i.w {
+                let block = (l.at(row, x & 2047) >> (l.units - 14)) & 16383
+                let old = mark_of(memory, block)
+                let whole = words && x >= i.x && y >= i.y && x + wide <= i.x + i.w && y + high <= i.y + i.h
+                if !change {
+                    if old == ALL_OWN && !(whole && i.whole()) { all = true }
+                } else if all {
+                    // Every plane got it. Where that was all of a block, they are the same.
+                    if whole && i.whole() { poke8(memory + DRAWN_AT + block.to_u64(), 0) }
+                } else { poke8(memory + DRAWN_AT + block.to_u64(), 2) }
+                x += wide
+            }
+            y += high
         }
-        y += high
     }
+    all
+}
+
+/// A copy inside graphics memory: from where, to where, and its size.
+@derive(Copy) struct Inside { psm: u32, base: u32, bw: u32, x: u32, y: u32, to: Waiting }
+/// Gives a copy to the card. False when only the processor can do it: when both places overlap, so that
+/// the order of the pixels counts, or when a row goes on in the next.
+@overflow(wrap)
+fn GsPort.send_copy(mut g: GsPort, t: Transfer) -> bool needs { std.Unsafe, Host } {
+    if !g.card { return false }
+    let b = g.r[0x50]
+    let p = g.r[0x51]
+    let psm = ((b >> 24) & 0x3f).to_u32()
+    let l = layout(psm)
+    let s = Inside {
+        psm, base: (b & 0x3fff).to_u32(), bw: ((b >> 16) & 0x3f).to_u32(), x: (p & 0x7ff).to_u32(), y: ((p >> 16) & 0x7ff).to_u32()
+        to: Waiting { psm: t.l.psm, base: t.base, bw: t.bw, x: t.x, y: t.y, w: t.w, h: t.h, first: 0, n: t.w.to_u64() * t.h.to_u64(), data: 0 }
+    }
+    let across = if l.wide == 7 { s.bw & ~1 } else { s.bw } * 64
+    let wide = if t.l.wide == 7 { t.bw & ~1 } else { t.bw } * 64
+    if l.bits != t.l.bits || s.x + t.w > across || t.x + t.w > wide || s.y + t.h > 2048 || t.y + t.h > 2048 { return false }
+    let from = l.pages_of(s.base, s.bw, s.x + t.w, s.y + t.h - 1)
+    let to = t.pages()
+    if from.1 > 512 || to.1 > 512 || !apart(from, to) { return false }
+    g.spread()
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+    poke32(at, COPY_INSIDE)
+    std.ffi.MutPtr.from_raw<Inside>(at + 16).write(s)
+    g.sent += 1
+    g.forget_marks()
+    for i in from.0..from.1 { g.busy[i.to_u64()] |= 2 }
+    for i in to.0..to.1 {
+        g.busy[i.to_u64()] |= 1
+        // A palette that was uploaded there before isn't there any more.
+        g.drawn_at[i.to_u64()] = g.sent
+    }
+    g.any_busy = true
+    true
+}
+/// The card's side of it.
+@overflow(wrap)
+fn Collected.copy_inside(mut c: Collected, mut card: Gpu, memory: u64, s: Inside) needs { std.Unsafe, Host, Metal } {
+    c.end_pass(mut card, memory)
+    if c.passes + SPARE > PASSES { c.next_arena(mut card, memory) }
+    let t = s.to
+    let l = layout(s.psm)
+    // 0: only in the console's plane. 1: from there into all. 2: each plane its own.
+    let how: u32 = 0
+    if card.scale > 1 {
+        let from = l.blocks(s.base, s.bw, s.x + t.w, s.y + t.h)
+        let last = if from.1 > 16384 { 16384 } else { from.1 }
+        for i in from.0..last { if mark_of(memory, i) == ALL_OWN { how = 2 } }
+        if how == 2 {
+            let to = t.blocks()
+            c.fill_in(mut card, memory, from)
+            c.fill_in(mut card, memory, to)
+            mark_blocks(memory, to, ALL_OWN)
+        } else if t.settle_marks(memory) { how = 1 }
+    }
+    let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
+    write_layout(memory + what, l)
+    write_layout(memory + what + 32, layout(t.psm))
+    let p = Pen { at: memory + what + 64 }
+    for x in [s.base, s.bw, s.x, s.y, t.base, t.bw, t.x, t.y, t.w] { p.u(x) }
+    card.copy_inside(what, WHERE_AT, t.n, how)
+    c.passes += 1
+    c.again = true
 }
 
 /// Pixels from one line of a finished picture to the next. The card wants them to begin at certain places.
@@ -735,6 +907,14 @@ fn GsPort.order_picture(mut g: GsPort, s: Screen, page: u32, now: bool) needs { 
     poke32(at + 20, if now { 1 } else { 0 })
     poke32(at + 24, s.w)
     poke32(at + 28, s.h)
+    // The blocks that it shows.
+    for (k, c) in [(0u64, s.one), (1u64, s.two)] {
+        let down = c.from_y + (if c.mag_y == 0 { 0 } else { c.h / c.mag_y }) + 1
+        let across = c.from_x + (if c.mag_x == 0 { 0 } else { c.w / c.mag_x }) + 1
+        let r = if !c.on { (0u32, 0u32) } else if down > 2048 || across > 2048 { (0u32, 16384u32) } else { (c.base, c.l.pages_of(c.base, c.bw, across, down - 1).1 * 32) }
+        poke32(at + 32 + k * 8, r.0)
+        poke32(at + 36 + k * 8, r.1)
+    }
     // `Screen` in shader.blood.
     let p = Pen { at: at + 64 }
     for c in [s.one, s.two] {
@@ -776,7 +956,9 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
     g.order_picture(s, g.page, true)
     g.hand_out()
     // The card may be one picture behind and not more, or the buttons would feel late.
+    let begun = std.perf.now_ns()
     while (g.slowest - g.shown).to_i32() < 0 { g.look_around() }
+    g.waited += std.perf.now_ns() - begun
     g.shown = g.sent
     true
 }
@@ -940,6 +1122,8 @@ pub fn GsPort.card_did(g: GsPort) -> [u64; 5] needs { std.Unsafe } {
     let at = g.team + CARD + 16
     [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32)]
 }
+/// How often the general shader drew because a pipeline wasn't ready yet. Always 0 when some can't be built.
+pub fn card_general(memory: u64) -> u32 needs { std.Unsafe } { if peek32(memory + B_FAILED) != 0 { 0 } else { peek32(memory + B_WITHOUT) } }
 /// What happened to pipelines so far.
 pub fn card_built(memory: u64) -> str needs { std.Unsafe } {
     "pipelines: ${peek32(memory + B_BUILT)} built, ${peek32(memory + B_FOUND)} from the folder, ${peek32(memory + B_FAILED)} failed, in ${peek64(memory + B_NS) / 1000} us on the side; ${peek32(memory + B_WITHOUT)} times the general one drew instead; folder written ${peek32(memory + B_SAVED)} times"

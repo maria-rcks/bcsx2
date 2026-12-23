@@ -13,7 +13,7 @@ import struct,sys,zlib
 W,H=128,96
 # name, whether both have to be the same, whether anything from outside would be plain to see
 CASES=[('copy by a rectangle',1,1),('copy by two triangles',1,1),('mirror',0,1),('half size, then stretched',0,0),('126 pixels for 128 texels',0,1),
-       ('palette from a picture',1,0),('single channel',1,0),('on a slanted wall',0,0),('blur by one pixel',1,0)]
+       ('palette from a picture',1,0),('single channel',1,0),('on a slanted wall',0,0),('blur by one pixel',1,0),('copy inside graphics memory',1,1)]
 def place(n): return n%5*W,8+n//5*(H+8)
 
 def check(args):
@@ -81,7 +81,7 @@ def quad(X,Y,W,H,u,v,uw,vh,blend=0):
     S(0,4|16|256|blend); color(128,128,128)
     for i,j in ((0,0),(1,0),(0,1),(1,1)): corner(u+i*uw,v+j*vh,X+i*W,Y+j*H)
 def sprite(X,Y,W,H,u,v,uw,vh,blend=0): S(0,6|16|256|blend); color(128,128,128); corner(u,v,X,Y); corner(u+uw,v+vh,X+W,Y+H)
-SCREEN,A,HALF,PAL,INDEX,GRAY=0,160,180,200,210,220
+SCREEN,A,HALF,B,PAL,INDEX,GRAY=0,160,180,190,200,210,220
 swapped=lambda i:(i&0xe7)|(i&8)<<1|(i&16)>>1
 ramp=[0]*256
 for i in range(256): ramp[swapped(i)]=i*0x10101|0x80000000
@@ -113,5 +113,7 @@ for field in range(2):
     for i,j in ((0,0),(W,0),(0,H),(W,H)): corner(16.5+i,16.5+j,x+wall(i,j)[0],y+wall(i,j)[1])
     x,y=panel(15); scene(x,y,wall)
     x,y=panel(16); texture(A,4,0,8,7); sprite(x,y,W,H,16.5,16.5,W,H); S(0x42,0x64|64<<32); sprite(x+1,y,W-1,H,16.5,16.5,W-1,H,64); S(0x42,0x44)
-    x,y=panel(17); scene(x,y); flush(); d.extend(b'\3'+w(field))
+    x,y=panel(17); scene(x,y)
+    S(0x50,A*32|4<<16|(B*32)<<32|2<<48); S(0x51,16|16<<16); S(0x52,W|H<<32); S(0x53,2)
+    x,y=panel(18); texture(B,2,0,7,7); sprite(x,y,W,H,0.5,0.5,W,H); x,y=panel(19); scene(x,y); flush(); d.extend(b'\3'+w(field))
 open(sys.argv[1],'wb').write(d)

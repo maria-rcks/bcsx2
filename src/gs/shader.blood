@@ -273,7 +273,7 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
     device const Prim *prims [[buffer(1)]], constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *sent [[buffer(5)]], device const uint *planes [[buffer(6)]]) {
   Pixel o; o.color = color; o.depth = depth;
   device const Prim &p = prims[in.prim]; constant State &d = states[p.state];
-  uint n = SCALE, i = uint(in.at.x) % n, j = uint(in.at.y) % n; device const uint *vram = plane(memory, planes, j * n + i);
+  uint n = SCALE, i = uint(in.at.x) % n, j = uint(in.at.y) % n; device const uint *vram = DRAWN ? plane(memory, planes, j * n + i) : memory; // An upload lies in the console's plane, and perhaps only there.
   int x = int(uint(in.at.x) / n) + int(p.turn * pass.w), y = int(uint(in.at.y) / n) - int(p.turn << pass.fb.high); uint cover = MAY_BE_SOFT ? p.cover : 0;
   if (MAY_BE_SOFT && (p.flags & 3) == 3) {
     // `soften` in draw.blood: a runs along the edge, b across.
@@ -365,19 +365,28 @@ fragment Pixel flat_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
   return o;
 }
 
+// Others share the word with small pixels, so only their own bits may change, whoever comes first.
+static void put(Place l, uint at, uint c, device uint *vram) {
+  if (l.bits == 32) { vram[at] = c; return; }
+  if (l.units == 21) { ((device ushort *)vram)[at] = ushort(c); return; }
+  if (l.units == 22) { ((device uchar *)vram)[at] = uchar(c); return; }
+  uint low = l.units == 23 ? (at & 7) * 4 : l.low, mask = ((1u << l.bits) - 1) << low;
+  device atomic_uint *word = (device atomic_uint *)vram + (l.units == 23 ? at >> 3 : at);
+  atomic_fetch_and_explicit(word, ~mask, memory_order_relaxed);
+  atomic_fetch_or_explicit(word, (c << low) & mask, memory_order_relaxed);
+}
 // An upload: pixel after pixel of the data goes into a rectangle.
 struct Load { Place l; uint base, bw, x, y, w, first, pad[2]; };
 kernel void load_k(uint i [[thread_position_in_grid]], device uint *vram [[buffer(0)]], constant Load &u [[buffer(1)]], device const uint *data [[buffer(2)]], constant uint *where [[buffer(4)]]) {
-  uint n = u.first + i, at = place(u.l, u.base, u.bw, (u.x + n % u.w) & 2047, (u.y + n / u.w) & 2047, where), bits = u.l.bits;
-  uint k = i * bits, c = data[k >> 5] >> (k & 31);
-  if (bits == 32) { vram[at] = c; return; }
-  if (u.l.units == 21) { ((device ushort *)vram)[at] = ushort(c); return; }
-  if (u.l.units == 22) { ((device uchar *)vram)[at] = uchar(c); return; }
-  // Others share the word, so only these bits may change, whoever comes first.
-  uint low = u.l.units == 23 ? (at & 7) * 4 : u.l.low, mask = ((1u << bits) - 1) << low;
-  device atomic_uint *word = (device atomic_uint *)vram + (u.l.units == 23 ? at >> 3 : at);
-  atomic_fetch_and_explicit(word, ~mask, memory_order_relaxed);
-  atomic_fetch_or_explicit(word, (c << low) & mask, memory_order_relaxed);
+  uint n = u.first + i, k = i * u.l.bits;
+  put(u.l, place(u.l, u.base, u.bw, (u.x + n % u.w) & 2047, (u.y + n / u.w) & 2047, where), data[k >> 5] >> (k & 31), vram);
+}
+// A copy inside graphics memory, between places that don't overlap.
+struct Copy { Place from, to; uint from_base, from_bw, from_x, from_y, base, bw, x, y, w, pad[3]; };
+kernel void copy_k(uint i [[thread_position_in_grid]], device uint *vram [[buffer(0)]], constant Copy &c [[buffer(1)]], device const uint *old [[buffer(2)]], constant uint *where [[buffer(4)]]) {
+  uint x = i % c.w, y = i / c.w;
+  uint raw = get(c.from, place(c.from, c.from_base, c.from_bw, (c.from_x + x) & 2047, (c.from_y + y) & 2047, where), old);
+  put(c.to, place(c.to, c.base, c.bw, (c.x + x) & 2047, (c.y + y) & 2047, where), raw, vram);
 }
 
 // The picture for the screen (`picture` in show.blood).
@@ -402,9 +411,10 @@ kernel void picture_k(uint n [[thread_position_in_grid]], device const uint *vra
   to[v * s.row + h] = out | 0xff000000;
 }
 
-// Copies pages of the console's memory into all planes: what the processor drew or wrote.
-struct Spread { uint first, words, planes, pad; };
+// Copies blocks of the console's memory into the other planes, those that have a bit in `which`.
+struct Spread { uint first, words, pad[2], which[60]; };
 kernel void spread_k(uint i [[thread_position_in_grid]], device const uint *vram [[buffer(0)]], constant Spread &s [[buffer(1)]], device uint *planes [[buffer(2)]]) {
-  uint at = s.first + i % s.words; planes[(i / s.words) * 0x100000 + at] = vram[at];
+  uint n = i % s.words, at = s.first + n;
+  if ((s.which[n >> 11] >> ((n >> 6) & 31)) & 1) planes[(i / s.words) * 0x100000 + at] = vram[at];
 }
 "#

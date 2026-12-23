@@ -84,10 +84,17 @@ fn builds_begin(memory: u64, folder: str) -> bool needs { std.Unsafe, Host, std.
             for k in 2..n { let _ = build_entry(memory, word_of(data, k * 8).to_u64() | (word_of(data, k * 8 + 4).to_u64() << 32), 2) }
         }
     }
-    // The scale is part of a name, and these are from 1x.
-    let scale = (peek32(memory + SCALE_AT) - 1).to_u64() << 60
-    for name in COMMON { let _ = build_entry(memory, name | scale, 0) }
+    builds_common(memory, peek32(memory + SCALE_AT))
     known
+}
+/// Asks for the common ones. The scale is part of a name, and those in the list are from 1x.
+fn builds_common(memory: u64, scale: u32) needs { std.Unsafe, Host } {
+    for name in COMMON { let _ = build_entry(memory, name | ((scale - 1).to_u64() << 60), 0) }
+}
+/// The scale that somebody asked for and nobody built yet, or 0.
+fn kit_wanted(memory: u64) -> u32 needs { std.Unsafe } {
+    for n in 1u32..4u32 { if seen(kit_at(memory, n)) == 1 { return n } }
+    0
 }
 fn word_of(data: [u8], at: u64) -> u32 { data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24) }
 
@@ -112,6 +119,11 @@ fn build_work(memory: u64, builder: Builder, folder: str, known: bool) needs { s
     let first: u32 = 0
     let new_ones: u32 = 0
     while seen(memory + B_CLOSED) == 0 {
+        let scale = kit_wanted(memory)
+        if scale != 0 {
+            let good = b.kit(memory, scale)
+            show(kit_at(memory, scale), if good { 2 } else { 3 })
+        }
         let n = seen(memory + B_COUNT)
         while first < n && peek32(memory + BUILD_AT + first.to_u64() * BUILD + 12) != 0 { first += 1 }
         if first == n {
@@ -121,7 +133,7 @@ fn build_work(memory: u64, builder: Builder, folder: str, known: bool) needs { s
             let _ = Host.lock(memory + B_LOCK)
             poke32(memory + B_ASLEEP, 1)
             std.sync.fence(.SeqCst)
-            while peek32(memory + B_COUNT) == n && peek32(memory + B_CLOSED) == 0 { let _ = Host.wait(memory + B_BELL, memory + B_LOCK) }
+            while peek32(memory + B_COUNT) == n && peek32(memory + B_CLOSED) == 0 && kit_wanted(memory) == 0 { let _ = Host.wait(memory + B_BELL, memory + B_LOCK) }
             poke32(memory + B_ASLEEP, 0)
             let _ = Host.unlock(memory + B_LOCK)
             continue
