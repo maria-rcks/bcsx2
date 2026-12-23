@@ -9,7 +9,9 @@ namespace bcsx2
 
 const PRIM: u64 = 280
 const PRIMS: u32 = 32768
-const STATE_SIZE: u64 = 1368
+const STATE_SIZE: u64 = 1372
+/// A soft edge: from `p` to `q`, with the triangle on the side of `r`.
+const EDGE: u32 = 3 + 8
 const STATES_HERE: u32 = 2048
 const PASS: u64 = 256
 const PASSES: u32 = 1024
@@ -124,7 +126,7 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
     show(team + CARD, 1)
     let c = Collected {}
     let done = peek32(team + DONE)
-    // Works out which pixels a line or a soft edge has.
+    // Works out which pixels a line has.
     let hand = GsPort { vram, listing: true }
     let known = Known { draw: Draw {}, how_sampled: 0, indexed: false }
     let begun = std.perf.now_ns()
@@ -178,9 +180,13 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
                     }
                     c.add(mut card, memory, known, again, j, 0, 0)
                 }
-                if j.kind >= 3 || j.edges {
+                if j.edges {
+                    let k = j.corners
+                    for e in [(k.0, k.1, k.2), (k.1, k.2, k.0), (k.2, k.0, k.1)] { c.add_edge(mut card, memory, known, again, j.shape, e.0, e.1, e.2) }
+                }
+                if j.kind >= 3 {
                     hand.dots.clear()
-                    if j.kind == 3 { hand.trace_line(j.shape, j.p, j.q) } else if j.kind == 4 { hand.dot(j.shape, j.p.0, j.p.1) } else { hand.soften_all(j) }
+                    if j.kind == 3 { hand.trace_line(j.shape, j.p, j.q) } else { hand.dot(j.shape, j.p.0, j.p.1) }
                     for i in 0..hand.dots.len() {
                         let (x, y, cover) = hand.dots[i]
                         c.add(mut card, memory, known, again, Order { kind: 2, first: y, last: y, p: (x, x), shape: j.shape }, if cover == 256 { 0 } else { cover }, x.to_u32() / (known.draw.bw * 64))
@@ -240,8 +246,8 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
     let d = known.draw
     let shift = (turn * d.bw * 64).to_i32()
     let down = (turn << d.fb.high).to_i32()
-    let left = if j.kind == 2 { j.p.0 } else { least(j.p.0, j.q.0, j.r.0) >> 4 }
-    let right = if j.kind == 2 { j.p.1 } else { up(greatest(j.p.0, j.q.0, j.r.0)) - 1 }
+    let left = if j.kind == 2 { j.p.0 } else if j.kind == EDGE { (least(j.p.0, j.q.0, j.q.0) >> 4) - 1 } else { least(j.p.0, j.q.0, j.r.0) >> 4 }
+    let right = if j.kind == 2 { j.p.1 } else if j.kind == EDGE { up(greatest(j.p.0, j.q.0, j.q.0)) + 1 } else { up(greatest(j.p.0, j.q.0, j.r.0)) - 1 }
     left = between(left, d.left, d.right + 1) - shift
     right = between(right, d.left - 1, d.right) - shift
     if left < 0 { left = 0 }
@@ -263,6 +269,22 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
     c.count_run(if plain { 1 } else if j.kind == 1 { 2 } else { 0 })
     write_prim(arena + c.prims.to_u64() * PRIM, j, c.states - 1, cover, turn)
     c.prims += 1
+}
+/// Adds the soft edge from `p` to `q` of a triangle that lies on the side of `r`.
+@overflow(wrap)
+fn Collected.add_edge(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal: u64, s: Shape, p: (i32, i32), q: (i32, i32), r: (i32, i32)) needs { std.Unsafe, Host, Metal } {
+    if p.0 == q.0 && p.1 == q.1 { return }
+    let d = known.draw
+    let first = between((least(p.1, q.1, q.1) >> 4) - 1, d.top, d.bottom + 1)
+    let last = between(up(greatest(p.1, q.1, q.1)) + 1, d.top - 1, d.bottom)
+    if first > last { return }
+    let right = between(up(greatest(p.0, q.0, q.0)) + 1, 0, d.right)
+    let turn = right.to_u32() / (d.bw * 64)
+    while true {
+        c.add(mut card, memory, known, pal, Order { kind: EDGE, first, last, p, q, r, shape: s }, 0, turn)
+        if turn == 0 { return }
+        turn -= 1
+    }
 }
 /// The open pass begins at primitive `n`, with nothing in it.
 fn Collected.forget(mut c: Collected, n: u32) {
@@ -321,10 +343,10 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
             break
         } }
     }
-    let from = if (d.mode & TEXTURED) != 0 { c.texture_from(d.tex) } else { (0u64, 0u32) }
+    let from = if (d.mode & TEXTURED) != 0 { c.texture_from(d.tex) } else { (0u64, 0u32, 0u32) }
     if from.1 == ELSEWHERE {
         c.end_pass(mut card, memory)
-        from = (0, 0)
+        from = (0, 0, 0)
     }
     if !c.open {
         c.open = true
@@ -334,7 +356,7 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
         c.height = d.bottom.to_u32() + 1
     }
     let arena = memory + c.arena.to_u64() * ARENA
-    write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1)
+    write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1, from.2)
     c.states += 1
     c.again = false
 }
@@ -357,9 +379,9 @@ fn Collected.goes_on(c: Collected, d: Draw) -> bool {
 
 const ELSEWHERE: u32 = 0xffffffff
 /// Where the data of a texture is, in words of the card's memory, and its width, when it is still
-/// waiting to be written. (0, 0) when graphics memory has it, and ELSEWHERE when it is there in part.
+/// waiting to be written, and its height. Zeros when graphics memory has it, and ELSEWHERE when it is there in part.
 @overflow(wrap)
-fn Collected.texture_from(c: Collected, t: Texture) -> (u64, u32) {
+fn Collected.texture_from(c: Collected, t: Texture) -> (u64, u32, u32) {
     let k = c.images.len()
     while k > 0 {
         k -= 1
@@ -367,12 +389,17 @@ fn Collected.texture_from(c: Collected, t: Texture) -> (u64, u32) {
         let near = false
         for m in 0u32..t.sizes() { if !apart(t.blocks(m), i.blocks()) { near = true } }
         if !near { continue }
-        // The newest that lies there has to be exactly this texture.
-        let same = t.sizes() == 1 && i.whole() && i.psm == t.l.psm && i.base == t.base[0] && i.x == 0 && i.y == 0 && (i.bw == t.bw[0] || (i.w <= 64 && i.h <= 32)) &&
-            t.wrap_u < 2 && t.wrap_v < 2 && i.w >= 1u32 << t.tw && i.h >= 1u32 << t.th
-        return if same { (i.data / 4, i.w) } else { (0, ELSEWHERE) }
+        // The newest that lies there has to begin where the texture does, in the same format. Outside of it
+        // the texture is in graphics memory, unless another upload is still on its way there.
+        let same = t.sizes() == 1 && i.whole() && i.psm == t.l.psm && i.base == t.base[0] && i.x == 0 && i.y == 0 && (i.bw == t.bw[0] || (i.w <= 64 && i.h <= 32))
+        let inside = t.wrap_u < 2 && t.wrap_v < 2 && i.w >= 1u32 << t.tw && i.h >= 1u32 << t.th
+        if same && !inside {
+            if i.bw != t.bw[0] { same = false }
+            for m in 0..k { if c.images[m].place() != i.place() && !apart(t.blocks(0), c.images[m].blocks()) { same = false } }
+        }
+        return if same { (i.data / 4, i.w, i.h) } else { (0, ELSEWHERE, 0) }
     }
-    (0, 0)
+    (0, 0, 0)
 }
 
 /// Takes an upload. Its data goes into the card's memory now, and from there into graphics memory when
@@ -525,7 +552,7 @@ fn write_layout(at: u64, l: Layout) needs { std.Unsafe } {
     for x in [l.table, l.flip, l.wide, l.high, l.units, l.bits, l.low, 0] { p.u(x) }
 }
 /// `State` in shader.blood.
-fn write_state(at: u64, k: Known, pal: u64, data: u64, row: u32) needs { std.Unsafe, Host } {
+fn write_state(at: u64, k: Known, pal: u64, data: u64, row: u32, rows: u32) needs { std.Unsafe, Host } {
     let d = k.draw
     let t = d.tex
     let p = Pen { at }
@@ -562,19 +589,35 @@ fn write_state(at: u64, k: Known, pal: u64, data: u64, row: u32) needs { std.Uns
     p.u(t.lod_add.to_u32())
     p.u(data.to_u32())
     p.u(row)
+    p.u(rows)
     if k.indexed { let _ = Host.copy(p.at, pal, 1024) }
 }
 /// `Prim` in shader.blood.
 @overflow(wrap)
 fn write_prim(at: u64, j: Order, state: u32, cover: u32, turn: u32) needs { std.Unsafe } {
     let p = Pen { at }
+    let kind = j.kind
     if j.kind == 1 {
         for x in [j.p.0, j.q.0, j.r.0, j.p.1, j.q.1, j.r.1] { p.u(x.to_u32()) }
+    } else if j.kind == EDGE {
+        // As in `soften`: along the longer direction first, and from its lower end.
+        let flat = size(j.q.0 - j.p.0) >= size(j.q.1 - j.p.1)
+        let a = if flat { (j.p.0, j.p.1) } else { (j.p.1, j.p.0) }
+        let b = if flat { (j.q.0, j.q.1) } else { (j.q.1, j.q.0) }
+        let third = if flat { (j.r.0, j.r.1) } else { (j.r.1, j.r.0) }
+        if b.0 < a.0 {
+            let t = a
+            a = b
+            b = t
+        }
+        let after = (third.1 - a.1).to_i64() * (b.0 - a.0).to_i64() > (third.0 - a.0).to_i64() * (b.1 - a.1).to_i64()
+        for x in [a.0, b.0, 0, a.1, b.1, 0] { p.u(x.to_u32()) }
+        kind = 3 | if flat { 4 } else { 0 } | if after { 8 } else { 0 }
     } else {
         for x in [j.p.0 * 16, j.p.1 * 16 + 16, 0, j.first * 16, j.last * 16 + 16, 0] { p.u(x.to_u32()) }
     }
     p.u(state)
-    p.u(j.kind)
+    p.u(kind)
     let s = j.shape
     for v in [s.z, s.r, s.g, s.b, s.a, s.f, s.u, s.v] {
         for x in [v.at, v.dx, v.dy] {

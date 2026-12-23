@@ -21,7 +21,7 @@ struct State {
   uint only_high, force, clamp, dither, skip, fog[3]; int dither_by[16];
   Place tl; uint base[7], bw[7], tw, th, wrap_u, wrap_v; int min_u, max_u, min_v, max_v;
   uint alpha, how, indexed, ta0, ta1, aem, near, far, levels, fixed, lod_shift; int lod_add;
-  uint data, row; // Where the texture's data is, in words, and its width, while it isn't in graphics memory yet.
+  uint data, row, rows; // Where the texture's data is, in words, and its size, while it isn't in graphics memory yet.
   uint pal[256];
 };
 struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, pad[2]; };
@@ -73,7 +73,7 @@ static uint wrapped(int at, uint size, uint how, int lo, int hi, uint level) {
 static uint texel(constant State &d, uint level, int u, int v, device const uint *vram, constant uint *where, device const uint *sent) {
   uint x = wrapped(u, d.tw, d.wrap_u, d.min_u, d.max_u, level), y = wrapped(v, d.th, d.wrap_v, d.min_v, d.max_v, level);
   uint raw;
-  if (d.data) {
+  if (d.data && x < d.row && y < d.rows) {
     uint k = (y * d.row + x) * d.tl.bits; raw = sent[d.data + (k >> 5)] >> (k & 31);
     if (d.tl.bits < 32) raw &= (1u << d.tl.bits) - 1;
   } else raw = get(d.tl, place(d.tl, d.base[level % 7], d.bw[level % 7], x, y, where), vram);
@@ -145,7 +145,12 @@ vertex V whole_v(uint i [[vertex_id]]) {
 }
 static V corner(device const Prim &p, uint n, uint k, constant Pass &pass) {
   int x, y;
-  if ((p.flags & 3) == 1) { x = p.x[k]; y = p.y[k]; } else { uint c = k > 2 ? k - 2 : k; x = p.x[c & 1]; y = p.y[c >> 1]; }
+  if ((p.flags & 3) == 3) {
+    // Two pixels around a soft edge. Which of them count is worked out for each.
+    uint c = k > 2 ? k - 2 : k; float rise = float(p.y[1] - p.y[0]) / float(p.x[1] - p.x[0]);
+    int a = c & 1 ? p.x[1] + 32 : p.x[0] - 32, b = p.y[0] + int(float(a - p.x[0]) * rise) + (c >> 1 ? 48 : -48);
+    x = p.flags & 4 ? a : b; y = p.flags & 4 ? b : a;
+  } else if ((p.flags & 3) == 1) { x = p.x[k]; y = p.y[k]; } else { uint c = k > 2 ? k - 2 : k; x = p.x[c & 1]; y = p.y[c >> 1]; }
   // Beyond the buffer's width, a pixel lies a page further down.
   x -= int(p.turn * pass.w) * 16; y += int(p.turn << pass.fb.high) * 16;
   // A pixel counts by its corner, but the card looks at its middle.
@@ -178,7 +183,20 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
     device const Prim *prims [[buffer(1)]], constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *sent [[buffer(5)]]) {
   Pixel o; o.color = color; o.depth = depth;
   device const Prim &p = prims[in.prim]; constant State &d = states[p.state];
-  int x = int(in.at.x) + int(p.turn * pass.w), y = int(in.at.y) - int(p.turn << pass.fb.high); bool soft = p.cover != 0;
+  int x = int(in.at.x) + int(p.turn * pass.w), y = int(in.at.y) - int(p.turn << pass.fb.high); uint cover = p.cover;
+  if ((p.flags & 3) == 3) {
+    // `soften` in draw.blood: a runs along the edge, b across.
+    int a = p.flags & 4 ? x : y, b = p.flags & 4 ? y : x;
+    if (a < (p.x[0] + 15) >> 4 || a >= (p.x[1] + 15) >> 4) return o;
+    long size = p.x[1] - p.x[0], n = (long(p.y[0]) * size + long(a * 16 - p.x[0]) * long(p.y[1] - p.y[0])) * 8, q = n / size;
+    if (q * size > n) q--;
+    int at = int(q), j = (at + 127) >> 7;
+    if (p.flags & 8) j--;
+    if (b != j) return o;
+    cover = uint(128 - (p.flags & 8 ? at - j * 128 : j * 128 - at));
+    if (cover == 0) return o;
+  }
+  bool soft = cover != 0;
   if (x < d.left || x > d.right || y < d.top || y > d.bottom) return o;
   if (d.skip >= 2 && ((y & 1) == 1) == (d.skip == 3)) return o;
   Plane pz = p.z; uint z = held(pz, x, y, 0xffffffffL, soft);
@@ -217,7 +235,7 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
   uint old = pass.fb.bits == 24 ? (color & 0xffffff) | 0x80000000 : color;
   if (d.there != 0 && pass.fb.bits != 24 && (old >> 31) + 1 != d.there) return o;
   if (write_c) {
-    uint n = (blended(d, rgba, old, x, y, p.cover) & ~keep) | (old & keep);
+    uint n = (blended(d, rgba, old, x, y, cover) & ~keep) | (old & keep);
     o.color = pass.fb.bits == 16 ? n & 0x80f8f8f8 : pass.fb.bits == 24 ? (n & 0xffffff) | (color & 0xff000000) : n;
   }
   if (write_z) o.depth = z | (depth & (pass.zb.bits == 24 ? 0xff000000 : 0));
