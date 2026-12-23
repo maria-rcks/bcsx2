@@ -1,0 +1,94 @@
+/// The times of the video output. A field is the console's heartbeat: both processors, two kinds of timers and the window
+/// go by it, and how long it is depends on the mode that the program chose with `SetGsCrt`. A new mode counts from the
+/// next field on.
+namespace bcsx2
+
+/// EE cycles in a second.
+pub const CLOCK: u64 = 294912000
+/// The mode that the console starts in.
+const NTSC: u32 = 2
+
+/// In EE cycles. The second processor's are an eighth.
+@derive(Copy) pub struct Video {
+    mode: u32 = 2
+    /// What the program asked for last.
+    wanted: u32 = 2
+    line: u64 = 18743
+    /// 262.5 lines, of which 240 are shown.
+    field: u64 = 4920038
+    shown: u64 = 4498320
+}
+
+/// Lines in a second, half lines in a field, and lines of a field that are shown.
+@derive(Copy) struct Rate { lines: u64, halves: u64, shown: u64 }
+
+/// PAL and the television modes as their standards have them, the others as VESA's.
+fn rate(mode: u32) -> Option<Rate> {
+    let (lines, halves, shown) = match mode {
+        3 => (15625u64, 625u64, 288u64)
+        0x1a => (31469u64, 1050u64, 480u64)
+        0x1b => (37861u64, 1040u64, 480u64)
+        0x1c => (37500u64, 1000u64, 480u64)
+        0x1d => (43269u64, 1018u64, 480u64)
+        0x2a => (35156u64, 1250u64, 600u64)
+        0x2b => (37879u64, 1256u64, 600u64)
+        0x2c => (48077u64, 1332u64, 600u64)
+        0x2d => (46875u64, 1250u64, 600u64)
+        0x2e => (53674u64, 1262u64, 600u64)
+        0x3b => (48363u64, 1612u64, 768u64)
+        0x3c => (56476u64, 1612u64, 768u64)
+        0x3d => (60023u64, 1600u64, 768u64)
+        0x3e => (68677u64, 1616u64, 768u64)
+        0x4a => (63981u64, 2132u64, 1024u64)
+        0x4b => (79976u64, 2132u64, 1024u64)
+        0x50 => (31469u64, 1050u64, 480u64)
+        0x51 => (33716u64, 1125u64, 540u64)
+        0x52 => (44955u64, 1500u64, 720u64)
+        0x53 => (31250u64, 1250u64, 576u64)
+        _ => return .None
+    }
+    .Some(Rate { lines, halves, shown })
+}
+
+@overflow(wrap)
+fn Video.of(mode: u32) -> Option<Video> {
+    if mode == NTSC { return .Some(Video {}) }
+    let .Some(r) = rate(mode) else { return .None }
+    .Some(Video { mode, wanted: mode, line: CLOCK / r.lines, field: CLOCK * r.halves / 2 / r.lines, shown: CLOCK * r.shown / r.lines })
+}
+/// How long nothing is shown between two fields.
+@overflow(wrap) pub fn Video.blank(v: Video) -> u64 { v.field - v.shown }
+/// Nanoseconds of a field.
+@overflow(wrap) pub fn Video.period(v: Video) -> u64 { v.field * 1000000000 / CLOCK }
+
+/// The program asks for a mode. False when nobody knows its times: then everything goes on as before.
+pub fn Machine.ask_video(mut m: Machine, mode: u32) -> bool {
+    if Video.of(mode).is_none() { return false }
+    m.video.wanted = mode
+    true
+}
+
+/// At the start of a field, before anything is planned for the next one.
+@overflow(wrap)
+fn Machine.follow_video(mut m: Machine) {
+    if m.video.wanted == m.video.mode { return }
+    let .Some(new) = Video.of(m.video.wanted) else { return }
+    // What the timers counted until now were lines of the old length.
+    for i in 0u64..4u64 { m.timers.settle(i, m.cpu.cycles) }
+    m.iop_timers_settle()
+    m.video = new
+    m.timers.line = new.line
+    m.plan_timers()
+    m.iop_plan_timers()
+    // Both processors see the same field. When the second one has had this one's start already, its next is planned as an old one.
+    let due = m.iop.due[IopEvent.VblankOn.slot()]
+    if due != NEVER && due > m.cpu.cycles / 8 + new.field / 32 { m.iop_plan_at(.VblankOn, (m.cpu.cycles + new.field) / 8) }
+}
+
+/// Runs until the picture of this field has been shown and the next one is about to begin.
+@overflow(wrap)
+pub fn Machine.run_field(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
+    if !m.planned(.VblankOn) { m.plan(.VblankOn, m.video.shown) }
+    let end = m.queue.due[Event.VblankOn.slot()] + m.video.blank()
+    m.run(if end > m.cpu.cycles { end - m.cpu.cycles } else { 0 })
+}

@@ -7,8 +7,9 @@ pub struct PadLibrary {
     on: bool = false
     /// The later one of the two drivers, whose tables look different.
     new: bool = false
-    /// Where the program wants the state of each port, and how often it was written.
-    at: [u32; 2] = [0; 2]
+    /// Where the program wants the state of each port's four slots, and how often it was written. The later driver opens
+    /// all of them, and those that only a multitap has say that nothing is there.
+    at: [u32; 8] = [0; 8]
     frame: u32 = 0
     /// Fields until a change of the mode is over.
     busy: [u32; 2] = [0; 2]
@@ -18,6 +19,10 @@ pub struct PadLibrary {
     /// Table of connected ports, for the later driver.
     table: u32 = 0
     lock: u32 = 0
+    /// Whether the multitap's servers are there.
+    taps: bool = false
+    /// What a multitap's driver has put into the serial port's library: change the slot, two for the number of slots, look again.
+    tap: [u32; 4] = [0; 4]
 }
 pub fn PadLibrary.new() -> PadLibrary { PadLibrary {} }
 
@@ -45,7 +50,10 @@ fn Machine.pad_set_mode(mut m: Machine, port: u64, analog: bool, lock: u8, force
 fn Machine.serve_pads(mut m: Machine, b: u32) needs { std.Unsafe } {
     let w = [m.iop_word(b), m.iop_word(b + 4), m.iop_word(b + 8), m.iop_word(b + 12), m.iop_word(b + 16)]
     let port = (w[1] & 1).to_u64()
-    let here = m.iop.sio.pads[port].here
+    let slot = w[2]
+    let place = port * 4 + (slot & 3).to_u64()
+    let known = slot < (if m.iop.k.services.pads.new { 4 } else { 1 })
+    let here = m.iop.sio.pads[port].here && slot == 0
     m.iop_ret(b)
     // The older driver has the same orders in another place.
     let order = if (w[0] >> 31) == 0 { w[0] } else {
@@ -57,17 +65,17 @@ fn Machine.serve_pads(mut m: Machine, b: u32) needs { std.Unsafe } {
             m.iop_set_word(b + 12, 1)
         }
         1 => {
-            m.iop.k.services.pads.at[port] = w[4]
-            m.iop.k.services.pads.busy[port] = 3
-            m.iop_set_word(b + 12, if w[2] == 0 { 1 } else { 0 })
+            if known { m.iop.k.services.pads.at[place] = w[4] }
+            if slot == 0 { m.iop.k.services.pads.busy[port] = 3 }
+            m.iop_set_word(b + 12, if known { 1 } else { 0 })
             m.iop_set_word(b + 20, 0)
         }
         0x0e => {
-            m.iop.k.services.pads.at[port] = 0
-            m.iop_set_word(b + 12, 1)
+            m.iop_set_word(b + 12, if known && m.iop.k.services.pads.at[place] != 0 { 1 } else { 0 })
+            if known { m.iop.k.services.pads.at[place] = 0 }
         }
         0x0f => {
-            m.iop.k.services.pads.at = [0; 2]
+            m.iop.k.services.pads.at = [0; 8]
             m.iop_set_word(b + 12, 1)
         }
         // Digital or analog, and whether the button on the controller may change it.
@@ -79,11 +87,11 @@ fn Machine.serve_pads(mut m: Machine, b: u32) needs { std.Unsafe } {
             m.iop_set_word(b + 20, if here { 1 } else { 0 })
         }
         7 => {
-            for i in 0u32..6u32 { m.iop.k.services.pads.direct[port][i.to_u64()] = m.iop_byte(b + 12 + i).to_u8() }
+            if slot == 0 { for i in 0u32..6u32 { m.iop.k.services.pads.direct[port][i.to_u64()] = m.iop_byte(b + 12 + i).to_u8() } }
             m.iop_set_word(b + 20, if here { 1 } else { 0 })
         }
         8 => {
-            for i in 0u32..6u32 { m.iop.k.services.pads.align[port][i.to_u64()] = m.iop_byte(b + 12 + i).to_u8() }
+            if slot == 0 { for i in 0u32..6u32 { m.iop.k.services.pads.align[port][i.to_u64()] = m.iop_byte(b + 12 + i).to_u8() } }
             if here {
                 let analog = m.iop.sio.pads[port].analog
                 let force = m.iop.sio.pads[port].mask != 0
@@ -134,13 +142,14 @@ fn Machine.pads_field(mut m: Machine) needs { std.Unsafe } {
     if !m.iop.k.services.pads.on { return }
     m.iop.k.services.pads.frame += 1
     let frame = m.iop.k.services.pads.frame
-    for port in 0u64..2u64 {
-        let at = m.iop.k.services.pads.at[port]
+    for place in 0u64..8u64 {
+        let port = place / 4
+        let at = m.iop.k.services.pads.at[place]
         if at == 0 { continue }
-        let here = m.iop.sio.pads[port].here
+        let here = m.iop.sio.pads[port].here && place % 4 == 0
         let d = m.iop.k.services.pads.direct[port]
         let rx: Vec<u8> = if here { m.iop.sio.pads[port].talk([1, 0x42, 0, d[0], d[1], d[2], d[3], d[4], d[5]]) } else { [] }
-        let busy = m.iop.k.services.pads.busy[port]
+        let busy = if place % 4 == 0 { m.iop.k.services.pads.busy[port] } else { 0 }
         if busy > 0 { m.iop.k.services.pads.busy[port] = busy - 1 }
         // 0 nothing there, 5 working on an order, 6 steady. Then: 0 done, 2 still busy.
         let state: u32 = if !here { 0 } else if busy > 0 { 5 } else { 6 }
@@ -183,6 +192,31 @@ fn Machine.pads_field(mut m: Machine) needs { std.Unsafe } {
             poke32(host, frame)
         }
     }
+}
+
+// ---- The multitap's driver, which finds none
+
+fn Machine.taps_start(mut m: Machine) needs { std.Unsafe, Host } {
+    if m.iop.k.services.pads.taps { return }
+    m.iop.k.services.pads.taps = true
+    m.service_add(0x55, 0x1000, [(0x80000901u32, S_TAP, 0x80u32), (0x80000902u32, S_TAP + 1, 0x80u32), (0x80000903u32, S_TAP + 2, 0x80u32), (0x800009feu32, S_TAP + 3, 0x80u32), (0x800009ffu32, S_TAP + 4, 0x80u32)])
+}
+
+/// Five servers with one call each. The first word is the port, and the answer goes into the second.
+@overflow(wrap)
+fn Machine.serve_taps(mut m: Machine, what: u32, b: u32) needs { std.Unsafe } {
+    let port = m.iop_word(b)
+    let x: u32 = match what {
+        // To open: it asked and nobody answered. A port that no console has is another error.
+        0 => if port < 4 { err(4) } else { 0 }
+        1 => 1
+        // Whether there is one, and how many slots the port has.
+        2 => 0
+        3 => if port < 4 { 1 } else { err(1) }
+        _ => if port < 4 && m.iop_word(b + 4) == 0 { 1 } else { err(1) }
+    }
+    m.iop_set_word(b + 4, x)
+    m.iop_ret(b)
 }
 
 // ---- The library of the serial port
@@ -233,15 +267,34 @@ fn Machine.lib_sio2man(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         4 | 27 => m.sio2_write(0x268, a0)
         5 | 28 => m.iop_ret(m.sio2_read(0x268))
         6 | 29 => m.iop_ret(m.sio2_read(0x26c))
+        // Two settings for each of the four ports.
+        7 | 9 | 30 | 32 => m.sio2_write(0x240 + (a0 & 3) * 8 + (if n == 9 || n == 32 { 4 } else { 0 }), a1)
+        8 | 10 | 31 | 33 => m.iop_ret(m.sio2_read(0x240 + (a0 & 3) * 8 + (if n == 10 || n == 33 { 4 } else { 0 })))
+        15 | 17 | 38 | 40 => m.sio2_write(if n == 15 || n == 38 { 0x278 } else { 0x27c }, a0)
+        16 | 18 | 39 | 41 => m.iop_ret(m.sio2_read(if n == 16 || n == 39 { 0x278 } else { 0x27c }))
+        21 | 44 => m.sio2_write(0x280, a0)
+        22 | 45 => m.iop_ret(m.sio2_read(0x280))
         11 | 34 => m.iop_ret(0xf)
         12 | 35 => m.sio2_write(0x200 + (a0 & 15) * 4, a1)
         13 | 36 => m.iop_ret(m.sio2_read(0x200 + (a0 & 15) * 4))
         14 | 37 => m.iop_ret(0)
         19 | 42 => m.sio2_write(0x260, a0)
         20 | 43 => m.iop_ret(m.sio2_read(0x264))
-        51 | 52 | 53 | 54 => m.iop_ret(0)
-        55 | 58 => m.iop_ret(1)
-        56 | 57 => m.iop_ret(1)
+        // A multitap's driver brings four functions of its own, and the drivers of controllers and cards call them.
+        51 | 52 | 53 | 54 => m.iop.k.services.pads.tap[(n - 51).to_u64()] = a0
+        55 | 56 | 57 | 58 => {
+            let own = m.iop.k.services.pads.tap[(n - 55).to_u64()]
+            if own != 0 { return m.iop_run(own, [a0, a1, 0, 0], Frame { after: .Answer }) }
+            // Without one, every port has one slot, and changing to any other fails. -1 leaves a port as it is.
+            if n != 55 { return m.iop_ret(1) }
+            let good = true
+            for i in 0u32..4u32 {
+                let there = m.iop_word(a0 + i * 4) + 1 < 2
+                m.iop_set_word(a0 + 16 + i * 4, if there { 1 } else { 0 })
+                good = good && there
+            }
+            m.iop_ret(if good { 1 } else { 0 })
+        }
         _ => m.iop_unknown(24, n)
     }
 }

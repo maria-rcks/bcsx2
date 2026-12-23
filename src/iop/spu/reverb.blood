@@ -31,6 +31,8 @@ fn Reverb.place(r: Reverb, off: u32) -> u64 {
 @inline fn Reverb.put(r: Reverb, mut ram: Vec<u16>, off: u32, x: i32) { ram[r.place(off)] = clamp16(x).to_u16() }
 
 @inline @overflow(wrap) fn times(a: i32, b: i32) -> i32 { (a * b) >> 15 }
+/// The same where three samples were added before, which needs more than 32 bits.
+@inline @overflow(wrap) fn times_sum(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 15).to_i32() }
 
 /// Takes one sample for each side and gives one back.
 @overflow(wrap)
@@ -72,9 +74,9 @@ fn Reverb.side(r: Reverb, mut ram: Vec<u16>, side: u64, x: i32, on: bool) -> i32
     if on {
         let sent = times(x, r.v[8 + s])
         let same = r.get(ram, r.d[s] - 1 + (if r.d[s] == 0 { r.end - r.from + 1 } else { 0 }))
-        r.put(mut ram, r.d[s], times(sent + times(r.get(ram, r.d[6 + s]), r.v[5]) - same, r.v[0]) + same)
+        r.put(mut ram, r.d[s], times_sum(sent + times(r.get(ram, r.d[6 + s]), r.v[5]) - same, r.v[0]) + same)
         let across = r.get(ram, r.d[8 + s] - 1 + (if r.d[8 + s] == 0 { r.end - r.from + 1 } else { 0 }))
-        r.put(mut ram, r.d[8 + s], times(sent + times(r.get(ram, r.d[14 + other]), r.v[5]) - across, r.v[0]) + across)
+        r.put(mut ram, r.d[8 + s], times_sum(sent + times(r.get(ram, r.d[14 + other]), r.v[5]) - across, r.v[0]) + across)
     }
     let y = times(r.get(ram, r.d[2 + s]), r.v[1]) + times(r.get(ram, r.d[4 + s]), r.v[2]) + times(r.get(ram, r.d[10 + s]), r.v[3]) + times(r.get(ram, r.d[12 + s]), r.v[4])
     for k in 0u64..2u64 {

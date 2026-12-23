@@ -29,13 +29,17 @@ x64() {
   tests/hardware.sh "$w/x64" > "$w/hardware"
   tail -n 1 "$w/hardware"
   grep -c '^ok' "$w/hardware" | grep -qv '^0$' && diff <(grep '^FAIL' "$w/hardware") "$w/known" || return 1
-  # Our own programs for the kernel say themselves what is wrong. `make -C tests/kernel` and `make -C tests/vu/programs`
-  # build them, with ps2dev.
-  for p in $(elfs tests/kernel tests/vu/programs); do
-    timeout 60 "$w/x64" --seconds 10 "$p" > "$w/own" 2>/dev/null; echo "$(basename "$p"): $(grep -c '^ok' "$w/own") right"
+  # Our own programs say themselves what is wrong. `make -C` with tests/kernel, tests/iop and tests/vu/programs builds
+  # them, with ps2dev.
+  # Without them everything else can still pass, so it has to be said.
+  [ -n "$(elfs tests/kernel)" ] || echo "NOT RUN: the programs of tests/kernel, which aren't built"
+  [ -n "$(find tests/iop/out -maxdepth 1 -type f 2>/dev/null)" ] || echo "NOT RUN: the programs of tests/iop, which aren't built"
+  [ -n "$(elfs tests/vu/programs)" ] || echo "NOT RUN: the programs of tests/vu/programs, which aren't built"
+  for p in $(elfs tests/kernel tests/vu/programs) $(find tests/iop/out -maxdepth 1 -type f 2>/dev/null | sort); do
+    timeout 60 "$w/x64" --seconds 15 --card "$w/card" $([[ $p != *.iso ]] || echo --disc) "$p" > "$w/own" 2>/dev/null; echo "$(basename "$p"): $(grep -c '^ok' "$w/own") right"
     grep '^WRONG' "$w/own" && return 1; grep -q '^done' "$w/own" || { echo "$p didn't come to its end"; return 1; }
   done
-  mapfile -t all < <(elfs "$tests/tests" "$samples" bench tests/kernel tests/vu/programs)
+  mapfile -t all < <(elfs "$tests/tests" "$samples" bench tests/kernel tests/iop tests/vu/programs)
   tests/compare.sh "$w/x64" "${all[@]}"
 }
 arm64() {

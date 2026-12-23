@@ -19,8 +19,22 @@ pub fn Machine.start_other(mut m: Machine, path: u32, count: u32, args: u32) nee
         m.stopped = true
         return m.look()
     }
+    m.start_fresh(entry, move all)
+}
+/// `ExecPS2`: the same with a program that is in the memory already, as a game's small starter does it.
+@overflow(wrap)
+pub fn Machine.start_loaded(mut m: Machine, entry: u32, gp: u32, count: u32, args: u32) needs { std.Unsafe, Host } {
+    let all: Vec<str> = []
+    for i in 0u32..(if count < 16 { count } else { 16 }) { all.push(m.mem.text(m.mem.word(args + i * 4), 255)) }
+    m.start_fresh(entry, move all)
+    m.cpu.set(4, sx(count))
+    m.cpu.set(5, sx(args))
+    m.cpu.set(28, sx(gp))
+}
+/// Nothing that the kernel knew of the old program is left.
+fn Machine.start_fresh(mut m: Machine, entry: u32, move args: Vec<str>) needs { std.Unsafe, Host } {
     m.kernel = Kernel.new()
-    m.kernel.args = move all
+    m.kernel.args = move args
     m.intc_mask = 0
     m.intc_stat = 0
     m.dmac.stat = 0
