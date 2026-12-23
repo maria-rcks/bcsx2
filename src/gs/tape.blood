@@ -36,7 +36,8 @@ fn Tape.interface(mut t: Tape, address: u32, x: u32) {
 }
 
 /// Starts a recording with the chip as it is now.
-pub fn GsPort.record(mut g: GsPort) needs { std.Unsafe } {
+pub fn GsPort.record(mut g: GsPort) needs { std.Unsafe, Host } {
+    g.catch_up()
     let to = std.bytes.Bytes.new()
     to.push_str(HEAD)
     for x in g.regs { to.push_u64_le(x) }
@@ -153,7 +154,8 @@ pub fn GsPort.play(mut g: GsPort, mut r: Reel, spare: u64) -> bool needs { std.U
 
 /// A number that changes with any bit of the graphics memory.
 @overflow(wrap)
-pub fn GsPort.sum(g: GsPort) -> u64 needs { std.Unsafe } {
+pub fn GsPort.sum(mut g: GsPort) -> u64 needs { std.Unsafe, Host } {
+    g.catch_up()
     let h: u64 = 0x9e3779b97f4a7c15
     for i in 0u64..524288u64 { h = (h ^ peek64(g.vram + i * 8)).rotate_left(29) * 0xbf58476d1ce4e5b9 }
     h

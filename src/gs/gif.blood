@@ -126,7 +126,7 @@ pub fn GsPort.feed(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
 pub fn GsPort.let_go(mut g: GsPort) needs { std.Unsafe, Host } {
     if g.gif.stalled || (g.gif.ctrl & 8) != 0 { return }
     // A quadword at a time goes through the room behind the graphics memory.
-    let room = g.vram + 0x400100
+    let room = g.vram + 0x400200
     if g.kicked.len() > 0 && !g.gif.busy(1) {
         let i: u64 = 0
         while i + 1 < g.kicked.len() {
@@ -225,6 +225,7 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
         if p.left == 0 && p.last { p.open = false }
     }
     g.gif.paths[slot] = p
+    g.hand_out()
     if g.tape.on && i > 0 { g.tape.packets(path, at, i) }
     i
 }

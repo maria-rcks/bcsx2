@@ -118,18 +118,23 @@ fn GsPort.settle_fast(mut g: GsPort) needs { std.Unsafe } {
     let end = g.draw.bw.to_i32() * 64
     g.fast && (g.draw.right < end || up(right) <= end)
 }
+/// How many sizes of the texture may be read.
+@inline fn Texture.sizes(t: Texture) -> u32 { if t.levels == 0 || t.far < 2 { 1 } else { t.levels + 1 } }
+/// The pages that size `k` of the texture reaches.
+@overflow(wrap)
+fn Texture.pages(t: Texture, k: u32) -> (u32, u32) {
+    let i = (k % 7).to_u64()
+    let rows = if t.wrap_v >= 2 { 1023u32 } else { (1u32 << t.th) - 1 }
+    // A texture wider than its buffer goes on in the next pages.
+    let columns = if t.wrap_u >= 2 { 1024u32 } else { 1u32 << t.tw }
+    let q = t.l.pages(t.base[i], t.bw[i], rows)
+    (q.0, q.1 + (columns >> t.l.wide))
+}
 /// Whether no part of the texture is in pages `p`.
 @overflow(wrap)
 fn GsPort.texture_apart(g: GsPort, p: (u32, u32)) -> bool {
-    let t = g.draw.tex
-    let last = if t.levels == 0 || t.far < 2 { 0u64 } else { t.levels.to_u64() }
-    for i in 0u64..last + 1 {
-        if i > 6 { return true }
-        let rows = if t.wrap_v >= 2 { 1023u32 } else { (1u32 << t.th) - 1 }
-        // A texture wider than its buffer goes on in the next pages.
-        let columns = if t.wrap_u >= 2 { 1024u32 } else { 1u32 << t.tw }
-        let q = t.l.pages(t.base[i], t.bw[i], rows)
-        q.1 += columns >> t.l.wide
+    for k in 0u32..g.draw.tex.sizes() {
+        let q = g.draw.tex.pages(k)
         if q.1 > 512 || !apart(p, q) { return false }
     }
     true
@@ -163,7 +168,7 @@ fn GsPort.settle_rows(mut g: GsPort) needs { std.Unsafe } {
     if g.rows_of == key && g.rows >= rows { return }
     g.rows_of = key
     g.rows = rows
-    let to = g.vram + BATCH + TEX_ROWS
+    let to = g.desk + TEX_ROWS
     for y in 0u32..rows { poke32(to + y.to_u64() * 4, t.l.line(t.base[0], t.bw[0], y)) }
 }
 
@@ -218,7 +223,7 @@ fn GsPort.collect(mut g: GsPort, s: Shape, ramps: Ramps, y: i32, a: (i32, i32), 
     let fb_row = g.draw.fb.line(g.draw.fb_base, g.draw.bw, y.to_u32())
     let z_row = g.draw.zb.line(g.draw.z_base, g.draw.bw, y.to_u32())
     let deep = g.draw.z_test != 1 || g.draw.z_write
-    let smooth = (mode & SMOOTH) != 0
+    let smooth = (mode & SMOOTH) != 0 && !s.one_color
     let textured = (mode & TEXTURED) != 0
     let fogged = (mode & FOGGED) != 0
     let first = std.simd.i32x8.from_array([a.0, a.0, b.0, b.0, a.0, a.0, b.0, b.0])
@@ -241,7 +246,7 @@ fn GsPort.collect(mut g: GsPort, s: Shape, ramps: Ramps, y: i32, a: (i32, i32), 
     let x = from
     while x <= to {
         if g.held == MOST { g.finish_batch(s) }
-        let at = g.vram + BATCH + g.held.to_u64() * 4
+        let at = g.desk + g.held.to_u64() * 4
         let xs = (x.to_u32() & 2044).to_u64() * 4
         let place = vs(x) + block_x()
         vput(at + DRAWN, pick(place >= first, pick(place <= last, vs(0 - 1), vs(0)), vs(0)))
@@ -292,11 +297,11 @@ fn GsPort.finish_batch(mut g: GsPort, s: Shape) needs { std.Unsafe } {
     let n = g.held.to_u64()
     g.held = 0
     if n == 0 { return }
-    let at = g.vram + BATCH
+    let at = g.desk
     let end = at + ((n + 7) & 0x1f8) * 4
     let mode = g.draw.mode
     if g.draw.z_test != 1 && !g.test_depth(at, end) { return }
-    if (mode & SMOOTH) == 0 {
+    if (mode & SMOOTH) == 0 || s.one_color {
         fill(at + RED, end - at, ((s.r.at >> 24) & 255).to_u32())
         fill(at + GREEN, end - at, ((s.g.at >> 24) & 255).to_u32())
         fill(at + BLUE, end - at, ((s.b.at >> 24) & 255).to_u32())
@@ -471,7 +476,7 @@ fn GsPort.nearest(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
 fn GsPort.fetch(g: GsPort, at: u64, end: u64, kind: u32, xs: u64, ys: u64, to: u64) needs { std.Unsafe } {
     let vram = g.vram
     let table = vram + X_TABLES + g.draw.tex.l.kind() * 8192
-    let rows = vram + BATCH + TEX_ROWS
+    let rows = g.desk + TEX_ROWS
     let p = at
     while p < end {
         let row = peek32(rows + (peek32(p + ys) & 1023).to_u64() * 4)
@@ -536,7 +541,7 @@ fn GsPort.four(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
 fn GsPort.fetch_four(g: GsPort, at: u64, end: u64, kind: u32) needs { std.Unsafe } {
     let vram = g.vram
     let table = vram + X_TABLES + g.draw.tex.l.kind() * 8192
-    let rows = vram + BATCH + TEX_ROWS
+    let rows = g.desk + TEX_ROWS
     let p = at
     while p < end {
         let x = peek32(p + X_LIST)
