@@ -29,12 +29,13 @@ x64() {
   tests/hardware.sh "$w/x64" > "$w/hardware"
   tail -n 1 "$w/hardware"
   grep -c '^ok' "$w/hardware" | grep -qv '^0$' && diff <(grep '^FAIL' "$w/hardware") "$w/known" || return 1
-  # Our own programs for the kernel say themselves what is wrong. `make -C tests/kernel` builds them, with ps2dev.
-  for p in $(elfs tests/kernel); do
+  # Our own programs for the kernel say themselves what is wrong. `make -C tests/kernel` and `make -C tests/vu/programs`
+  # build them, with ps2dev.
+  for p in $(elfs tests/kernel tests/vu/programs); do
     timeout 60 "$w/x64" --seconds 10 "$p" > "$w/own" 2>/dev/null; echo "$(basename "$p"): $(grep -c '^ok' "$w/own") right"
     grep '^WRONG' "$w/own" && return 1; grep -q '^done' "$w/own" || { echo "$p didn't come to its end"; return 1; }
   done
-  mapfile -t all < <(elfs "$tests/tests" "$samples" bench tests/kernel)
+  mapfile -t all < <(elfs "$tests/tests" "$samples" bench tests/kernel tests/vu/programs)
   tests/compare.sh "$w/x64" "${all[@]}"
 }
 arm64() {
