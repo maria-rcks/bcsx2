@@ -168,6 +168,7 @@ const REST_BITS: u64 = 0x3ffffffff
 }
 
 /// 25 digits of -1, 0 or 1. Nothing corrects the last one, so a result can be one off either way.
+/// The limits are the best that were found, and not quite right yet (docs/floats.md).
 @overflow(wrap)
 fn quotient(a: u32, b: u32) -> u64 {
     let d = b.to_u64() << (REST - 24).to_u64()
@@ -177,11 +178,12 @@ fn quotient(a: u32, b: u32) -> u64 {
     for _i in 0u32..25u32 {
         s = (s << 1) & REST_BITS
         c = (c << 1) & REST_BITS
-        let seen = glance(s, c, 2)
-        let (s1, c1) = if seen >= 1 { keep(s, c, ~d & REST_BITS, 1) } else if seen >= -1 { keep(s, c, 0, 0) } else { keep(s, c, d, 0) }
+        // From 3/8 on the digit is 1, and below -1/4 it is -1.
+        let seen = glance(s, c, 5)
+        let (s1, c1) = if seen >= 12 { keep(s, c, ~d & REST_BITS, 1) } else if seen >= -8 { keep(s, c, 0, 0) } else { keep(s, c, d, 0) }
         s = s1
         c = c1
-        q = if seen >= 1 { q * 2 + 1 } else if seen >= -1 { q * 2 } else { q * 2 - 1 }
+        q = if seen >= 12 { q * 2 + 1 } else if seen >= -8 { q * 2 } else { q * 2 - 1 }
     }
     q
 }
