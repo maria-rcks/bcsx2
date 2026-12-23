@@ -54,7 +54,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, std.tasks.Tasks,
     if file.len() > 0 { let _ = Host.copy_in(begin, file, file.len()) }
     let hands = if simple || card { 0 } else { hands_here(asked) }
     let team = if hands == 0 && !card { 0 } else { team_open() }
-    let memory = if card { Host.map(0, CARD_MEMORY, 3, quiet, -1, 0) } else { 0 }
+    let memory = if card { card_memory() } else { 0 }
     scope {
         // Those beyond `hands` go home at once.
         let a = fork { team_work(team, at, 0, hands) }
@@ -63,9 +63,9 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, std.tasks.Tasks,
         let d = fork { team_work(team, at, 3, hands) }
         let e = fork { team_work(team, at, 4, hands) }
         let f = fork { team_work(team, at, 5, hands) }
-        let g = fork { card_work(team, at, memory) }
+        let g = fork { card_work(if memory == 0 { 0 } else { team }, at, memory) }
         let out: u8 = 1
-        if card && !card_there(team) { std.sys.Stdio.eprintln("bcsx2: there is no graphics card that can draw this. ${reason(memory)}") } else {
+        if card && (memory == 0 || !card_there(team)) { std.sys.Stdio.eprintln("bcsx2: there is no graphics card that can draw this. ${reason(memory)}") } else {
             out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands)
         }
         team_close(team)
@@ -121,8 +121,10 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
     0
 }
 
+/// Why the card couldn't be opened, as far as `memory` says it.
 fn reason(memory: u64) -> str needs { std.Unsafe } {
     let out = std.bytes.Bytes.new()
+    if memory == 0 { return "" }
     for i in 0u64..4000u64 {
         let c = peek8(memory + i)
         if c == 0 { break }

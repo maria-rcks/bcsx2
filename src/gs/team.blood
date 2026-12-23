@@ -212,6 +212,7 @@ pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
     g.catch_up()
     g.count.pixels = g.pixels()
     g.team = 0
+    g.card = false
 }
 
 /// Whether a primitive that is wider than the buffer stays inside of the pages that its state uses.

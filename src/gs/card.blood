@@ -60,6 +60,12 @@ struct Collected {
 const NOWHERE: i32 = 4096
 const RUNS: u32 = 16
 
+/// Memory for the card worker, or 0.
+pub fn card_memory() -> u64 needs { std.Unsafe, Host } {
+    let at = Host.map(0, CARD_MEMORY, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
+    if at == std.u64.MAX { 0 } else { at }
+}
+
 /// Waits for the card worker to open the card. False when there is none.
 pub fn card_there(team: u64) -> bool needs { std.Unsafe } {
     if team == 0 { return false }
