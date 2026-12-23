@@ -13,8 +13,7 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 tests/vu/run.sh source "$w/src"
 (cd "$w/src" && blood --db "${MAC_STORE:-/tmp/bcsx2-mac-vu-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null)
-f=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt")
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "clang -c $f \$1 -o $out/parts/\$(basename \$1 .ll).o" _ {}
+tools/mac-objects.sh "$w/ir" "$out/parts"
 cp "${files[@]}" "$out/programs/"
 grep -v '^#' tests/vu/seeds | awk '{print $1, $2, $3}' > "$out/seeds"
 echo "$(basename "${files[0]}")" > "$out/load"

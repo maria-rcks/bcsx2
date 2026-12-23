@@ -24,7 +24,12 @@ const PASSES_AT: u64 = 0xc00000
 const DATA_AT: u64 = 0x1000000
 const DATA_SIZE: u64 = 0x800000
 const WHERE_AT: u64 = ARENA * 3
-pub const CARD_MEMORY: u64 = ARENA * 3 + 0x4000
+/// Three finished pictures, for the window.
+const PAGES_AT: u64 = ARENA * 3 + 0x10000
+const PAGE: u64 = 0x900000
+pub const CARD_MEMORY: u64 = PAGES_AT + PAGE * 3
+/// An order that isn't a primitive: a picture for the screen.
+const SHOW: u32 = 7
 
 // In the team's memory: a wish to have everything drawn, its answer, and whether there is a card.
 const WISH: u64 = 512
@@ -60,6 +65,12 @@ struct Collected {
 const NOWHERE: i32 = 4096
 const RUNS: u32 = 16
 
+/// Memory for the card worker, or 0.
+pub fn card_memory() -> u64 needs { std.Unsafe, Host } {
+    let at = Host.map(0, CARD_MEMORY, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
+    if at == std.u64.MAX { 0 } else { at }
+}
+
 /// Waits for the card worker to open the card. False when there is none.
 pub fn card_there(team: u64) -> bool needs { std.Unsafe } {
     if team == 0 { return false }
@@ -67,8 +78,9 @@ pub fn card_there(team: u64) -> bool needs { std.Unsafe } {
     seen(team + CARD) == 1
 }
 /// Lets the card draw from now on.
-pub fn GsPort.hire_card(mut g: GsPort, team: u64) needs { std.Unsafe } {
+pub fn GsPort.hire_card(mut g: GsPort, team: u64, memory: u64) needs { std.Unsafe } {
     g.hire(team, 1)
+    g.pages = memory + PAGES_AT
     g.card = g.team != 0
 }
 /// Waits until the card has written everything back.
@@ -81,7 +93,7 @@ fn GsPort.wait_for_card(mut g: GsPort) needs { std.Unsafe, Host } {
 
 /// The card worker. `memory` is CARD_MEMORY large.
 @overflow(wrap)
-pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Metal } {
+pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Metal, Window } {
     if team == 0 || memory == 0 { return }
     let card = card_open(vram, memory)
     if !card.there {
@@ -131,6 +143,22 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
                 card.upload(what, arena + DATA_AT + c.data, WHERE_AT, n)
                 c.passes += 1
                 c.data += (size + 255) & ~255u64
+            } else if peek32(at) == SHOW {
+                c.end_pass(mut card, memory)
+                if c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
+                let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
+                let w = peek32(at + 24)
+                let h = peek32(at + 28)
+                let row = row_of(w)
+                let _ = Host.copy(memory + what, at + 64, PASS)
+                let page = PAGES_AT + peek32(at + 16).to_u64() * PAGE
+                card.picture(what, page, WHERE_AT, w.to_u64() * h.to_u64())
+                c.passes += 1
+                if peek32(at + 20) != 0 { card.show_after(memory + page, w, h, row) }
+                card.commit(c.arena)
+                c.new_ones = 0
+                card.wait_for_picture()
+                card.pictured = card.count.commits
             } else if peek32(at) < UPLOAD {
                 let j = std.ffi.Ptr.from_raw<Order>(at + 16).read()
                 let again = team + STATES + peek32(team + CARD + 8).to_u64() * STATE + 1024
@@ -327,6 +355,65 @@ fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.
         card.commit(c.arena)
         c.new_ones = 0
     }
+}
+
+/// Pixels from one line of a finished picture to the next. The card wants them to begin at certain places.
+fn row_of(w: u32) -> u32 { (w + 63) & ~63u32 }
+/// Whether there is room for this picture.
+fn Screen.fits_page(s: Screen) -> bool { row_of(s.w).to_u64() * s.h.to_u64() * 4 <= PAGE }
+
+/// Asks the card for picture `s` in page `page`, and lets the window show it if `now`.
+@overflow(wrap)
+fn GsPort.order_picture(mut g: GsPort, s: Screen, page: u32, now: bool) needs { std.Unsafe, Host } {
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+    poke32(at, SHOW)
+    poke32(at + 16, page)
+    poke32(at + 20, if now { 1 } else { 0 })
+    poke32(at + 24, s.w)
+    poke32(at + 28, s.h)
+    // `Screen` in shader.blood.
+    let p = Pen { at: at + 64 }
+    for c in [s.one, s.two] {
+        write_layout(p.at, c.l)
+        p.at += 32
+        p.b(c.on)
+        for x in [c.base, c.bw, c.from_x, c.from_y, c.x, c.y, c.w, c.h, c.mag_x, c.mag_y, 0] { p.u(x) }
+    }
+    for x in [s.left, s.top, s.step, s.w, s.h] { p.u(x) }
+    p.b(s.halved)
+    p.b(s.bare)
+    p.u(s.back)
+    p.b(s.fixed)
+    p.u(s.weight)
+    p.u(row_of(s.w))
+    p.u(0)
+    g.sent += 1
+}
+fn GsPort.picture_by_card(mut g: GsPort, s: Screen) -> Picture needs { std.Unsafe, Host } {
+    g.order_picture(s, 0, false)
+    g.catch_up()
+    let wide = s.w.to_u64() * 4
+    let rgba: Vec<u8> = Vec.filled(wide * s.h.to_u64(), 0u8)
+    for y in 0u64..s.h.to_u64() {
+        let _ = Host.copy_out(mut rgba.items.slice_mut(y * wide, (y + 1) * wide), g.pages + y * row_of(s.w).to_u64() * 4, wide)
+    }
+    Picture { w: s.w, h: s.h, rgba: move rgba }
+}
+/// Lets the card put what is on the screen now into the window, without waiting. False when it can't.
+@overflow(wrap)
+pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
+    if !g.card { return false }
+    let s = g.screen()
+    if s.w == 0 || s.h == 0 { return true }
+    if !s.fits_page() { return false }
+    g.page = (g.page + 1) % 3
+    g.order_picture(s, g.page, true)
+    g.hand_out()
+    // The card may be one picture behind and not more, or the buttons would feel late.
+    while (g.slowest - g.shown).to_i32() < 0 { g.look_around() }
+    g.shown = g.sent
+    true
 }
 
 /// Writes numbers one after the other.

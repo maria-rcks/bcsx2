@@ -29,5 +29,14 @@ int main(void) {
     for (int k = 0; k < 6; k += 2) set(XYZ2, xyz(t[k], t[k + 1], 0));
     sprintf(name, "triangle %d,%d %d,%d %d,%d%s", t[0], t[1], t[2], t[3], t[4], t[5], aa ? " smooth" : ""); shapes(name, BLACK, WHITE, 16, 12);
   }
+  /* Smooth edges together with blending and the alpha test: which alpha counts? */
+  static const int ways[][3] = { {0, 128, 0}, {ABE, 128, 0}, {ABE, 64, 0}, {0, 64, 0}, {ABE, 0, 0}, {ABE, 0, 1}, {ABE, 64, 1}, {0, 0, 1} };
+  for (unsigned i = 0; i < sizeof ways / sizeof *ways; i++) {
+    begin(TRI | AA1 | ways[i][0]); set(RGBAQ, rgba(255, 255, 255, ways[i][1]));
+    if (ways[i][2]) set(TEST, 1 | 7 << 1 | 1 << 16 | 1 << 17); /* only where alpha isn't 0 */
+    set(XYZ2, xyz(23, 41, 0)); set(XYZ2, xyz(197, 23, 0)); set(XYZ2, xyz(61, 173, 0));
+    sprintf(name, "smooth%s, alpha %d%s", ways[i][0] ? " and blended" : "", ways[i][1], ways[i][2] ? ", tested" : ""); shapes(name, BLACK, WHITE, 16, 12);
+    numbers("  with alpha", 0, CT32, 3, 16);
+  }
   return 0;
 }

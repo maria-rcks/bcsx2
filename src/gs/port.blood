@@ -54,6 +54,10 @@ pub struct GsPort {
     pub staff: u32 = 0
     /// The one worker is a graphics card (card.blood).
     pub card: bool = false
+    /// Its finished pictures, the last one used, and the order that asked for it.
+    pub pages: u64 = 0
+    pub page: u32 = 0
+    pub shown: u32 = 0
     /// Single pixels are only listed, with their place and coverage.
     pub listing: bool = false
     pub dots: Vec<(i32, i32, u32)> = []
