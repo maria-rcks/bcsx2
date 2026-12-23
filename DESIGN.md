@@ -55,9 +55,10 @@ Programs call about 120 functions of the main kernel, and modules on the IOP. bc
 
 | File | Why |
 |---|---|
-| Mac window, input and sound output | AppKit calls back into classes and blocks from its own threads |
+| `src/app/mac.m`: window, sound output, keys and controllers, and for now putting the finished picture into the window | AppKit wants the first thread, and calls back into classes and blocks from its own threads |
+| `src/app/none.c`: the same calls without a window, for Linux | tests the pace, the sound's flow and a clean end where there is no Mac |
 
-Metal itself is called from Blood. Executable memory, shared memory and the fault handler need no C.
+What is shown, when, and at what speed is decided in Blood (`src/app/app.blood`). Executable memory, shared memory and the fault handler need no C.
 
 ## Why it can be faster than PCSX2
 

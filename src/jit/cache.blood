@@ -9,21 +9,21 @@ const TABLE_ENTRIES: u64 = 0x10000
 const FAULT_STACK: u64 = 0x10000
 const MAGIC: u64 = 0x32787363626a6974
 
-pub extern service Code {
+pub shareable extern service Code {
     @indirect fn visit(at: u64, mut cpu: Cpu, memory: u64, left: i64, code: u64) -> u64
     /// The same for other state than the main processor's: its address in the host.
     @indirect fn visit_state(at: u64, state: u64, memory: u64, left: i64, code: u64) -> u64
 }
-pub extern service Signals {
+pub shareable extern service Signals {
     fn sigaction(signal: i32, @ptr act: [u64], old: u64) -> i32 = "sigaction"
     fn sigaltstack(@ptr stack: [u64], old: u64) -> i32 = "sigaltstack"
     @c_symbol("bcsx2_fault_x64") fn on_x64() -> std.ffi.CFn<u64>
     @c_symbol("bcsx2_fault_arm64") fn on_arm64() -> std.ffi.CFn<u64>
 }
 @target(os: "linux")
-pub extern service CacheLinux { fn clear(from: u64, to: u64) = "__clear_cache" }
+pub shareable extern service CacheLinux { fn clear(from: u64, to: u64) = "__clear_cache" }
 @target(os: "macos")
-pub extern service CacheMac {
+pub shareable extern service CacheMac {
     fn protect(on: i32) = "pthread_jit_write_protect_np"
     fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
 }

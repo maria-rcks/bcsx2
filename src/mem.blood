@@ -33,12 +33,12 @@ pub shareable extern service Host {
 }
 
 @target(os: "linux")
-pub extern service HostLinux {
+pub shareable extern service HostLinux {
     fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
 }
 
 @target(os: "macos")
-pub extern service HostMac {
+pub shareable extern service HostMac {
     fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "shm_open"
     fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
 }
