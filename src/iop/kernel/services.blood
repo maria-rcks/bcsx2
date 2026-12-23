@@ -22,7 +22,7 @@ pub struct Services {
     pub sd: SdLibrary
 }
 /// A read or write between a module's driver and the main processor, in pieces.
-@derive(Copy) pub struct Moving { op: u32 = 0, fd: u32 = 0, at: u32 = 0, left: u32 = 0, done: u32 = 0 }
+@derive(Copy) pub struct Moving { op: u32 = 0, fd: u32 = 0, at: u32 = 0, left: u32 = 0, done: u32 = 0, entry: u32 = 0 }
 
 pub fn Services.new() -> Services {
     Services { prints: [], coming: [], queues: [], call_ids: Map.new(), open_calls: [], cd: CdLibrary.new(), pads: PadLibrary.new(), cards: CardLibrary.new(), sd: SdLibrary.new() }
@@ -42,6 +42,8 @@ const S_PAD: u32 = 13
 const S_PAD_2: u32 = 14
 const S_CARD: u32 = 15
 const S_LINE: u32 = 16
+/// The seventeen functions of our own drivers begin here.
+const S_DRIVER: u32 = 32
 
 fn Machine.services_start(mut m: Machine) needs { std.Unsafe, Host } {
     m.classes_write()
@@ -109,7 +111,7 @@ fn Machine.service(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         S_PAD_2 => m.iop_ret(buffer)
         S_CARD => m.serve_cards(number, buffer)
         S_LINE => m.iop_ret(1)
-        _ => m.iop_unknown(28, n)
+        _ => if n >= S_DRIVER { m.own_driver(n - S_DRIVER) } else { m.iop_unknown(28, n) }
     }
 }
 
@@ -127,6 +129,8 @@ fn Machine.serve_files(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
     let w = [m.iop_word(b), m.iop_word(b + 4), m.iop_word(b + 8), m.iop_word(b + 12)]
     let guest = w[0] < 32 && m.iop.k.files[w[0].to_u64()].kind == .Module
     m.iop_then(Frame { after: .FileDone })
+    let other = m.other_manager()
+    if other != 0 { return m.serve_files_elsewhere(number, b, other + 20) }
     match number {
         0 => m.io_by_name(D_OPEN, [b + 4, w[0], 0, 0], true)
         1 => m.io_by_number(D_CLOSE, w, true)
@@ -168,6 +172,35 @@ fn Machine.serve_files(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
     }
 }
 
+/// The same calls, when a module has replaced the file manager: its functions do the work, with data in pieces.
+@overflow(wrap)
+fn Machine.serve_files_elsewhere(mut m: Machine, number: u32, b: u32, functions: u32) needs { std.Unsafe, Host } {
+    let w = [m.iop_word(b), m.iop_word(b + 4), m.iop_word(b + 8), m.iop_word(b + 12)]
+    let bounce = m.iop.k.services.bounce
+    if number > 16 { return m.iop_ret(err(1)) }
+    let entry = m.iop_word(functions + (4 + number) * 4)
+    let f = Frame { after: .Answer }
+    match number {
+        0 => m.iop_run(entry, [b + 4, w[0], 0x1ff, 0], f)
+        2 | 3 => {
+            if number == 2 && w[3] != 0 {
+                m.mem.set_word(w[3] & 0x1ffffff, 0)
+                m.mem.set_word((w[3] & 0x1ffffff) + 4, 0)
+            }
+            m.iop.k.services.file = Moving { op: if number == 2 { D_READ } else { D_WRITE }, fd: w[0], at: w[1], left: w[2], entry }
+            m.move_piece()
+        }
+        5 => m.iop_run(entry, [w[0], w[1], b + 8, 0], f)
+        6 | 7 | 8 | 9 | 14 => m.iop_run(entry, [b, 0x1ff, 0, 0], f)
+        11 | 12 => {
+            m.iop.k.services.file = Moving { op: if number == 11 { D_DREAD } else { D_GETSTAT }, at: if number == 11 { w[1] } else { w[0] }, left: if number == 11 { 300 } else { 40 } }
+            m.iop_run(entry, [if number == 11 { w[0] } else { b + 4 }, bounce, 0, 0], Frame { after: .FileDone, a: 1 })
+        }
+        13 => m.iop_run(entry, [b + 44, b + 4, w[0], 0], f)
+        _ => m.iop_run(entry, w, f)
+    }
+}
+
 /// The next piece between a module's driver and the main processor.
 @overflow(wrap)
 fn Machine.move_piece(mut m: Machine) needs { std.Unsafe, Host } {
@@ -179,6 +212,7 @@ fn Machine.move_piece(mut m: Machine) needs { std.Unsafe, Host } {
         if from == 0 { return m.iop_ret(err(14)) }
         let _ = Host.copy(m.mem.iop + bounce.to_u64(), from, n.to_u64())
     }
+    if f.entry != 0 { return m.iop_run(f.entry, [f.fd, bounce, n, 0], Frame { after: .FileDone, a: 1 }) }
     m.iop_then(Frame { after: .FileDone, a: 1 })
     m.io_by_number(f.op, [f.fd, bounce, n, 0], false)
 }
@@ -201,7 +235,7 @@ fn Machine.file_done(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe, Host 
         if to == 0 { return m.iop_ret(err(14)) }
         let _ = Host.copy(to, m.mem.iop + bounce.to_u64(), n.to_u64())
     }
-    m.iop.k.services.file = Moving { op: v.op, fd: v.fd, at: v.at + n, left: v.left - n, done: v.done + n }
+    m.iop.k.services.file = Moving { op: v.op, fd: v.fd, at: v.at + n, left: v.left - n, done: v.done + n, entry: v.entry }
     if n == BOUNCE && v.left > n { return m.move_piece() }
     m.iop_ret(v.done + n)
 }

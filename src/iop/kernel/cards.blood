@@ -19,10 +19,10 @@ pub struct CardLibrary {
 pub struct CardFile { used: bool, port: u64, at: u32, mode: u32, entry: CardEntry }
 pub fn CardLibrary.new() -> CardLibrary { CardLibrary { open: [], listing: [] } }
 
-fn Machine.cards_start(mut m: Machine) {
+fn Machine.cards_start(mut m: Machine) needs { std.Unsafe, Host } {
     if m.iop.k.services.cards.on { return }
     m.iop.k.services.cards.on = true
-    m.iop.k.devices.push(Device { name: "mc", kind: .Card })
+    m.device_show("mc", .Card)
 }
 fn Machine.cards_serve(mut m: Machine, new: bool) needs { std.Unsafe, Host } {
     m.iop.k.services.cards.new = new

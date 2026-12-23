@@ -20,11 +20,68 @@ pub struct OpenFile {
     list: Vec<Listed>
 }
 
-fn Machine.devices_start(mut m: Machine) {
-    m.iop.k.devices.push(Device { name: "tty", kind: .Terminal })
-    m.iop.k.devices.push(Device { name: "rom", kind: .Rom })
-    m.iop.k.devices.push(Device { name: "cdrom", kind: .Disc })
-    if m.iop.host_folder >= 0 { m.iop.k.devices.push(Device { name: "host", kind: .Host }) }
+/// In the second processor's memory: 16 devices and 16 open files, as the console's file manager keeps them behind
+/// its code. A module that takes its place copies both from there. Then the table with our functions, and the devices.
+const DEVICE_LIST: u32 = 0x7600
+const FILE_LIST: u32 = 0x7640
+const OWN_OPERATIONS: u32 = 0x7740
+const OWN_DEVICES: u32 = 0x7790
+
+/// Makes one of our devices one that every module can use: a driver whose functions are ours.
+@overflow(wrap)
+fn Machine.device_show(mut m: Machine, name: str, kind: DeviceKind) needs { std.Unsafe, Host } {
+    let i: u32 = 0
+    while i < 15 && m.iop_word(DEVICE_LIST + i * 4) != 0 { i += 1 }
+    let at = OWN_DEVICES + i * 32
+    m.iop_put(at + 20, name)
+    let w = [at + 20, if kind == .Terminal { 3u32 } else { 0x10u32 }, 1u32, at + 20, OWN_OPERATIONS]
+    for k in 0u32..5u32 { m.iop_set_word(at + k * 4, w[k.to_u64()]) }
+    m.iop.k.devices.push(Device { name: name.clone(), kind, at })
+    let other = m.other_manager()
+    if other != 0 { return m.irq_later(m.iop_word(other + 20 + 20 * 4), at, 0) }
+    m.iop_set_word(DEVICE_LIST + i * 4, at)
+}
+
+/// The export table of the file manager, when a module has put itself in our place, or 0. Some register a table
+/// of their own, others write their functions into ours. So what counts is where "open" leads.
+@overflow(wrap)
+fn Machine.other_manager(m: Machine) -> u32 needs { std.Unsafe } {
+    let at = m.library_find(m.iop.k.tables[17] + 12, 1)
+    if at == 0 || m.iop_word(m.iop_word(at + 20 + 4 * 4)) == (OUR_CALL | (17 << 8) | 4) { 0 } else { at }
+}
+
+/// Function `op` of our own drivers: a file, and then what the operation needs.
+@overflow(wrap)
+fn Machine.own_driver(mut m: Machine, op: u32) needs { std.Unsafe, Host } {
+    let c = m.iop.cpu
+    let file = c.r[4]
+    if op < 2 { return m.iop_ret(0) }
+    let device = m.iop_word(file + 8)
+    let .Some(d) = m.iop.k.device_place(device) else { return m.iop_ret(err(19)) }
+    match op {
+        D_OPEN | D_DOPEN | D_REMOVE | D_MKDIR | D_RMDIR | D_GETSTAT | D_CHSTAT | D_FORMAT => {
+            let i = m.iop.k.free_file()
+            if i == 0 { return m.iop_ret(err(24)) }
+            let rest = if op == D_FORMAT { "" } else { m.iop_text(c.r[5], 255) }
+            // The number of our file goes into the last word of theirs.
+            if op == D_OPEN || op == D_DOPEN { m.iop_then(Frame { after: .Opened, a: file }) }
+            m.io_own(op, d, m.iop_word(file + 4), rest, [0, c.r[6], c.r[7], 0], i, false)
+        }
+        _ => m.io_by_number(op, [m.iop_word(file + 12), c.r[5], c.r[6], c.r[7]], false)
+    }
+}
+
+fn Machine.devices_start(mut m: Machine) needs { std.Unsafe, Host } {
+    for op in 0u32..17u32 { m.iop_set_word(OWN_OPERATIONS + op * 4, m.iop_stub(28, S_DRIVER + op)) }
+    m.device_show("tty", .Terminal)
+    m.device_show("rom", .Rom)
+    m.device_show("cdrom", .Disc)
+    if m.iop.host_folder >= 0 { m.device_show("host", .Host) }
+    for i in 0u32..2u32 {
+        m.iop_set_word(FILE_LIST + i * 16, i + 1)
+        m.iop_set_word(FILE_LIST + i * 16 + 8, OWN_DEVICES)
+        m.iop_set_word(FILE_LIST + i * 16 + 12, i)
+    }
     for _i in 0..32 { m.iop.k.files.push(OpenFile { list: [] }) }
     m.iop.k.files[0].used = true
     m.iop.k.files[1].used = true
@@ -41,6 +98,7 @@ fn path_parts(path: str) -> Option<(str, u32, str)> {
 }
 
 fn IopKernel.device_at(k: IopKernel, name: str) -> Option<u64> { k.devices.find_index({ x => x.name == name }) }
+fn IopKernel.device_place(k: IopKernel, at: u32) -> Option<u64> { k.devices.find_index({ x => x.at == at && x.kind != .Module }) }
 fn IopKernel.device_drop(mut k: IopKernel, name: str, at: u32) { k.devices.retain({ d => d.name != name && d.at != at }) }
 
 /// A whole file from one of our devices, and the time that reading it takes.
@@ -187,6 +245,13 @@ fn Machine.io_by_name(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { st
         let entry = m.iop_word(m.iop_word(at + 16) + op * 4)
         return m.iop_run(entry, [guest, name, a[1], a[2]], Frame { after: .Driver, a: op, b: i.to_u32(), c: 1 })
     }
+    m.io_own(op, d, unit, rest, a, i, ee)
+}
+
+/// An operation with a name on one of our own devices, for our file `i`.
+@overflow(wrap)
+fn Machine.io_own(mut m: Machine, op: u32, d: u64, unit: u32, rest: str, a: [u32; 4], i: u64, ee: bool) needs { std.Unsafe, Host } {
+    let kind = m.iop.k.devices[d].kind
     match kind {
         .Disc => match op {
             D_OPEN | D_DOPEN => {
