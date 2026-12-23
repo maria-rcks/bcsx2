@@ -194,7 +194,9 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop_set_word(INTRMAN_DATA, LINES)
     // The disc library has the drive's line. Ours needs no function there, but modules hook themselves in front of it.
     m.set_line_handler(IRQ_DISC, m.iop_stub(28, S_LINE) | 1, 0)
-    m.iop_plan(.VblankOn, IOP_SHOWN)
+    // Both processors see the same field, also after this one was started again.
+    let next = m.queue.due[Event.VblankOn.slot()]
+    m.iop_plan_at(.VblankOn, (if next == NEVER { m.cpu.cycles + m.video.shown } else { next }) / 8)
     m.services_start()
 }
 

@@ -104,6 +104,11 @@ sed -n 's/^[0-9]* pictures in [0-9]* ms: \([0-9]*\) not ready in time.*/\1/p' wi
 for p in int long mem float; do
   [ -f programs/bench-ee-$p.elf ] && nice -n 10 ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p: /"
 done
+# Our own program for the kernel says itself what is right: tests/kernel. Its memory maps take another way on a Mac than on Linux.
+if [ -f programs/kernel-calls.elf ]; then
+  own=$(./bcsx2 --seconds 10 programs/kernel-calls.elf 2>/dev/null); grep '^WRONG' <<< "$own" | sed 's/^/FAIL kernel: /'
+  grep -q '^done' <<< "$own" || echo "FAIL the kernel's program didn't come to its end"; echo "kernel: $(grep -c '^ok' <<< "$own") right"
+fi
 same=0; bad=0; left=0
 for p in programs/*.elf; do
   [ -f "$p" ] || continue

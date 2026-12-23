@@ -37,4 +37,6 @@ PCSX2 2.8.2 was downloaded as a program, to see which processor its Mac build is
 
 [gsKit](https://github.com/ps2dev/gsKit) (AFL 2.0): its example programs are run as tests. They aren't part of this repository.
 
+The numbers of the video modes are in ps2sdk's and gsKit's headers. How many lines and fields a second has in each was written from general knowledge of the television standards and of VESA's list of timings. No document was opened for them, and no console has confirmed them.
+
 The formats of CSO and CHD images, of LZMA and FLAC data, and of the file system on memory cards were written from the same general knowledge, and checked against files made by `chdman` 0.264 and cards written by ps2sdk's driver.

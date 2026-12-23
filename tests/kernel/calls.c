@@ -1,5 +1,5 @@
 // Kernel functions that commercial programs use and ps2sdk's own don't: alarms after the library's repair, the address
-// translation, the settings and a reset. Every line says ok or WRONG. No console has printed them yet: what is right comes from
+// translation, the settings, video modes, a reset and handing over to another program. Every line says ok or WRONG. No console has printed them yet: what is right comes from
 // ps2sdk's headers and ps2tek.
 #include <kernel.h>
 #include <stdio.h>
@@ -14,20 +14,106 @@ static int call(int n, int a, int b, int c, int d, int e) {
 	return v0;
 }
 static volatile int rang, theirs;
+static void wake(int id, unsigned short time, void *arg) { (void)id; (void)time; iSignalSema((int)arg); }
 static void ring(int id, unsigned short time, void *arg) { (void)id; (void)time; rang = (int)arg; }
 // Stands for the repaired functions of a library. They count on timer 3, so none of them may ever run here.
 static int never(void) { theirs++; return 0; }
 static void wait(int lines) { for (volatile int i = 0; i < lines * 2000; i++) if (rang) break; }
 
 // A function for exceptions, as the kernel calls it: notes Cause and BadVAddr, and goes on behind the instruction.
-unsigned cause, bad;
+volatile unsigned cause, bad;
 void skip(void);
 __asm__(".text\n.set push\n.set noreorder\n.set noat\n.globl skip\nskip:\n"
 	"mfc0 $26, $13\nla $27, cause\nsw $26, 0($27)\nmfc0 $26, $8\nla $27, bad\nsw $26, 0($27)\n"
 	"mfc0 $26, $14\naddiu $26, $26, 4\nmtc0 $26, $14\nsync.p\neret\nnop\n.set pop\n");
 static int code(void) { int c = (cause >> 2) & 31; cause = 0; return c; }
 
-int main(void) {
+// For a missing entry: writes one that leads to `lead`, for the address that the kernel left in EntryHi.
+volatile unsigned lead, came;
+void fill(void);
+__asm__(".text\n.set push\n.set noreorder\n.set noat\n.globl fill\nfill:\n"
+	"la $26, lead\nlw $26, 0($26)\nmtc0 $26, $2\naddiu $26, $26, 0x40\nmtc0 $26, $3\nmtc0 $0, $5\nsync.p\ntlbwr\nsync.p\n"
+	"la $27, came\nlw $26, 0($27)\naddiu $26, $26, 1\nsw $26, 0($27)\neret\nnop\n.set pop\n");
+static unsigned entry(void *at) { return (((unsigned)at & 0x1fffffff) >> 12) << 6 | 0x1f; }
+static unsigned char room[0x40000] __attribute__((aligned(0x20000)));
+// Loops, so that translated code runs into the place too.
+static unsigned sum(volatile unsigned *at, int n) { unsigned s = 0; for (int i = 0; i < n; i++) s = s * 3 + at[i]; return s; }
+static void maps(void) {
+	unsigned *a = (unsigned *)room, *b = (unsigned *)(room + 0x20000);
+	for (int i = 0; i < 0x4000; i++) { a[i] = i * 7; b[i] = i * 5; }
+	FlushCache(0);
+	int i = call(0x55, 0x1e000, 0x50000000, entry(a), entry(room + 0x10000), 0);
+	SAY("memory is also at a place that the program made", sum((unsigned *)0x50000000, 0x4000) == sum(a, 0x4000));
+	((volatile unsigned *)0x50000000)[9] = 99; ((volatile unsigned *)0x5000fff0)[0] = 98; FlushCache(0);
+	SAY("and what is written there is written", ((volatile unsigned *)a)[9] == 99 && ((volatile unsigned *)a)[0x3ffc] == 98);
+	call(0x56, i, 0x1e000, 0x50000000, entry(b), entry(b));
+	SAY("the place can lead elsewhere later", sum((unsigned *)0x50000000, 0x4000) == sum(b, 0x4000) && sum((unsigned *)0x50010000, 0x4000) == sum(b, 0x4000));
+	int k = call(0x55, 0, 0x51002000, entry(room + 0x1000), entry(room + 0x5000), 0);
+	SAY("pages of 4 KiB, which are smaller than some hosts'", sum((unsigned *)0x51002000, 0x400) == sum(a + 0x400, 0x400) && sum((unsigned *)0x51003000, 0x400) == sum(a + 0x1400, 0x400));
+	int d = call(0x55, 0, 0x52000000, (0x10000000 >> 12) << 6 | 0x17, (0x10000000 >> 12) << 6 | 0x17, 0);
+	*(volatile unsigned *)0x52000820 = 0x123; SAY("a device at another place", *(volatile unsigned *)0x10000820 == 0x123 && *(volatile unsigned *)0x52000820 == 0x123);
+	call(0x56, i, 0, 0, 0, 0); call(0x56, k, 0, 0, 0, 0); call(0x56, d, 0, 0, 0, 0);
+	call(0x0d, 2, (int)fill, 0, 0, 0); call(0x0d, 3, (int)fill, 0, 0, 0);
+	lead = entry(b); came = 0; unsigned got = *(volatile unsigned *)0x54000010;
+	SAY("a missing place is made by the program's own function", came == 1 && got == 4 * 5);
+	lead = entry(a); *(volatile unsigned *)0x55000020 = 77; FlushCache(0);
+	SAY("for a store too", came == 2 && ((volatile unsigned *)a)[8] == 77);
+	got = *(volatile unsigned *)0x54000014; SAY("and once is enough", came == 2 && got == 5 * 5);
+	call(0x0d, 2, 0, 0, 0, 0); call(0x0d, 3, 0, 0, 0, 0);
+}
+
+// How long a field is and how many lines pass in it, in every mode. The graphics chip says when one begins.
+static unsigned count(void) { unsigned c; __asm__ volatile("mfc0 %0, $9" : "=r"(c)); return c; }
+static void field(void) { *(volatile unsigned long *)0x12001000 = 8; while (!(*(volatile unsigned long *)0x12001000 & 8)); }
+static int near(unsigned a, unsigned b, unsigned by) { return a - b + by <= 2 * by; }
+static void videos(void) {
+	// A field in thousandths of a hertz and twice its lines: from the standards of television and VESA.
+	static const struct { short mode, both; unsigned rate, halves; const char *name; } all[] = {
+		{ 3, 1, 50000, 625, "PAL" }, { 0x50, 0, 59940, 1050, "480p" }, { 0x51, 1, 59940, 1125, "1080i" }, { 0x52, 0, 59940, 1500, "720p" },
+		{ 0x53, 0, 50000, 1250, "576p" }, { 0x1a, 0, 59940, 1050, "VGA" }, { 0x1c, 0, 75000, 1000, "VGA with 75 fields" }, { 2, 1, 59940, 525, "NTSC" } };
+	for (int i = 0; i < 8; i++) {
+		SetGsCrt(all[i].both, all[i].mode, 0);
+		field(); field();
+		*(volatile unsigned *)0x10000810 = 0x83; *(volatile unsigned *)0x10000800 = 0;
+		unsigned from = count(); field(); field(); unsigned took = count() - from, lines = *(volatile unsigned *)0x10000800;
+		unsigned right = (unsigned)(294912000ull * 2000 / all[i].rate);
+		char what[80]; sprintf(what, "%s: as long as it should be, with its lines", all[i].name);
+		SAY(what, near(took, right, right / 1000) && near(lines, all[i].halves, 1));
+	}
+	rang = 0; SetGsCrt(1, 3, 0); field(); field(); unsigned from = count(); call(0xfc, 100, (int)ring, 81, 0, 0); while (!rang && count() - from < 9000000); from = count() - from;
+	SAY("an alarm counts PAL's lines", rang == 81 && near(from, 1887437, 6000));
+	SetGsCrt(1, 2, 0); field(); field();
+}
+
+// The program hands over to itself, as a game's starter does to the game. These keep their values: the start only clears what
+// has none. `old` counts what the first program's thread and handler still do.
+static volatile int old = 1, first = -1;
+static int late(int cause) { (void)cause; old++; return 0; }
+static void forever(void *arg) { (void)arg; for (;;) old++; }
+static int sema(void) { ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; return CreateSema(&s); }
+static void hand_over(void) {
+	static unsigned char stack[4096] __attribute__((aligned(16)));
+	extern void __start(void);
+	ee_thread_t t; memset(&t, 0, sizeof t); t.func = forever; t.stack = stack; t.stack_size = sizeof stack; t.gp_reg = &_gp; t.initial_priority = 0x40;
+	StartThread(CreateThread(&t), 0); AddIntcHandler(2, late, 0); EnableIntc(2);
+	field(); field(); SAY("a handler of its own runs", old > 1);
+	static char *args[] = { "starter", "again", "and more" }; old = 1; FlushCache(0);
+	call(7, (int)__start, (int)&_gp, 3, (int)args, 0);
+}
+static int second(int count, char **args) {
+	int same = sema() == first; // before anything is printed, because the library makes some for that
+	SAY("a program that another one started gets what it was given", count == 3 && !strcmp(args[0], "starter") && !strcmp(args[2], "and more"));
+	SAY("it has the first thread, and semaphores count from the beginning", GetThreadId() == 1 && same);
+	rang = 0; call(0xfc, 200, (int)ring, 82, 0, 0); field(); field();
+	ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; int id = CreateSema(&s); call(0xfc, 100, (int)wake, id, 0, 0); WaitSema(id);
+	SAY("the threads and handlers of the one before are gone", rang == 82 && old == 1);
+	printf("done\n");
+	return 0;
+}
+
+int main(int count, char **args) {
+	if (count == 3 && !strcmp(args[1], "again")) return second(count, args);
+	first = sema(); DeleteSema(first);
 	for (int n = 0xfc; n <= 0xff; n++) call(0x74, n, (int)never, 0, 0, 0);
 	call(0x74, 0x12c, (int)never, 0, 0, 0);
 	rang = 0; int id = call(0xfc, 20, (int)ring, 77, 0, 0); wait(400);
@@ -46,6 +132,8 @@ int main(void) {
 	ee_kmode_enter(); *(volatile unsigned *)0x80078010 = 0x12345678; unsigned corner = *(volatile unsigned *)0xffff8010; ee_kmode_exit();
 	SAY("the kernel's corner is also at the end of the addresses", corner == 0x12345678);
 
+	maps();
+	videos();
 	ConfigParam c; memset(&c, 0, sizeof c); GetOsdConfigParam(&c);
 	SAY("the owner speaks English", c.japLanguage == 1 && c.version == 1 && c.language == LANGUAGE_ENGLISH && c.screenType == TV_SCREEN_43);
 	unsigned char in[4] = { 0, 0x90, 2, 9 }, out[4] = { 1, 1, 1, 1 };
@@ -70,6 +158,6 @@ int main(void) {
 	SAY("a reset empties the channel to the graphics chip", *(volatile unsigned *)0x1000a020 == 0);
 	rang = 0; call(0xfc, 20, (int)ring, 79, 0, 0); wait(400);
 	SAY("and alarms go on after it", rang == 79);
-	printf("done\n");
+	hand_over();
 	return 0;
 }

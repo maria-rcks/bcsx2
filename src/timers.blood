@@ -9,10 +9,12 @@ pub struct Timers {
     /// The count at `since`, in cycles.
     pub count: [u32; 4] = [0; 4]
     pub since: [u64; 4] = [0; 4]
+    /// Cycles of a line of the picture.
+    line: u64 = 18743
 }
 
 fn Timers.step(t: Timers, i: u64) -> u64 {
-    match t.mode[i & 3] & 3 { 0 => 2, 1 => 32, 2 => 512, _ => LINE }
+    match t.mode[i & 3] & 3 { 0 => 2, 1 => 32, 2 => 512, _ => t.line }
 }
 fn Timers.runs(t: Timers, i: u64) -> bool { (t.mode[i & 3] & 0x80) != 0 }
 

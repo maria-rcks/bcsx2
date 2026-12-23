@@ -57,6 +57,8 @@ pub shareable extern service HostMac {
     pub iop: u64
     pub vu: u64
     pub vram: u64
+    /// The places that the program itself has made for memory or devices. See maps.blood.
+    pub views: u64
 }
 
 /// The number of the system's last error.
@@ -115,10 +117,13 @@ pub fn Mem.open(mut why: str) -> Option<Mem> needs { std.Unsafe, Host, HostLinux
     }
     // The kernel's own corner, which it reaches with a negative distance from zero.
     if Host.map(base + 0xffff8000, 0x8000, 3, 0x11, fd, 0x78000) != base + 0xffff8000 { return .None }
+    let views = Host.map(0, 0x4000, 3, if mac { 0x1002 } else { 0x22 }, -1, 0)
+    if views == std.u64.MAX { return .None }
+    poke32(views + 4, fd.to_u32())
     let rest = Host.map(0, 0x450000, 3, 1, fd, vu_at.to_i64())
     if rest == std.u64.MAX { return .None }
     why = ""
-    .Some(Mem { base, ram: base, pad: base + 0x70000000, iop: base + 0x1c000000, vu: rest, vram: rest + 0x10000 })
+    .Some(Mem { base, ram: base, pad: base + 0x70000000, iop: base + 0x1c000000, vu: rest, vram: rest + 0x10000, views })
 }
 
 @inline pub fn peek8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
@@ -132,12 +137,19 @@ pub fn Mem.open(mut why: str) -> Option<Mem> needs { std.Unsafe, Host, HostLinux
 
 /// The host address of a console address in RAM, IOP RAM or the scratchpad, for an access of `size`
 /// bytes (a power of two) that is aligned to it. 0 for a device or nothing.
-@inline pub fn Mem.at(m: Mem, address: u32) -> u64 {
+@inline pub fn Mem.at(m: Mem, address: u32) -> u64 needs { std.Unsafe } {
+    let at = m.usual_at(address)
+    if at != 0 { at } else { m.view_at(address) }
+}
+/// The same without the places that the program made itself.
+@inline pub fn Mem.usual_at(m: Mem, address: u32) -> u64 {
     let physical = address & 0x1fffffff
-    if physical < 0x2000000 && (address >> 28) != 7 { return m.ram + physical.to_u64() }
+    // Below 40000000 and from 80000000 to c0000000. What is elsewhere has a place of its own, or none.
+    let usual = ((0x33u32 >> (address >> 29)) & 1) != 0
+    if physical < 0x2000000 && usual { return m.ram + physical.to_u64() }
     if (address >> 28) == 3 { return m.ram + (address & 0x1ffffff).to_u64() }
     if (address >> 28) == 7 { return m.pad + (address & 0x3fff).to_u64() }
-    if (physical >> 21) == 0xe0 { return m.iop + (physical & 0x1fffff).to_u64() }
+    if (physical >> 21) == 0xe0 && usual { return m.iop + (physical & 0x1fffff).to_u64() }
     if address >= 0xffff8000 { return m.ram + 0x78000 + (address & 0x7fff).to_u64() }
     0
 }
