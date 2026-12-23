@@ -13,7 +13,7 @@ const VU0_HERE: u8 = 33
 fn can_cop2(op: u32) -> bool {
     if (op >> 26) != 0x12 { return true }
     if (op >> 25) == 0x25 { return vu_can(op) || divides(op) || waits_for_q(op) }
-    match (op >> 21) & 31 { 1 | 5 => true, 2 => ((op >> 11) & 31) < 19, 6 => ((op >> 11) & 31) < 16, _ => false }
+    match (op >> 21) & 31 { 1 | 5 => true, 2 => ((op >> 11) & 31) < 19, 6 => ((op >> 11) & 31) <= 16, _ => false }
 }
 
 /// VDIV and VWAITQ.
@@ -52,6 +52,14 @@ fn Work.q_from_before(mut w: Work) {
     w.a.compare_word(w.a.plan.t0, 0)
     w.f_unless(.Ne)
     w.q_seen = true
+}
+/// Two of the status flags are the divider's. So nobody may touch them here while a quotient is on its
+/// way: then the interpreter does it.
+fn Work.q_unless_waiting(mut w: Work) {
+    if w.q_due != 0 {
+        let from = w.a.jump()
+        w.f_side(from)
+    } else { w.q_from_before() }
 }
 /// At the end of a block, with everything stored: puts the quotient in place, or notes how many
 /// cycles are left and says so. Then Blood has to have a look before the next block.
@@ -138,12 +146,7 @@ fn Work.cop2(mut w: Work, op: u32) {
         }
         2 => {
             // Two of the status flags are the divider's.
-            if rd == 16 {
-                if w.q_due != 0 {
-                    let from = w.a.jump()
-                    w.f_side(from)
-                } else { w.q_from_before() }
-            }
+            if rd == 16 { w.q_unless_waiting() }
             let state = w.vu0()
             if rt == 0 { return }
             w.a.word_at(false, w.a.plan.t0, state, match rd { 16 => VU_STATUS, 17 => VU_MAC, 18 => VU_CLIP, _ => VU_VI + rd * 4 })
@@ -151,11 +154,20 @@ fn Work.cop2(mut w: Work, op: u32) {
             w.a.sign32(d, w.a.plan.t0)
         }
         _ => {
+            // Of the status flags only the sticky half can be written, also by games that clear them for
+            // every triangle.
+            if rd == 16 { w.q_unless_waiting() }
             let s = w.read(rt)
             w.a.mov(w.a.plan.t0, s)
-            w.a.word_and(w.a.plan.t0, 0xffff)
+            w.a.word_and(w.a.plan.t0, if rd == 16 { 0xfc0 } else { 0xffff })
             let state = w.vu0_after(w.a.plan.t0)
-            if rd != 0 { w.a.word_at(true, w.a.plan.t0, state, VU_VI + rd * 4) }
+            if rd == 16 {
+                let t2 = w.a.plan.t2
+                w.a.word_at(false, t2, state, VU_STATUS)
+                w.a.alu_imm(.And, t2, t2, 0x3f)
+                w.a.alu(.Or, w.a.plan.t0, w.a.plan.t0, t2)
+                w.a.word_at(true, w.a.plan.t0, state, VU_STATUS)
+            } else if rd != 0 { w.a.word_at(true, w.a.plan.t0, state, VU_VI + rd * 4) }
         }
     }
 }
