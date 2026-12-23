@@ -78,6 +78,7 @@ pub struct Gpu {
     draw: Obj = NOTHING
     store: Obj = NOTHING
     flat: Obj = NOTHING
+    screen: Obj = NOTHING
     fill: Obj = NOTHING
     /// The tiles' two images, and their size.
     color: Obj = NOTHING
@@ -89,6 +90,8 @@ pub struct Gpu {
     given: Vec<Obj> = []
     arenas: Vec<u32> = []
     until: f64 = 0.0
+    /// How many command buffers there were with the last picture.
+    pictured: u64 = 0
     pub count: CardCount = CardCount {}
 }
 
@@ -102,6 +105,17 @@ fn pipeline(device: Obj, library: Obj, vertex: std.ffi.CStr, fragment: std.ffi.C
         for i in 0u64..2u64 { Metal.set_format(Metal.at(Metal.attachments(recipe), i), R32_UINT) }
         let error: u64 = 0
         let made = Metal.pipeline(device, recipe, mut error)
+        if made is .None { say(memory, error) }
+        return made
+    }
+    .None
+}
+
+fn kernel(device: Obj, library: Obj, name: std.ffi.CStr, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let .Some(f) = Metal.function(library, Metal.string(Metal.string_class(), name)) else { return .None }
+        let error: u64 = 0
+        let made = Metal.kernel(device, f, mut error)
         if made is .None { say(memory, error) }
         return made
     }
@@ -141,11 +155,9 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
             let .Some(load) = pipeline(device, library, c"whole_v", c"load_f", memory) else { return c }
             let .Some(draw) = pipeline(device, library, c"prim_v", c"prim_f", memory) else { return c }
             let .Some(store) = pipeline(device, library, c"whole_v", c"store_f", memory) else { return c }
-            let .Some(f) = Metal.function(library, Metal.string(Metal.string_class(), c"load_k")) else { return c }
-            let .Some(fill) = Metal.kernel(device, f, mut error) else {
-                say(memory, error)
-                return c
-            }
+            let .Some(fill) = kernel(device, library, c"load_k", memory) else { return c }
+            let .Some(screen) = kernel(device, library, c"picture_k", memory) else { return c }
+            c.screen = screen
             c.fill = fill
             let .Some(flat) = pipeline(device, library, c"prim_v", c"flat_f", memory) else { return c }
             c.flat = flat
@@ -227,9 +239,20 @@ fn Gpu.upload(mut c: Gpu, what: u64, data: u64, places: u64, n: u64) needs { std
         let pool = Metal.pool_push()
         defer Metal.pool_pop(pool)
         c.count.uploads += 1
+        c.compute(c.fill, what, data, places, n)
+    }
+}
+/// Turns graphics memory into the picture for the screen, `n` pixels, at place `to` of the card's memory.
+fn Gpu.picture(mut c: Gpu, what: u64, to: u64, places: u64, n: u64) needs { std.Unsafe, Metal } { c.compute(c.screen, what, to, places, n) }
+/// Lets the window show the memory at `at` when the card is done with everything written so far.
+fn Gpu.show_after(c: Gpu, at: u64, w: u32, h: u32, row: u32) needs { std.Unsafe, Window } {
+    if std.os.target() is .MacOs { Window.show_after(c.commands.raw, at, w, h, row) }
+}
+fn Gpu.compute(mut c: Gpu, what_runs: Obj, what: u64, data: u64, places: u64, n: u64) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
         if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
         let e = Metal.compute(c.commands)
-        Metal.use_kernel(e, c.fill)
+        Metal.use_kernel(e, what_runs)
         Metal.compute_buffer(e, c.vram, 0, 0)
         Metal.compute_buffer(e, c.memory, what, 1)
         Metal.compute_buffer(e, c.memory, data, 2)
@@ -251,9 +274,18 @@ fn Gpu.commit(mut c: Gpu, k: u32) needs { std.Unsafe, Metal } {
 }
 /// Waits until the card is done with arena `k`. It works through what it has in order.
 fn Gpu.wait(mut c: Gpu, k: u32) needs { std.Unsafe, Metal } {
+    let n: u64 = 0
+    for i in 0..c.given.len() { if c.arenas[i] == k { n = i + 1 } }
+    c.finish(n)
+}
+/// Waits for the previous picture, so that never more than one is on its way.
+fn Gpu.wait_for_picture(mut c: Gpu) needs { std.Unsafe, Metal } {
+    let done = c.count.commits - c.given.len()
+    if c.pictured > done { c.finish(c.pictured - done) }
+}
+/// Waits for the first `n` command buffers that the card still has.
+fn Gpu.finish(mut c: Gpu, n: u64) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
-        let n: u64 = 0
-        for i in 0..c.given.len() { if c.arenas[i] == k { n = i + 1 } }
         if n == 0 { return }
         let pool = Metal.pool_push()
         for i in 0..n {

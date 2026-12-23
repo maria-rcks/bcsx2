@@ -237,4 +237,23 @@ kernel void load_k(uint i [[thread_position_in_grid]], device uint *vram [[buffe
   atomic_fetch_and_explicit(word, ~mask, memory_order_relaxed);
   atomic_fetch_or_explicit(word, (c << low) & mask, memory_order_relaxed);
 }
+
+// The picture for the screen (`picture` in show.blood).
+struct Circuit { Place l; uint on, base, bw, from_x, from_y, x, y, w, h, mag_x, mag_y, pad; };
+struct Screen { Circuit c[2]; uint left, top, step, w, h, halved, bare, back, fixed, weight, row, pad; };
+static bool lit(constant Circuit &c, uint x, uint y) { return c.on && x >= c.x && y >= c.y && x < c.x + c.w && y < c.y + c.h; }
+static uint shown(constant Circuit &c, uint x, uint y, uint halved, device const uint *vram, constant uint *where) {
+  uint line = (y - c.y) / c.mag_y; if (halved) line >>= 1;
+  Place l = c.l; uint raw = get(l, place(l, c.base, c.bw, (c.from_x + (x - c.x) / c.mag_x) & 2047, (c.from_y + line) & 2047, where), vram);
+  return l.bits == 32 ? raw : l.bits == 24 ? raw | 0x80000000 : wide(raw);
+}
+kernel void picture_k(uint i [[thread_position_in_grid]], device const uint *vram [[buffer(0)]], constant Screen &s [[buffer(1)]], device uint *to [[buffer(2)]], constant uint *where [[buffer(4)]]) {
+  uint h = i % s.w, v = i / s.w, x = s.left + h * s.step, y = s.top + v;
+  uint under = !s.bare && lit(s.c[1], x, y) ? shown(s.c[1], x, y, s.halved, vram, where) : s.back, out = under;
+  if (lit(s.c[0], x, y)) {
+    uint over = shown(s.c[0], x, y, s.halved, vram, where), part = s.fixed ? s.weight : capped((over >> 24) * 2); out = 0;
+    for (uint k = 0; k < 24; k += 8) out |= ((((over >> k) & 255) * part + ((under >> k) & 255) * (255 - part) + 127) / 255) << k;
+  }
+  to[v * s.row + h] = out | 0xff000000;
+}
 "#

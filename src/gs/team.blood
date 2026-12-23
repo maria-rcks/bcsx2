@@ -204,6 +204,7 @@ pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe } {
     g.staff = hands
     g.sent = peek32(team + HANDED)
     g.slowest = g.sent
+    g.shown = g.sent
     g.stale = true
 }
 

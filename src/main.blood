@@ -87,7 +87,7 @@ fn options(args: Vec<str>) -> Options {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, Metal, std.tasks.PoolTasks } { return play(args) } } }
+    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, Metal, Window, std.tasks.PoolTasks } { return play(args) } } }
     let o = options(args)
     if o.window && !o.background && o.cards.is_empty() && std.os.target() is .MacOs {
         // One card that is always there, where a Mac keeps such things.
@@ -221,7 +221,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let e = fork { team_work(team, vram, 4, hands) }
         let f = fork { team_work(team, vram, 5, hands) }
         let g = fork { card_work(if memory == 0 { 0 } else { team }, vram, memory) }
-        if !o.metal { m.gs.hire(team, hands) } else if memory != 0 && card_there(team) { m.gs.hire_card(team) } else {
+        if !o.metal { m.gs.hire(team, hands) } else if memory != 0 && card_there(team) { m.gs.hire_card(team, memory) } else {
             std.sys.Stdio.eprintln("bcsx2: no graphics card can draw this, so the processor does. ${reason(memory)}")
         }
         if !o.times.is_empty() || !o.parts.is_empty() { m.spent_begin() }
