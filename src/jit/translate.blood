@@ -44,6 +44,8 @@ const AT_DIVIDER: u32 = 1872
     q_owner: [u8; 8] = [0; 8]
     q_used: [u32; 8] = [0; 8]
     q_dirty: u32 = 0
+    /// The same places can hold registers of VU0, and these are newer than its state: see cop2.blood.
+    v_dirty: u64 = 0
 }
 
 /// Code that is only reached when something unusual happens, written behind the block.
@@ -128,8 +130,11 @@ fn Work.place(mut w: Work) -> u64 {
     // A free place, or the one that wasn't used for longest.
     let best: u64 = 0
     let oldest = 0xffffffffu32
+    let needed = w.holds_vu0()
     for i in 0..w.a.plan.pool.to_u64() {
         if w.h.owner[i] == 0 { return i }
+        // Registers of VU0 may have to go back there.
+        if needed && w.h.owner[i] == VU0_HERE { continue }
         if w.h.used[i] < oldest {
             oldest = w.h.used[i]
             best = i
