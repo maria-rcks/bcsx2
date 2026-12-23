@@ -1,0 +1,890 @@
+/// Translates a vector unit's programs into machine code, block by block, from the plan that
+/// `plan_block` makes. The interpreter stays the reference and does what isn't here.
+namespace bcsx2
+
+/// Why a block came back, in the low byte of its answer. The rest is a number.
+const VN_TIME: u64 = 0
+const VN_LINK: u64 = 1
+const VN_INTERPRET: u64 = 2
+const VN_KICK: u64 = 3
+const VN_ENDS: u64 = 4
+const VN_FIND: u64 = 5
+
+/// A translated block. The same instructions with other pipelines before them are another block.
+@derive(Copy) struct VuBlock { image: u64, shape: VuShape, pc: u32, which: u32, code: u64, after: VuShape }
+/// A jump at `at` to a block that may not exist yet.
+@derive(Copy) struct VuJoin { at: u64, image: u64, shape: VuShape, pc: u32, which: u32 }
+/// A place where the interpreter takes over: before step `step` of a block, with this many results of
+/// flags and clip flags made and already put into place. `behind` says what the instruction before it
+/// began: a branch, whose target is in `next` then, the end, or a packet.
+@derive(Copy) struct VuSide { block: u32, step: u32, macs: u32, macs_seen: u32, clips: u32, clips_seen: u32, behind: VuExit }
+/// A block that is needed, for the main loop to translate.
+@derive(Copy) struct VuWish { which: u32, pc: u32, shape: VuShape, image: u64 }
+
+pub struct VuNative {
+    pub on: bool = false
+    blocks: Vec<VuBlock>
+    /// Block number plus one, or 0 for what can't be translated.
+    find: Map<u64, u32>
+    joins: Vec<VuJoin>
+    wishes: Vec<VuWish>
+    /// Joins that can be connected, and to which block.
+    ready: Vec<(u64, u32)>
+    sides: Vec<VuSide>
+    resets: u64 = 0
+    /// What the code memory of each unit holds, as one number, and whether that has to be looked at
+    /// again.
+    image: [u64; 2] = [0; 2]
+    pub changed: [bool; 2] = [true; 2]
+    /// Run every block in the interpreter too and compare.
+    pub twice: bool = false
+    /// Instructions in one block at most.
+    pub most: u64 = 48
+    /// What was different first.
+    pub wrong: str = ""
+    pub compared: u64 = 0
+    pub entered: u64 = 0
+    pub interpreted: u64 = 0
+}
+pub fn VuNative.off() -> VuNative { VuNative { blocks: [], find: Map.new(), joins: [], sides: [], wishes: [], ready: [] } }
+
+@overflow(wrap)
+fn mix(h: u64, x: u64) -> u64 {
+    let a = (h ^ x) * 0x9e3779b97f4a7c15
+    a ^ (a >> 32)
+}
+
+/// Whether machine code can do this pair of instructions.
+fn vu_native_can(upper: u32, lower: u32, which: u32) -> bool {
+    let low = upper & 63
+    let id = special(upper)
+    let up = upper_plan(upper).math != .None || low == 0x2e || (low >= 0x3c && ((id >= 0x10 && id < 0x18) || id == 0x1d || id == 0x1f || id == 0x2e || id == 0x2f))
+    if !up { return false }
+    if (upper >> 31) != 0 { return true }
+    if (lower >> 31) == 0 {
+        return match lower >> 25 {
+            0x00 | 0x01 | 0x04 | 0x05 | 0x08 | 0x09 | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x1a | 0x1b | 0x1c => true
+            0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2c | 0x2d | 0x2e | 0x2f => true
+            _ => false
+        }
+    }
+    match lower & 63 {
+        0x30 | 0x31 | 0x32 | 0x34 | 0x35 => true
+        0x3c | 0x3d | 0x3e | 0x3f => match special(lower) {
+            0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x3b | 0x3c | 0x3d | 0x3e | 0x3f | 0x68 | 0x69 => true
+            0x64 | 0x6c | 0x7b => which == 1
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// One block on its way to machine code.
+struct VuWork {
+    a: Asm
+    made: VuMade
+    which: u32
+    /// Places that leave for the interpreter: where, the cycles used by then, and the state.
+    sides: Vec<(u32, u32, VuSide)>
+    /// Results of flags so far, and how many of them are in place. The same for clip flags.
+    macs: u32
+    macs_seen: u32 = 0
+    clips: u32
+    clips_seen: u32 = 0
+    /// Where the lower half finds the vector register that the upper one has just written.
+    moved: u32 = 0
+}
+
+/// Room in `spare` behind that of the routine for carries: the old value of a vector register.
+const VU_OLD: u32 = 896
+
+@inline fn VuWork.r(w: VuWork, i: u32) -> u32 { w.a.pool(i) }
+@inline fn vi_at(r: u32) -> u32 { VU_VI + (r & 15) * 4 }
+fn VuWork.vf_at(w: VuWork, r: u32) -> u32 { if r != 0 && r == w.moved { VU_OLD } else { (r & 31) * 16 } }
+
+/// Writes 16 bits from host register `s`, which is changed.
+fn VuWork.put_vi(mut w: VuWork, r: u32, s: u32) {
+    if (r & 15) == 0 { return }
+    w.a.alu_imm(.And, s, s, 0xffff)
+    w.a.put32(s, vi_at(r))
+}
+
+/// Puts flags into place that have arrived: the last one's, and any of them in the sticky ones.
+@overflow(wrap)
+fn VuWork.see_macs(mut w: VuWork, upto: u32) {
+    if upto == w.macs_seen { return }
+    let t0 = w.a.plan.t0
+    let t2 = w.a.plan.t2
+    let all = w.r(0)
+    for j in w.macs_seen..upto {
+        w.a.get32(t2, VU_MAC_NEW + (j & 7) * 4)
+        if j == w.macs_seen { w.a.mov(all, t2) } else { w.a.alu(.Or, all, all, t2) }
+    }
+    w.a.put32(t2, VU_MAC)
+    w.any(t2)
+    w.any(all)
+    w.a.shift(.Left, true, all, all, 6)
+    w.a.alu(.Or, all, all, t2)
+    w.a.get32(t0, VU_STATUS)
+    w.a.alu_imm(.And, t0, t0, 0xff0)
+    w.a.alu(.Or, t0, t0, all)
+    w.a.put32(t0, VU_STATUS)
+    w.macs_seen = upto
+}
+/// d = one bit for each group of four that has any. Uses t0.
+fn VuWork.any(mut w: VuWork, d: u32) {
+    let t0 = w.a.plan.t0
+    for by in [1u32, 2u32] {
+        w.a.shift(.Right, true, t0, d, by)
+        w.a.alu(.Or, d, d, t0)
+    }
+    w.a.alu_imm(.And, d, d, 0x1111)
+    for by in [3u32, 6u32] {
+        w.a.shift(.Right, true, t0, d, by)
+        w.a.alu(.Or, d, d, t0)
+    }
+    w.a.alu_imm(.And, d, d, 15)
+}
+@overflow(wrap)
+fn VuWork.see_clips(mut w: VuWork, upto: u32) {
+    if upto == w.clips_seen { return }
+    let t0 = w.a.plan.t0
+    w.a.get32(t0, VU_CLIP_NEW + ((upto - 1) & 7) * 4)
+    w.a.put32(t0, VU_CLIP)
+    w.clips_seen = upto
+}
+
+/// t0 = the place of quadword `base` + `x` of the unit's data, in bytes.
+fn VuWork.quad(mut w: VuWork, base: u32, x: u32) {
+    let t0 = w.a.plan.t0
+    if (base & 15) == 0 { w.a.imm(t0, (x & if w.which == 0 { 0xff } else { 0x3ff }).to_u64() * 16) } else {
+        w.a.get32(t0, vi_at(base))
+        if x != 0 { w.a.alu_imm(.Add, t0, t0, x) }
+        w.a.alu_imm(.And, t0, t0, if w.which == 0 { 0xff } else { 0x3ff })
+        w.a.shift(.Left, true, t0, t0, 4)
+    }
+}
+
+/// Which whole-number register and distance the lower instruction's address is made of, or none.
+@overflow(wrap)
+fn lower_address(op: u32) -> Option<(u32, u32)> {
+    let fs = (op >> 11) & 15
+    let ft = (op >> 16) & 15
+    if (op >> 31) == 0 {
+        return match op >> 25 { 0x00 | 0x04 | 0x05 => .Some((fs, imm11(op))), 0x01 => .Some((ft, imm11(op))), _ => .None }
+    }
+    if (op & 63) < 0x3c { return .None }
+    match special(op) { 0x34 | 0x3e | 0x3f => .Some((fs, 0)), 0x36 => .Some((fs, 0xffffffff)), 0x35 => .Some((ft, 0)), 0x37 => .Some((ft, 0xffffffff)), _ => .None }
+}
+
+/// The vector register that the lower instruction reads.
+fn lower_reads(op: u32) -> u32 {
+    let u = use_of_lower(op, 1)
+    if u.a != 0 { u.a } else { u.b }
+}
+
+/// The upper half: everything that may leave the block comes before anything is written.
+@overflow(wrap)
+fn VuWork.upper(mut w: VuWork, s: VuStep) {
+    let op = s.upper
+    let cpu = w.a.plan.cpu
+    let u = use_of_upper(op)
+    let lower = if (op >> 31) != 0 { 0x8000033cu32 } else { s.lower }
+    w.moved = 0
+    // The lower half still reads the old value of what this one writes.
+    if u.to != 0 && lower_reads(lower) == u.to {
+        w.a.q_get(0, u.to * 16)
+        w.a.q_put(0, VU_OLD)
+    }
+    if u.clip { return }
+    let slot = VU_MAC_NEW + (w.macs & 7) * 4
+    // A slot must be empty before it is used again.
+    w.a.vu_upper(op, cpu, slot, mut w.made)
+    if u.to != 0 && lower_reads(lower) == u.to { w.moved = u.to }
+    if u.mac { w.macs += 1 }
+}
+
+/// CLIP: six bits in our register 0 for x, y and z being beyond the size of w.
+@overflow(wrap)
+fn VuWork.clip(mut w: VuWork, op: u32) {
+    let fs = (op >> 11) & 31
+    let ft = (op >> 16) & 31
+    let cpu = w.a.plan.cpu
+    let t0 = w.a.plan.t0
+    let t2 = w.a.plan.t2
+    let bits = w.r(0)
+    w.a.q_get(0, fs * 16)
+    w.a.q_get_all(1, cpu, ft * 16 + 12)
+    // Sizes as whole numbers. What is too small for a normal number counts as zero, and zero is
+    // beyond nothing.
+    for (d, n) in [(2u32, 0u32), (1u32, 1u32)] {
+        w.a.q_shift(.Left, 2, d, n, 1)
+        w.a.q_shift(.Right, 2, d, d, 1)
+    }
+    w.a.q_get(3, VU_MANTISSA)
+    w.a.q(.Max, 2, 1, 1, 3)
+    w.a.q(.Greater, 2, 2, 2, 1)
+    // Beyond on the negative side, and on the positive.
+    w.a.q(.And, 2, 3, 2, 0)
+    w.a.q_signs(bits, 3)
+    w.a.q(.AndNot, 2, 3, 2, 0)
+    w.a.q_signs(t2, 3)
+    // x, y and z go from bits 0, 1 and 2 to bits 0, 2 and 4, and the negative ones between them.
+    let part = w.r(1)
+    let sum = w.r(2)
+    w.a.imm(sum, 0)
+    // Bit 0 is +x, bit 1 is -x, and so on.
+    for (v, side) in [(bits, 0u32), (t2, 1u32)] {
+        for k in 0u32..3u32 {
+            w.a.alu_imm(.And, part, v, 1u32 << k)
+            let by = k + 1 - side
+            if by != 0 { w.a.shift(.Left, true, part, part, by) }
+            w.a.alu(.Or, sum, sum, part)
+        }
+    }
+    w.a.mov(bits, sum)
+    let _ = t0
+}
+
+@overflow(wrap)
+fn VuWork.lower(mut w: VuWork, s: VuStep) {
+    let op = s.lower
+    let dest = (op >> 21) & 15
+    let ft = (op >> 16) & 31
+    let fs = (op >> 11) & 31
+    let fd = (op >> 6) & 31
+    let cpu = w.a.plan.cpu
+    let t0 = w.a.plan.t0
+    let x = w.r(1)
+    let y = w.r(2)
+    // A tie goes to the upper half, field by field.
+    let up = use_of_upper(s.upper)
+    let mine = if up.to == ft && up.to != 0 { dest & ~up.to_dest } else { dest }
+    if (op >> 31) == 0 {
+        match op >> 25 {
+            0x00 => w.load(ft, mine, fs, imm11(op))
+            0x01 => w.store(fs, dest, ft, imm11(op))
+            0x04 => w.load_i(ft, dest, fs, imm11(op))
+            0x05 => w.store_i(ft, dest, fs, imm11(op))
+            0x08 | 0x09 => {
+                w.a.get32(x, vi_at(fs))
+                w.a.alu_imm(.Add, x, x, if (op >> 25) == 8 { imm15(op) } else { 0u32 - imm15(op) })
+                w.calculated(s, ft, x)
+            }
+            0x10 | 0x12 | 0x13 => {
+                w.a.get32(x, VU_CLIP)
+                let id = op >> 25
+                if id == 0x12 { w.a.alu_imm(.And, x, x, op & 0xffffff) } else if id == 0x13 { w.a.alu_imm(.Or, x, x, op & 0xffffff) }
+                w.a.compare_word(x, if id == 0x10 { op & 0xffffff } else if id == 0x12 { 0 } else { 0xffffff })
+                w.a.set_if(if id == 0x12 { .Ne } else { .Eq }, x)
+                w.put_vi(1, x)
+            }
+            0x11 => {
+                w.a.imm(x, (op & 0xffffff).to_u64())
+                w.a.put32(x, VU_CLIP)
+                w.clips_seen = w.clips
+            }
+            0x14 | 0x16 | 0x17 => {
+                w.a.get32(x, VU_STATUS)
+                match op >> 25 {
+                    0x14 => {
+                        w.a.compare_word(x, imm12(op))
+                        w.a.set_if(.Eq, x)
+                    }
+                    0x16 => w.a.alu_imm(.And, x, x, imm12(op))
+                    _ => w.a.alu_imm(.Or, x, x, imm12(op))
+                }
+                w.put_vi(ft, x)
+            }
+            0x15 => {
+                w.a.get32(x, VU_STATUS)
+                w.a.alu_imm(.And, x, x, 0x3f)
+                w.a.alu_imm(.Or, x, x, imm12(op) & 0xfc0)
+                w.a.put32(x, VU_STATUS)
+            }
+            0x18 | 0x1a | 0x1b => {
+                w.a.get32(x, VU_MAC)
+                w.a.get32(y, vi_at(fs))
+                if (op >> 25) == 0x18 {
+                    w.a.compare(x, y)
+                    w.a.set_if(.Eq, x)
+                } else { w.a.alu(if (op >> 25) == 0x1a { .And } else { .Or }, x, x, y) }
+                w.put_vi(ft, x)
+            }
+            0x1c => {
+                w.a.get32(x, VU_CLIP)
+                w.a.alu_imm(.And, x, x, 0xfff)
+                w.put_vi(ft, x)
+            }
+            _ => w.branch(s)
+        }
+        return
+    }
+    match op & 63 {
+        0x30 | 0x31 | 0x34 | 0x35 => {
+            w.a.get32(x, vi_at(fs))
+            w.a.get32(y, vi_at(ft))
+            w.a.alu(match op & 63 { 0x30 => .Add, 0x31 => .Sub, 0x34 => .And, _ => .Or }, x, x, y)
+            return w.calculated(s, fd, x)
+        }
+        0x32 => {
+            w.a.get32(x, vi_at(fs))
+            w.a.alu_imm(.Add, x, x, ((fd << 27).to_i32() >> 27).to_u32())
+            return w.calculated(s, ft, x)
+        }
+        _ => {}
+    }
+    match special(op) {
+        0x30 | 0x31 => {
+            if ft == 0 || mine == 0 { return }
+            w.a.q_get(2, w.vf_at(fs))
+            if special(op) == 0x31 { w.a.q_words(2, 2, [1, 2, 3, 0]) }
+            w.a.vu_write(cpu, ft * 16, mine)
+        }
+        0x34 => {
+            w.load(ft, mine, fs, 0)
+            w.step(s, fs, 1)
+        }
+        0x35 => {
+            w.store(fs, dest, ft, 0)
+            w.step(s, ft, 1)
+        }
+        // The address is one lower either way.
+        0x36 => {
+            // VI00 stays 0, and then so does the address.
+            w.load(ft, mine, fs, if (fs & 15) == 0 { 0 } else { 0xffffffff })
+            w.step(s, fs, 0xffffffff)
+        }
+        0x37 => {
+            w.store(fs, dest, ft, if (ft & 15) == 0 { 0 } else { 0xffffffff })
+            w.step(s, ft, 0xffffffff)
+        }
+        0x3c => {
+            w.a.get32(x, w.vf_at(fs) + (dest & 3) * 4)
+            w.calculated(s, ft, x)
+        }
+        0x3d => {
+            if ft == 0 || mine == 0 { return }
+            w.a.get32(x, vi_at(fs))
+            w.a.shift(.Left, true, x, x, 48)
+            w.a.shift(.Signed, true, x, x, 48)
+            w.a.put32(x, VU_OLD)
+            w.a.q_get_all(2, cpu, VU_OLD)
+            w.a.vu_write(cpu, ft * 16, mine)
+        }
+        0x3e => w.load_i(ft, dest, fs, 0)
+        0x3f => w.store_i(ft, dest, fs, 0)
+        0x64 => {
+            if ft == 0 || mine == 0 { return }
+            w.a.q_get_all(2, cpu, VU_P)
+            w.a.vu_write(cpu, ft * 16, mine)
+        }
+        0x68 | 0x69 => {
+            w.a.get32(x, if special(op) == 0x68 { VU_TOP } else { VU_ITOP })
+            w.calculated(s, ft, x)
+        }
+        0x6c => {
+            w.a.get32(x, vi_at(fs))
+            w.a.put32(x, VU_KICK)
+        }
+        _ => {}
+    }
+    let _ = t0
+}
+
+/// Writes a calculated whole number, and keeps the old one for a branch right behind it.
+fn VuWork.calculated(mut w: VuWork, s: VuStep, r: u32, x: u32) {
+    let _ = s
+    w.a.get32(w.r(3), vi_at(r))
+    w.a.put32(w.r(3), VU_LATE_OLD)
+    w.put_vi(r, x)
+}
+fn VuWork.step(mut w: VuWork, s: VuStep, r: u32, by: u32) {
+    let x = w.r(1)
+    w.a.get32(x, vi_at(r))
+    w.a.alu_imm(.Add, x, x, by)
+    w.calculated(s, r, x)
+}
+
+fn VuWork.load(mut w: VuWork, r: u32, dest: u32, base: u32, x: u32) {
+    if r == 0 || dest == 0 { return }
+    w.quad(base, x)
+    let _ = w.a.q_load(2)
+    w.a.vu_write(w.a.plan.cpu, r * 16, dest)
+}
+fn VuWork.store(mut w: VuWork, r: u32, dest: u32, base: u32, x: u32) {
+    if dest == 0 { return }
+    w.quad(base, x)
+    w.a.q_get(2, w.vf_at(r))
+    if dest != 15 {
+        let _ = w.a.q_load(3)
+        w.a.q_blend_words(3, 2, lanes(dest))
+        w.a.q_mov(2, 3)
+    }
+    let _ = w.a.q_store(2)
+}
+@overflow(wrap)
+fn VuWork.load_i(mut w: VuWork, r: u32, dest: u32, base: u32, x: u32) {
+    // The last field counts.
+    if dest == 0 || (r & 15) == 0 { return }
+    let f: u32 = if (dest & 1) != 0 { 3 } else if (dest & 2) != 0 { 2 } else if (dest & 4) != 0 { 1 } else { 0 }
+    w.quad(base, x)
+    let t0 = w.a.plan.t0
+    if f != 0 { w.a.alu_imm(.Add, t0, t0, f * 4) }
+    let _ = w.a.load(.Word, false, w.r(1))
+    w.put_vi(r, w.r(1))
+}
+@overflow(wrap)
+fn VuWork.store_i(mut w: VuWork, r: u32, dest: u32, base: u32, x: u32) {
+    let t0 = w.a.plan.t0
+    w.a.get32(w.r(1), vi_at(r))
+    w.quad(base, x)
+    let at: u32 = 0
+    for f in 0u32..4u32 {
+        if (dest & one(f)) == 0 { continue }
+        if f != at { w.a.alu_imm(.Add, t0, t0, (f - at) * 4) }
+        at = f
+        let _ = w.a.store(.Word, w.r(1))
+    }
+}
+
+/// The register that decides over a branch, or where it goes, until the block ends.
+fn VuWork.fate(w: VuWork) -> u32 { w.r(4) }
+
+/// A branch decides now. The instruction behind it still runs.
+@overflow(wrap)
+fn VuWork.branch(mut w: VuWork, s: VuStep) {
+    let op = s.lower
+    let ft = (op >> 16) & 15
+    let fs = (op >> 11) & 15
+    let pairs: u32 = if w.which == 0 { 0x1ff } else { 0x7ff }
+    let d = w.fate()
+    let x = w.r(1)
+    let y = w.r(2)
+    let id = op >> 25
+    if id == 0x24 || id == 0x25 {
+        w.a.get32(d, vi_at(fs))
+        w.a.alu_imm(.And, d, d, pairs)
+    }
+    if id == 0x21 || id == 0x25 {
+        w.a.imm(x, ((s.pc + 2) & pairs).to_u64())
+        w.put_vi(ft, x)
+    }
+    if id < 0x28 { return }
+    w.a.get32(x, if s.late == fs && fs != 0 { VU_LATE_OLD } else { vi_at(fs) })
+    if id < 0x2a {
+        w.a.get32(y, if s.late == ft && ft != 0 { VU_LATE_OLD } else { vi_at(ft) })
+        w.a.compare(x, y)
+        return w.a.set_if(if id == 0x28 { .Eq } else { .Ne }, d)
+    }
+    w.a.shift(.Left, true, x, x, 48)
+    w.a.shift(.Signed, true, x, x, 48)
+    w.a.compare_imm(x, 0)
+    w.a.set_if(match id { 0x2c => .Lt, 0x2d => .Gt, 0x2e => .Le, _ => .Ge }, d)
+}
+
+/// Flags on their way move to the first slots, where the next block looks for them.
+@overflow(wrap)
+fn VuWork.line_up(mut w: VuWork, last: VuStep, plan: VuPlan) {
+    // Everything that has arrived by the end of the block.
+    let pending = ((plan.shape.rest >> 12) & 7).popcount()
+    w.see_macs(w.macs - pending)
+    let waiting = ((plan.shape.rest >> 15) & 7).popcount()
+    if w.clips_seen < w.clips - waiting { w.see_clips(w.clips - waiting) }
+    let t0 = w.a.plan.t0
+    for (n, first, at) in [(pending, w.macs - pending, VU_MAC_NEW), (waiting, w.clips - waiting, VU_CLIP_NEW)] {
+        if (first & 7) == 0 { continue }
+        // They never overlap in the wrong direction unless they wrap round, so go through registers.
+        for i in 0u32..n { w.a.get32(w.r(i), at + ((first + i) & 7) * 4) }
+        for i in 0u32..n { w.a.put32(w.r(i), at + i * 4) }
+    }
+    let _ = last
+    let _ = t0
+}
+
+/// Translates the block at `pc`, or returns 0 when its first instruction has to be interpreted.
+@overflow(wrap)
+fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> u32 needs { std.Unsafe, Host, CacheLinux, CacheMac } {
+    let w = (which & 1).to_u64()
+    let code = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
+    let plan = plan_block(code, which, pc, shape, true, m.vu.native.most, true)
+    if plan.steps.len() == 0 { return 0 }
+    if m.jit.used + 0x20000 > CODE_SIZE {
+        // The caller sees that everything is gone.
+        m.forget_all()
+        return 0
+    }
+    let entry_macs = ((shape.rest >> 12) & 7).popcount()
+    let entry_clips = ((shape.rest >> 15) & 7).popcount()
+    let k = VuWork { a: Asm.new(m.jit.arm), made: VuMade { outs: [], calls: [] }, which, sides: [], macs: entry_macs, clips: entry_clips }
+    let number = m.vu.native.blocks.len().to_u32()
+    let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
+    // Cycles at which each step could have begun without waiting: the interpreter waits itself.
+    let free: u32 = 0
+    for i in 0..plan.steps.len() {
+        let s = plan.steps[i]
+        let immediate = (s.upper >> 31) != 0
+        // What arrives now can be seen.
+        if s.q { k.see_q() }
+        if s.p {
+            k.a.get32(k.a.plan.t0, VU_P_NEW)
+            k.a.put32(k.a.plan.t0, VU_P)
+        }
+        let reads_mac = !immediate && (s.lower >> 31) == 0 && ((s.lower >> 25) >= 0x14 && (s.lower >> 25) < 0x1c)
+        let reads_clip = !immediate && (s.lower >> 31) == 0 && ((s.lower >> 25) == 0x10 || (s.lower >> 25) == 0x12 || (s.lower >> 25) == 0x13 || (s.lower >> 25) == 0x1c)
+        // Each kind has 8 slots, and at most 4 are on their way.
+        if reads_mac || k.macs - k.macs_seen >= 7 { k.see_macs(s.macs) }
+        if reads_clip || k.clips - k.clips_seen >= 7 { if k.clips_seen < s.clips { k.see_clips(s.clips) } }
+        let state = VuSide { block: number, step: i.to_u32(), macs: k.macs, macs_seen: k.macs_seen, clips: k.clips, clips_seen: k.clips_seen, behind: if i > 0 && i + 1 == plan.steps.len() { plan.exit } else { .Full } }
+        // VU0's window into VU1 is for the interpreter.
+        if which == 0 && !immediate {
+            if lower_address(s.lower) is .Some(place) {
+                let t0 = k.a.plan.t0
+                k.a.get32(t0, vi_at(place.0))
+                if place.1 != 0 { k.a.alu_imm(.Add, t0, t0, place.1) }
+                k.a.alu_imm(.And, t0, t0, 0x400)
+                k.a.compare_imm(t0, 0)
+                k.made.outs.push(k.a.jump_if(.Ne))
+            }
+        }
+        let outs = k.made.outs.len()
+        let _ = outs
+        k.upper(s)
+        for o in std.mem.take(mut k.made.outs) { k.sides.push((o, free, state)) }
+        let clips = use_of_upper(s.upper).clip
+        if clips { k.clip_result(s.upper) }
+        if immediate {
+            k.a.imm(k.r(1), s.lower.to_u64())
+            k.a.put32(k.r(1), VU_I)
+        } else { k.lower(s) }
+        free = s.at + 1
+    }
+    let last = plan.steps[plan.steps.len() - 1]
+    k.line_up(last, plan)
+    let end_of = k.a.plan.t0
+    let after = (last.pc + 1) & pairs
+    let ends: Vec<u32> = []
+    let joins: Vec<(u32, u32)> = []
+    if plan.exit == .Branch {
+        let b = plan.steps[plan.steps.len() - 2]
+        let id = b.lower >> 25
+        let target = (b.pc + 1 + imm11(b.lower)) & pairs
+        if id == 0x24 || id == 0x25 {
+            k.a.put32(k.fate(), VU_PC)
+            k.leave(plan.cycles, VN_FIND | (number.to_u64() << 8), mut ends)
+        } else if id < 0x28 { k.go_to(plan.cycles, target, mut joins) } else {
+            k.a.compare_imm(k.fate(), 0)
+            let other = k.a.jump_if(.Eq)
+            k.go_to(plan.cycles, target, mut joins)
+            let here = k.a.here()
+            k.a.aim(other, here)
+            k.go_to(plan.cycles, after, mut joins)
+        }
+    } else if plan.exit == .Ends || plan.exit == .Kick || plan.exit == .Odd {
+        k.a.imm(k.r(1), after.to_u64())
+        k.a.put32(k.r(1), VU_PC)
+        k.leave(plan.cycles, (match plan.exit { .Ends => VN_ENDS, .Kick => VN_KICK, _ => VN_FIND }) | (number.to_u64() << 8), mut ends)
+    } else { k.go_to(plan.cycles, after, mut joins) }
+    // Each way to a block that isn't known yet: when time is left it asks for it.
+    let at = m.jit.base + m.jit.used
+    let first_join = m.vu.native.joins.len()
+    for (place, to) in joins {
+        let here = k.a.here()
+        k.a.aim(place, here)
+        // Its number, then where it goes on.
+        let n = m.vu.native.joins.len()
+        m.vu.native.joins.push(VuJoin { at: at + place.to_u64(), image: m.vu.native.image[w], shape: plan.shape, pc: to, which })
+        k.a.imm(k.r(1), to.to_u64())
+        k.a.put32(k.r(1), VU_PC)
+        k.a.put64(k.a.plan.left, VU_LEFT)
+        k.a.imm(end_of, VN_LINK | (n << 8))
+        ends.push(k.a.here())
+        let _ = k.a.jump()
+    }
+    let _ = first_join
+    for (place, spent, state) in k.sides {
+        let here = k.a.here()
+        k.a.aim(place, here)
+        let n = m.vu.native.sides.len()
+        m.vu.native.sides.push(state)
+        if state.behind == .Branch {
+            // Where it goes is only known in a register.
+            let b = plan.steps[plan.steps.len() - 2]
+            let id = b.lower >> 25
+            let x = k.r(1)
+            if id == 0x24 || id == 0x25 { k.a.put32(k.fate(), VU_NEXT) } else {
+                let y = k.r(2)
+                k.a.imm(x, (if id < 0x28 { (b.pc + 1 + imm11(b.lower)) & pairs } else { after }).to_u64())
+                if id >= 0x28 {
+                    k.a.imm(y, ((b.pc + 1 + imm11(b.lower)) & pairs).to_u64())
+                    k.a.compare_imm(k.fate(), 0)
+                    k.a.move_if(.Ne, x, y)
+                }
+                k.a.put32(x, VU_NEXT)
+            }
+        }
+        k.leave(spent, VN_INTERPRET | (n << 8), mut ends)
+    }
+    let bytes = std.mem.take(mut k.a.out)
+    for e in ends {
+        let here = at + e.to_u64()
+        if m.jit.arm { bytes.put_u32_le(e.to_u64(), aimed(0x14000000, (here - m.jit.base).to_u32(), (m.jit.end - m.jit.base).to_u32())) } else { bytes.put_u32_le(e.to_u64() + 1, (m.jit.end - here - 5).to_u32()) }
+    }
+    for c in k.made.calls {
+        let here = at + c.to_u64()
+        if m.jit.arm { bytes.put_u32_le(c.to_u64(), aimed(0x94000000, (here - m.jit.base).to_u32(), (m.jit.vu_lost - m.jit.base).to_u32())) } else { bytes.put_u32_le(c.to_u64() + 1, (m.jit.vu_lost - here - 5).to_u32()) }
+    }
+    m.write_code(at, bytes)
+    m.jit.used = (m.jit.used + bytes.len() + 15) & ~15u64
+    m.vu.native.blocks.push(VuBlock { image: m.vu.native.image[w], shape, pc, which, code: at, after: plan.shape })
+    number + 1
+}
+
+/// Q arrives, with the two flags of the divider.
+fn VuWork.see_q(mut w: VuWork) {
+    let t0 = w.a.plan.t0
+    let x = w.r(1)
+    w.a.get32(t0, VU_Q_NEW)
+    w.a.put32(t0, VU_Q)
+    w.a.get32(x, VU_Q_FLAGS)
+    w.a.get32(t0, VU_STATUS)
+    w.a.alu_imm(.And, t0, t0, 0xfcf)
+    w.a.alu(.Or, t0, t0, x)
+    w.a.shift(.Left, true, x, x, 6)
+    w.a.alu(.Or, t0, t0, x)
+    w.a.put32(t0, VU_STATUS)
+}
+
+/// CLIP's six bits on top of the newest result, into the next slot.
+@overflow(wrap)
+fn VuWork.clip_result(mut w: VuWork, op: u32) {
+    let bits = w.r(0)
+    let sum = w.r(1)
+    w.clip(op)
+    // The newest may still be on its way.
+    w.a.get32(sum, if w.clips == w.clips_seen { VU_CLIP } else { VU_CLIP_NEW + ((w.clips - 1) & 7) * 4 })
+    w.a.shift(.Left, true, sum, sum, 6)
+    w.a.alu(.Or, sum, sum, bits)
+    w.a.alu_imm(.And, sum, sum, 0xffffff)
+    w.a.put32(sum, VU_CLIP_NEW + (w.clips & 7) * 4)
+    w.clips += 1
+}
+
+/// Takes `cycles` from the time and returns `answer` through the shared end.
+fn VuWork.leave(mut w: VuWork, cycles: u32, answer: u64, mut ends: Vec<u32>) {
+    if cycles != 0 { w.a.spend(cycles) }
+    w.a.put64(w.a.plan.left, VU_LEFT)
+    w.a.imm(w.a.plan.t0, answer)
+    ends.push(w.a.here())
+    let _ = w.a.jump()
+}
+/// Goes on at pair `to`, or stops when the time is up.
+fn VuWork.go_to(mut w: VuWork, cycles: u32, to: u32, mut joins: Vec<(u32, u32)>) {
+    w.a.spend(cycles)
+    let over = w.a.jump_if(.Le)
+    joins.push((w.a.here(), to))
+    let _ = w.a.jump()
+    // Time is up: the same way out, but never connected.
+    let here = w.a.here()
+    w.a.aim(over, here)
+    joins.push((w.a.here(), to | 0x80000000))
+    let _ = w.a.jump()
+}
+
+fn Machine.vu_forget(mut m: Machine) {
+    m.vu.native.blocks.clear()
+    m.vu.native.find.clear()
+    m.vu.native.joins.clear()
+    m.vu.native.sides.clear()
+    m.vu.native.wishes.clear()
+    m.vu.native.ready.clear()
+    m.vu.native.resets = m.jit.resets
+}
+
+const VU_WISHED: u32 = 0xffffffff
+
+@overflow(wrap)
+fn vu_key(w: VuWish) -> u64 { mix(mix(mix(w.image, w.shape.floats), w.shape.rest.to_u64() | (w.pc.to_u64() << 32)), w.which.to_u64()) }
+
+/// The number plus one of the block for `pc` with these pipelines, 0 if its first instruction has to
+/// be interpreted, or `VU_WISHED` while it isn't translated yet.
+@overflow(wrap)
+fn Machine.vu_block(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> u32 {
+    if m.jit.resets != m.vu.native.resets { m.vu_forget() }
+    let wish = VuWish { which, pc, shape, image: m.vu.native.image[(which & 1).to_u64()] }
+    if m.vu.native.find.get_cloned(vu_key(wish)) is .Some(n) { return n }
+    m.vu.native.wishes.push(wish)
+    m.vu.native.find.insert(vu_key(wish), VU_WISHED)
+    VU_WISHED
+}
+
+/// Translates what the units need, and connects blocks. Called by the main loop between visits.
+pub fn Machine.vu_translate_all(mut m: Machine) needs { std.Unsafe, Host, CacheLinux, CacheMac } {
+    if m.vu.native.wishes.len() == 0 && m.vu.native.ready.len() == 0 { return }
+    if m.jit.resets != m.vu.native.resets { m.vu_forget() }
+    let ready = std.mem.take(mut m.vu.native.ready)
+    for (at, n) in ready { m.connect(at, m.vu.native.blocks[(n - 1).to_u64()].code) }
+    let wishes = std.mem.take(mut m.vu.native.wishes)
+    for w in wishes {
+        // The code memory may have changed since. Then the block is wished for again.
+        let still = !m.vu.native.changed[(w.which & 1).to_u64()] && m.vu.native.image[(w.which & 1).to_u64()] == w.image
+        let resets = m.jit.resets
+        let n = if still { m.vu_translate(w.which, w.pc, w.shape) } else { 0 }
+        if resets != m.jit.resets { return m.vu_forget() }
+        if still { m.vu.native.find.insert(vu_key(w), n) } else { let _ = m.vu.native.find.remove(vu_key(w)) }
+    }
+}
+
+/// One number for the code memory's contents, so that a program that comes back finds its blocks.
+@overflow(wrap)
+fn Machine.vu_look_at_code(mut m: Machine, w: u64) needs { std.Unsafe } {
+    let at = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
+    let h = 0x100000001b3 + w
+    for i in 0u64..if w == 0 { 512u64 } else { 2048u64 } { h = mix(h, peek64(at + i * 8)) }
+    m.vu.native.image[w] = h
+    m.vu.native.changed[w] = false
+}
+
+/// Runs unit `which` in machine code until `until`, a block past it at most.
+@overflow(wrap)
+fn Machine.vu_run_native(mut m: Machine, which: u32, until: u64) -> Halt needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    let mem = m.mem
+    let state = m.vu_address(which)
+    let data = mem.vu + if w == 0 { 0x4000 } else { 0xc000 }
+    let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
+    while m.vu.unit[w].time < until {
+        if m.vu.native.changed[w] { m.vu_look_at_code(w) }
+        let plain = !m.vu.unit[w].ending && m.vu.unit[w].kick_in == 0 && m.vu.unit[w].next == ((m.vu.unit[w].pc + 1) & pairs)
+        let n: u32 = 0
+        if plain {
+            m.vu.unit[w].freeze()
+            n = m.vu_block(which, m.vu.unit[w].pc, m.vu.unit[w].held)
+        }
+        if n == 0 || n == VU_WISHED {
+            // Up to where a block would end, so that the next one begins where it will again.
+            let steps: u64 = 1
+            if n != 0 { steps = plan_block(mem.vu + if w == 0 { 0 } else { 0x8000 }, which, m.vu.unit[w].pc, m.vu.unit[w].held, true, m.vu.native.most, true).steps.len() }
+            if steps == 0 { steps = 1 }
+            for _i in 0..steps {
+                m.vu.native.interpreted += 1
+                let halt = m.vu.unit[w].run(mem, m.vu.unit[w].time + 1)
+                if halt != .Time { return halt }
+            }
+            continue
+        }
+        m.vu.native.entered += 1
+        let before: Option<Vu> = if m.vu.native.twice { .Some(m.vu.unit[w]) } else { .None }
+        if m.vu.native.twice { let _ = Host.copy(mem.vram + 0x404000, data, 0x4000) }
+        let code = m.vu.native.blocks[(n - 1).to_u64()].code
+        let answer = Host.visit(m.jit.base, state, data, (until - m.vu.unit[w].time).to_i64(), code)
+        m.vu.unit[w].time = until - m.vu.unit[w].left.to_u64()
+        let halt = m.vu_came_back(which, answer)
+        if before is .Some(old) { m.vu_compare(which, old, halt, answer) }
+        if halt != .Time { return halt }
+    }
+    .Time
+}
+
+/// Deals with what a block came back for.
+@overflow(wrap)
+fn Machine.vu_came_back(mut m: Machine, which: u32, answer: u64) -> Halt needs { std.Unsafe } {
+    let w = (which & 1).to_u64()
+    let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
+    let i = answer >> 8
+    match answer & 0xff {
+        VN_LINK => {
+            let j = m.vu.native.joins[i]
+            m.vu.unit[w].held = j.shape
+            m.vu.unit[w].pc = j.pc & pairs
+            m.vu.unit[w].next = ((j.pc & pairs) + 1) & pairs
+            if (j.pc >> 31) == 0 {
+                let to = m.vu_block(which, j.pc, j.shape)
+                if to != 0 && to != VU_WISHED && !m.vu.native.twice && m.vu.native.blocks[(to - 1).to_u64()].image == j.image { m.vu.native.ready.push((j.at, to)) }
+            }
+        }
+        VN_INTERPRET => {
+            m.vu.native.interpreted += 1
+            m.vu_step_aside(w, m.vu.native.sides[i])
+            return m.vu.unit[w].run(m.mem, m.vu.unit[w].time + 1)
+        }
+        _ => {
+            m.vu.unit[w].held = m.vu.native.blocks[i].after
+            m.vu.unit[w].next = (m.vu.unit[w].pc + 1) & pairs
+            if (answer & 0xff) == VN_KICK { return .Kick }
+            if (answer & 0xff) == VN_ENDS {
+                m.vu.unit[w].running = false
+                return .Ended
+            }
+        }
+    }
+    .Time
+}
+
+/// Runs what a block just did again in the interpreter, from the state `old` before it, and notes
+/// the first difference. The interpreter's result stays.
+@overflow(wrap)
+fn Machine.vu_compare(mut m: Machine, which: u32, old: Vu, halt: Halt, answer: u64) needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    let mem = m.mem
+    let data = mem.vu + if w == 0 { 0x4000 } else { 0xc000 }
+    m.vu.unit[w].freeze()
+    let a = m.vu.unit[w]
+    let _ = Host.copy(mem.vram + 0x408000, data, 0x4000)
+    let _ = Host.copy(data, mem.vram + 0x404000, 0x4000)
+    m.vu.unit[w] = old
+    let other = m.vu.unit[w].run(mem, a.time)
+    m.vu.unit[w].freeze()
+    let b = m.vu.unit[w]
+    m.vu.native.compared += 1
+    if !m.vu.native.wrong.is_empty() { return }
+    let why = ""
+    if a.vf != b.vf {
+        let i: u64 = 0
+        while a.vf[i] == b.vf[i] { i += 1 }
+        why = "VF${i / 4} field ${i & 3} is ${hex(a.vf[i])} and should be ${hex(b.vf[i])}"
+    } else if a.vi != b.vi {
+        let i: u64 = 0
+        while a.vi[i] == b.vi[i] { i += 1 }
+        why = "VI$i is ${hex(a.vi[i])} and should be ${hex(b.vi[i])}"
+    } else if a.acc != b.acc { why = "the accumulator" } else if a.status != b.status { why = "status ${hex(a.status)} and should be ${hex(b.status)}" } else if a.mac != b.mac { why = "flags ${hex(a.mac)} and should be ${hex(b.mac)}" } else if a.clip != b.clip { why = "clip flags ${hex(a.clip)} and should be ${hex(b.clip)}" } else if a.q != b.q || a.p != b.p || a.i != b.i || a.r != b.r { why = "Q, P, I or R" } else if a.time != b.time || halt != other { why = "time ${a.time} and should be ${b.time}" } else if a.pc != b.pc || a.next != b.next { why = "it goes on at ${hex(a.pc)}, ${hex(a.next)} and should at ${hex(b.pc)}, ${hex(b.next)}" } else if a.held != b.held { why = "pipelines ${hex(a.held.rest)} and should be ${hex(b.held.rest)}" } else if Host.compare(mem.vram + 0x408000, data, 0x4000) != 0 { why = "memory" } else {
+        for i in 0u64..((a.held.rest >> 12) & 7).popcount().to_u64() { if a.mac_new[i] != b.mac_new[i] { why = "flags on their way: ${hex(a.mac_new[i])} and should be ${hex(b.mac_new[i])}" } }
+        for i in 0u64..((a.held.rest >> 15) & 7).popcount().to_u64() { if a.clip_new[i] != b.clip_new[i] { why = "clip flags on their way" } }
+        if (a.held.rest >> 28) != 0 && a.late_old != b.late_old { why = "the old value of VI${a.held.rest >> 28}" }
+    }
+    if why.is_empty() { return }
+    let how = match answer & 0xff { VN_INTERPRET => "left for the interpreter at step ${m.vu.native.sides[answer >> 8].step}", VN_KICK => "sent a packet", VN_ENDS => "ended", _ => "ran through" }
+    m.vu.native.wrong = "vu$which, block at ${hex(old.pc)}, $how: $why"
+}
+
+/// A block stopped before one of its instructions. The state gets the pipelines as they are there.
+@overflow(wrap)
+fn Machine.vu_step_aside(mut m: Machine, w: u64, s: VuSide) needs { std.Unsafe } {
+    let b = m.vu.native.blocks[s.block.to_u64()]
+    let code = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
+    let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
+    let plan = plan_block(code, b.which, b.pc, b.shape, true, s.step.to_u64(), false)
+    let pc = (b.pc + s.step) & pairs
+    m.vu.unit[w].pc = pc
+    // Behind a branch the block has set it.
+    if s.behind != .Branch { m.vu.unit[w].next = (pc + 1) & pairs }
+    m.vu.unit[w].ending = s.behind == .Ends
+    m.vu.unit[w].kick_in = if s.behind == .Kick { 1 } else { 0 }
+    m.vu.unit[w].held = if s.step == 0 { b.shape } else { plan.shape }
+    m.vu.unit[w].thaw()
+    // The flags lie in their slots as the block numbered them. What has arrived by now but isn't in
+    // place yet comes first.
+    let shape = if s.step == 0 { b.shape } else { plan.shape }
+    let pending = ((shape.rest >> 12) & 7).popcount()
+    let waiting = ((shape.rest >> 15) & 7).popcount()
+    let macs = m.vu.unit[w].mac_at
+    let clips = m.vu.unit[w].clip_at
+    let time = m.vu.unit[w].time
+    for j in s.macs_seen..s.macs { m.vu.unit[w].mac_at[(j & 7).to_u64()] = if j < s.macs - pending { time } else { macs[(j - (s.macs - pending)).to_u64()] } }
+    for j in s.clips_seen..s.clips { m.vu.unit[w].clip_at[(j & 7).to_u64()] = if j < s.clips - waiting { time } else { clips[(j - (s.clips - waiting)).to_u64()] } }
+    m.vu.unit[w].mac_first = s.macs_seen.to_u64()
+    m.vu.unit[w].mac_end = s.macs.to_u64()
+    m.vu.unit[w].clip_first = s.clips_seen.to_u64()
+    m.vu.unit[w].clip_end = s.clips.to_u64()
+    m.vu.unit[w].frozen = false
+}

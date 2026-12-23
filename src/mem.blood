@@ -14,6 +14,8 @@ pub extern service Host {
     fn copy_in(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
     fn compare(a: u64, b: u64, len: u64) -> i32 = "memcmp"
     fn fill(to: u64, byte: i32, len: u64) -> u64 = "memset"
+    /// Enters translated code, like `Code.visit_state`.
+    @indirect fn visit(at: u64, state: u64, memory: u64, left: i64, code: u64) -> u64
     /// The address of a vector unit's state, for machine code. Copies nothing when `len` is 0.
     fn vu_address(mut vu: Vu, from: u64, len: u64) -> u64 = "memcpy"
 }

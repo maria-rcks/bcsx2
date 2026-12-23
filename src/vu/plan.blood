@@ -1,11 +1,12 @@
 /// Works out in advance what a run of a vector unit's instructions does to its pipelines: how long
 /// each one waits, and which flags, Q and P it sees. That depends on the instructions and on what
 /// was still on its way before them, never on numbers. So machine code for a block can have it
-/// built in. `Vu.run_checked` compares it with the interpreter.
+/// built in.
 namespace bcsx2
 
 /// What is on its way when an instruction begins, counted in cycles from its earliest moment.
 /// Two equal ones lead to the same waits, so blocks are kept by address and `VuShape`.
+@repr(C)
 @derive(Copy, Eq) pub struct VuShape {
     /// For 1, 2 and 3 more cycles, 18 bits each: two registers with the fields that can't be read.
     pub floats: u64 = 0
@@ -259,9 +260,11 @@ fn VuPipes.give(mut p: VuPipes, u: VuUse) {
 
 /// Plans the block that begins at pair `pc` in the state `shape`. It goes up to a branch or the end
 /// of the program with the instruction after it, or up to the instruction after XGKICK. An
-/// instruction that needs the interpreter, such as a branch right after a branch, isn't in it.
+/// instruction that needs the interpreter, such as a branch right after a branch, isn't in it. With
+/// `native` that goes for everything that machine code can't do. At most `most` instructions,
+/// and with `whole` nothing is cut apart that belongs together.
 @overflow(wrap)
-pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape) -> VuPlan needs { std.Unsafe } {
+pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape, native: bool, most: u64, whole: bool) -> VuPlan needs { std.Unsafe } {
     let pairs: u32 = if which == 0 { 0x1ff } else { 0x7ff }
     let p = VuPipes.from(shape)
     let steps: Vec<VuStep> = []
@@ -269,7 +272,7 @@ pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape) -> VuPlan need
     // The block ends after the next instruction.
     let last = false
     let at = pc & pairs
-    while steps.len() < VU_BLOCK {
+    while steps.len() < most {
         let lower = peek32(code + at.to_u64() * 8)
         let upper = peek32(code + at.to_u64() * 8 + 4)
         let immediate = (upper >> 31) != 0
@@ -277,11 +280,15 @@ pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape) -> VuPlan need
         let kicks = !immediate && (lower >> 31) != 0 && (lower & 63) >= 0x3c && special(lower) == 0x6c && which == 1
         let ends = (upper & 0x40000000) != 0
         // The bits D, T and M, and two things at once that both reach into the next instruction.
-        let odd = (upper & 0x38000000) != 0 || (branches && ends) || (kicks && (branches || ends)) || (last && (branches || kicks || ends))
+        let odd = (upper & 0x38000000) != 0 || (branches && ends) || (kicks && (branches || ends)) || (last && (branches || kicks || ends)) || (native && !vu_native_can(upper, lower, which))
         if odd {
-            // Before the instruction that has to stay with this one, or not at all.
-            if last && steps.len() > 0 { let _ = steps.pop() ?? steps[0] }
-            return VuPlan { cycles: 0, shape, exit: .Odd, steps: move steps }
+            // The block ends here. If it had begun something that takes this instruction along, it
+            // ends before that.
+            let n = steps.len() - if last { 1u64 } else { 0 }
+            if n == 0 { return VuPlan { cycles: 0, shape, exit: .Odd, steps: [] } }
+            let short = plan_block(code, which, pc, shape, native, n, true)
+            short.exit = .Odd
+            return short
         }
         let u = use_of_upper(upper)
         let l = if immediate { VuUse {} } else { use_of_lower(lower, which) }
@@ -296,9 +303,9 @@ pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape) -> VuPlan need
         let late = if branches && (lower >> 25) >= 0x28 && p.late != 0 && p.late_at + 1 == p.now { p.late } else { 0 }
         steps.push(VuStep { pc: at, upper, lower, at: p.now - 1, macs: p.macs_in.to_u32(), clips: p.clips_in.to_u32(), q, p: e, late })
         // The upper half writes last, so its time counts where both write.
-        if l.clears { p.clips_in = p.clips.len() }
         p.give(l)
         p.give(u)
+        if l.clears { p.clips_in = p.clips.len() }
         p.now += 1
         at = (at + 1) & pairs
         if last { return VuPlan { cycles: p.now - 1, shape: p.shape(), exit, steps: move steps } }
@@ -307,12 +314,15 @@ pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape) -> VuPlan need
             exit = if branches { .Branch } else if ends { .Ends } else { .Kick }
         }
     }
+    // Cut short right after a branch or its like: that one has to go as well.
+    if last && whole { return plan_block(code, which, pc, shape, native, steps.len() - 1, true) }
     VuPlan { cycles: p.now - 1, shape: p.shape(), exit: .Full, steps: move steps }
 }
 
 /// The state of the pipelines as the interpreter has it.
 @overflow(wrap)
 pub fn Vu.shape(v: Vu) -> VuShape {
+    if v.frozen { return v.held }
     let p = VuPipes { now: 1, macs: [], clips: [] }
     // In the plan's time, `v.time` is 1.
     for i in 0u64..128u64 { if v.ready[i] > v.time { p.ready[i] = (v.ready[i] - v.time + 1).to_u32() } }
@@ -325,62 +335,39 @@ pub fn Vu.shape(v: Vu) -> VuShape {
     p.shape()
 }
 
-/// Interprets like `run`, one block at a time, and compares each with its plan. An empty text means
-/// that everything came out as planned.
+/// Puts the interpreter's times back in place after machine code.
 @overflow(wrap)
-pub fn Vu.run_checked(mut v: Vu, mem: Mem, until: u64, mut why: str, mut blocks: u64, mut seen: [u8; 1024]) -> Halt needs { std.Unsafe } {
-    while v.time < until {
-        if v.ending || v.kick_in != 0 || v.next != ((v.pc + 1) & v.pairs()) {
-            let halt = v.run(mem, v.time + 1)
-            if halt != .Time { return halt }
-            continue
-        }
-        // What has arrived by now isn't on its way any more.
-        let shape = v.shape()
-        let mark = (v.pc.to_u64() * 0x9e3779b1 ^ shape.floats * 0x100000001b3 ^ shape.rest.to_u64() * 0x85ebca77) * 0x9e3779b97f4a7c15 >> 54
-        if seen[mark] == 200 {
-            // It came out right so often that it is only run on.
-            let halt = v.run(mem, v.time + 1)
-            if halt != .Time { return halt }
-            continue
-        }
-        seen[mark] += 1
-        let plan = plan_block(v.code(mem), v.which, v.pc, shape)
-        let begun = v.time
-        let halt: Halt = .Time
-        // Flags that have arrived already count as seen.
-        let macs = v.mac_first
-        while macs != v.mac_end && v.mac_at[macs & 7] <= begun { macs += 1 }
-        let clips = v.clip_first
-        while clips != v.clip_end && v.clip_at[clips & 7] <= begun { clips += 1 }
-        if plan.steps.len() == 0 { halt = v.run(mem, v.time + 1) }
-        for i in 0..plan.steps.len() {
-            let s = plan.steps[i]
-            let q_at = if v.q_at > begun { v.q_at } else { 0 }
-            let p_at = if v.p_at > begun { v.p_at } else { 0 }
-            if v.pc != s.pc { why = "vu${v.which} is at ${hex(v.pc)} and the plan at ${hex(s.pc)}" }
-            halt = v.run(mem, v.time + 1)
-            // The interpreter has gone one cycle past the instruction.
-            if v.time - 1 - begun != s.at.to_u64() { why = "vu${v.which} ran ${hex(s.pc)} after ${v.time - 1 - begun} cycles, planned ${s.at}" }
-            let ran = v.time - 1
-            // FCSET sweeps away what is on its way, after the instruction has seen what had arrived.
-            let clears = (s.upper >> 31) == 0 && (s.lower >> 25) == 0x11
-            let looks = (s.upper >> 31) == 0 && (s.lower >> 25) >= 0x28 && (s.lower >> 25) < 0x30
-            let old = if looks && v.late_at + 1 == ran { v.late } else { 0 }
-            if v.mac_first - macs != s.macs.to_u64() { why = "vu${v.which} at ${hex(s.pc)} saw ${v.mac_first - macs} flags, planned ${s.macs}" }
-            if !clears && v.clip_first - clips != s.clips.to_u64() { why = "vu${v.which} at ${hex(s.pc)} saw ${v.clip_first - clips} clip flags, planned ${s.clips}" }
-            if (q_at != 0 && q_at <= ran) != s.q || (p_at != 0 && p_at <= ran) != s.p { why = "vu${v.which} at ${hex(s.pc)}: Q or P at another time than planned" }
-            if old != s.late { why = "vu${v.which} at ${hex(s.pc)}: a branch saw the old value of $old, planned ${s.late}" }
-            if halt != .Time && i + 1 < plan.steps.len() { why = "vu${v.which} stopped inside a block at ${hex(s.pc)}" }
-            if halt != .Time || !why.is_empty() { break }
-        }
-        blocks += 1
-        if plan.exit != .Odd && plan.steps.len() > 0 && why.is_empty() && v.shape() != plan.shape {
-            let a = v.shape()
-            why = "vu${v.which} leaves the block at ${hex(plan.steps[0].pc)} with ${hex(a.floats.to_u32())} ${hex(a.rest)}, planned ${hex(plan.shape.floats.to_u32())} ${hex(plan.shape.rest)}"
-        }
-        if halt != .Time { return halt }
-        if !why.is_empty() { return .Time }
-    }
-    .Time
+pub fn Vu.thaw(mut v: Vu) {
+    if !v.frozen { return }
+    v.frozen = false
+    let p = VuPipes.from(v.held)
+    v.ready = [0; 128]
+    v.ready_i = [0; 16]
+    // The plan's time 1 is `v.time`.
+    for i in 0u64..128u64 { if p.ready[i] != 0 { v.ready[i] = v.time + p.ready[i].to_u64() - 1 } }
+    for i in 0u64..16u64 { if p.ready_i[i] != 0 { v.ready_i[i] = v.time + p.ready_i[i].to_u64() - 1 } }
+    v.mac_first = 0
+    v.mac_end = p.macs.len()
+    for i in 0..p.macs.len() { v.mac_at[i] = v.time + p.macs[i].to_u64() - 1 }
+    v.clip_first = 0
+    v.clip_end = p.clips.len()
+    for i in 0..p.clips.len() { v.clip_at[i] = v.time + p.clips[i].to_u64() - 1 }
+    v.q_at = if p.q != 0 { v.time + p.q.to_u64() - 1 } else { 0 }
+    v.p_at = if p.p != 0 { v.time + p.p.to_u64() - 1 } else { 0 }
+    v.late = p.late
+    v.late_at = v.time - 1
+}
+
+/// Brings the state into the form that machine code begins with: what has arrived is in place, and
+/// the flags on their way lie from the first slot on.
+@overflow(wrap)
+pub fn Vu.freeze(mut v: Vu) {
+    if v.frozen { return }
+    v.settle()
+    v.held = v.shape()
+    let macs = v.mac_new
+    let clips = v.clip_new
+    for i in 0..v.mac_end - v.mac_first { v.mac_new[i & 7] = macs[(v.mac_first + i) & 7] }
+    for i in 0..v.clip_end - v.clip_first { v.clip_new[i & 7] = clips[(v.clip_first + i) & 7] }
+    v.frozen = true
 }

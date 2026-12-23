@@ -73,9 +73,10 @@ fn is_arm() -> bool {
 }
 
 /// Gets executable memory and catches faults. False when the system refuses: then everything is
-/// interpreted.
+/// interpreted. Only one console can have the faults, so a second one goes without `faults` and
+/// interprets the main processor.
 @overflow(wrap)
-pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
+pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
     let mac = std.os.target() is .MacOs
     let base = Host.map(0, CODE_SIZE, 7, if mac { 0x1802 } else { 0x4022 }, -1, 0)
     let table = Host.map(0, TABLE_ENTRIES * 16, 3, if mac { 0x1002 } else { 0x22 }, -1, 0)
@@ -89,18 +90,20 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     poke64(m.jit.faults, MAGIC)
     poke64(m.jit.faults + 8, base)
     poke64(m.jit.faults + 16, 0)
-    let stack: [u64; 3] = [m.jit.faults + 256, FAULT_STACK - 256, 0]
-    // The size and the flags stand the other way round on Linux.
-    if !mac {
-        stack[1] = 0
-        stack[2] = FAULT_STACK - 256
+    if faults {
+        let stack: [u64; 3] = [m.jit.faults + 256, FAULT_STACK - 256, 0]
+        // The size and the flags stand the other way round on Linux.
+        if !mac {
+            stack[1] = 0
+            stack[2] = FAULT_STACK - 256
+        }
+        if Signals.sigaltstack(stack, 0) != 0 { return false }
+        let act: [u64; 19] = [0; 19]
+        act[0] = if m.jit.arm { Signals.on_arm64().raw() } else { Signals.on_x64().raw() }
+        // SA_SIGINFO | SA_ONSTACK
+        if mac { act[1] = 0x41u64 << 32 } else { act[17] = 0x08000004 }
+        if Signals.sigaction(11, act, 0) != 0 || Signals.sigaction(if mac { 10 } else { 7 }, act, 0) != 0 { return false }
     }
-    if Signals.sigaltstack(stack, 0) != 0 { return false }
-    let act: [u64; 19] = [0; 19]
-    act[0] = if m.jit.arm { Signals.on_arm64().raw() } else { Signals.on_x64().raw() }
-    // SA_SIGINFO | SA_ONSTACK
-    if mac { act[1] = 0x41u64 << 32 } else { act[17] = 0x08000004 }
-    if Signals.sigaction(11, act, 0) != 0 || Signals.sigaction(if mac { 10 } else { 7 }, act, 0) != 0 { return false }
 
     let a = Asm.new(m.jit.arm)
     let end = a.visit()
@@ -142,7 +145,8 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     // The shared pieces come first, the blocks behind them.
     m.jit.first = (a.out.len() + 63) & ~63u64
     m.jit.used = m.jit.first
-    m.jit.on = true
+    m.jit.on = faults
+    m.vu.native.on = true
     true
 }
 

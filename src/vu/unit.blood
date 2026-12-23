@@ -13,6 +13,7 @@ const LATENCY: u64 = 4
 
 /// Laid out for machine code: the first fields have fixed places, named below.
 @repr(C)
+@derive(Copy)
 pub struct Vu {
     /// Register `r`, field `f` (x, y, z, w) is at `r * 4 + f`.
     pub vf: [u32; 128] = [0; 128]
@@ -36,14 +37,24 @@ pub struct Vu {
     q_flags: u32 = 0
     p_new: u32 = 0
     p_at: u64 = 0
+    mac_new: [u32; 8] = [0; 8]
+    clip_new: [u32; 8] = [0; 8]
+    late_old: u32 = 0
+    /// Where XGKICK's packet is.
+    pub kick: u32 = 0
+    /// The instruction to run now and the one after it, counted in pairs of 8 bytes.
+    pub pc: u32 = 0
+    pub next: u32 = 1
+    /// Cycles that machine code had left when it came back.
+    left: i64 = 0
+    /// Where the vector interface put the data for this program.
+    pub top: u32 = 0
+    pub itop: u32 = 0
     /// Room for machine code, and the numbers it needs, each four times.
     spare: [u32; 64] = [0; 64]
     numbers: [u32; 32] = VU_NUMBERS
     /// 0 or 1.
     pub which: u32
-    /// The instruction to run now and the one after it, counted in pairs of 8 bytes.
-    pub pc: u32 = 0
-    pub next: u32 = 1
     pub time: u64 = 0
     /// The last value of CMSAR1.
     pub started_at: u32 = 0
@@ -55,32 +66,28 @@ pub struct Vu {
     pub on_d: bool = false
     pub on_t: bool = false
     pub stopped_by: u32 = 0
-    /// Where the vector interface put the data for this program.
-    pub top: u32 = 0
-    pub itop: u32 = 0
     /// When each field, and each whole-number register that was loaded, may be read.
     ready: [u64; 128] = [0; 128]
     ready_i: [u64; 16] = [0; 16]
     /// Flags on their way, oldest first. Times never go down.
     mac_at: [u64; 8] = [0; 8]
-    mac_new: [u32; 8] = [0; 8]
     mac_first: u64 = 0
     mac_end: u64 = 0
     clip_at: [u64; 8] = [0; 8]
-    clip_new: [u32; 8] = [0; 8]
     clip_first: u64 = 0
     clip_end: u64 = 0
     /// The last calculation with whole numbers: a branch right after it still sees the old value.
     late_at: u64 = 0
     late: u32 = 0
-    late_old: u32 = 0
     /// XGKICK takes effect one instruction later.
-    pub kick: u32 = 0
     kick_in: u32 = 0
     /// Path 1 is busy until then.
     pub kick_until: u64 = 0
     /// VU0 reaches VU1's registers through its data memory. The machine does that access.
     pub window: u32 = 0
+    /// After machine code, the pipelines are only described by `held`, until `thaw`.
+    frozen: bool = false
+    held: VuShape = VuShape {}
 }
 
 /// Places in `Vu`, in bytes. Vector register r is at 16 * r.
@@ -97,16 +104,27 @@ pub const VU_RUNNING: u32 = 620
 pub const VU_Q_NEW: u32 = 624
 /// 64 bits, 0 when no quotient is on its way.
 pub const VU_Q_AT: u32 = 632
-const VU_SPARE: u32 = 656
-const VU_23: u32 = 912
-const VU_LIMIT: u32 = 928
-const VU_MANTISSA: u32 = 944
-const VU_HIDDEN: u32 = 960
-const VU_126: u32 = 976
-const VU_ONE: u32 = 992
+const VU_Q_FLAGS: u32 = 640
+const VU_P_NEW: u32 = 644
+const VU_MAC_NEW: u32 = 656
+const VU_CLIP_NEW: u32 = 688
+const VU_LATE_OLD: u32 = 720
+const VU_KICK: u32 = 724
+const VU_PC: u32 = 728
+const VU_NEXT: u32 = 732
+const VU_LEFT: u32 = 736
+const VU_TOP: u32 = 744
+const VU_ITOP: u32 = 748
+const VU_SPARE: u32 = 752
+const VU_23: u32 = 1008
+const VU_LIMIT: u32 = 1024
+const VU_MANTISSA: u32 = 1040
+const VU_HIDDEN: u32 = 1056
+const VU_126: u32 = 1072
+const VU_ONE: u32 = 1088
 /// The powers of two of the fixed-point formats, down and up, one word each.
-const VU_DOWN: u32 = 1008
-const VU_UP: u32 = 1024
+const VU_DOWN: u32 = 1104
+const VU_UP: u32 = 1120
 const VU_NUMBERS: [u32; 32] = [
     23, 23, 23, 23, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7fffff, 0x7fffff, 0x7fffff, 0x7fffff,
     0x800000, 0x800000, 0x800000, 0x800000, 126, 126, 126, 126, 1, 1, 1, 1,
@@ -128,6 +146,7 @@ pub fn Vu.new(which: u32) -> Vu {
 /// Starts the program at pair `pc` at time `now`.
 @overflow(wrap)
 pub fn Vu.start(mut v: Vu, pc: u32, now: u64) {
+    v.thaw()
     v.pc = pc & v.pairs()
     v.next = (v.pc + 1) & v.pairs()
     if now > v.time { v.time = now }
@@ -224,6 +243,7 @@ fn Vu.push_clip(mut v: Vu, six: u32) {
 /// Lets everything finish that is on its way, as at the end of a program.
 @overflow(wrap)
 pub fn Vu.flush(mut v: Vu) {
+    v.thaw()
     let now = v.time
     v.time = NEVER
     v.settle()
@@ -250,6 +270,7 @@ pub fn Vu.flush(mut v: Vu) {
 /// Runs until `until`, the end of the program, or something that the machine has to do.
 @overflow(wrap)
 pub fn Vu.run(mut v: Vu, mem: Mem, until: u64) -> Halt needs { std.Unsafe } {
+    v.thaw()
     let code = v.code(mem)
     while v.time < until {
         let at = code + v.pc.to_u64() * 8

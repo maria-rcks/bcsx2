@@ -142,6 +142,7 @@ pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host, Code, 
     if !m.planned(.VblankOn) { m.plan(.VblankOn, SHOWN) }
     while !m.stopped && m.cpu.cycles < end {
         let until = m.prepare(end)
+        m.vu_translate_all()
         if until == 0 { continue }
         m.limit = until
         if m.jit.on { m.run_native() } else { m.interpret() }
@@ -166,6 +167,8 @@ pub fn Machine.run_compared(mut m: Machine, mut check: Machine, cycles: u64) -> 
     while !m.stopped && m.cpu.cycles < end {
         let until = m.prepare(end)
         let same = check.prepare(end)
+        m.vu_translate_all()
+        check.vu_translate_all()
         if until != same { return "at ${m.cpu.cycles} cycles the next event is at $until, and in the interpreter at $same" }
         if until == 0 { continue }
         m.limit = until
