@@ -15,8 +15,6 @@ const EDGE: u32 = 3 + 8
 const STATES_HERE: u32 = 2048
 const PASS: u64 = 256
 const PASSES: u32 = 1024
-/// Behind the numbers for the shader: the runs of a pass.
-const RUNS_AT: u64 = 128
 /// Numbers for the card lie in one of three arenas, so that one can be filled while others are drawn.
 pub const ARENAS: u32 = 3
 const ARENA: u64 = 0x1800000
@@ -26,6 +24,14 @@ const PASSES_AT: u64 = 0xc00000
 const DATA_AT: u64 = 0x1000000
 const DATA_SIZE: u64 = 0x800000
 const WHERE_AT: u64 = ARENA * 3
+/// Behind the tables for places: what to try, a few words for Metal, and what each pass cost.
+const TRIES_AT: u64 = WHERE_AT + 0x1400
+const WORDS_AT: u64 = WHERE_AT + 0x1440
+const NOTED_AT: u64 = WHERE_AT + 0x1480
+const RUNS_AT: u64 = WHERE_AT + 0x1800
+const NOTES_AT: u64 = WHERE_AT + 0x4000
+const NOTE: u64 = 64
+const NOTES: u32 = 768
 /// Three finished pictures, for the window.
 const PAGES_AT: u64 = ARENA * 3 + 0x10000
 const PAGE: u64 = 0x900000
@@ -60,10 +66,10 @@ struct Collected {
     bottom: i32 = -1
     /// The first primitive replaces all of that, so nobody needs what was there.
     fresh: bool = false
-    /// Primitives in a row that the same shader draws: which one (0 any, 1 plain rectangles,
-    /// 2 triangles) and how many.
-    runs: [u32; 32] = [0; 32]
-    run: u32 = 0
+    /// Primitives in a row that the same pipeline draws.
+    runs: Vec<Run> = []
+    /// The pipeline of the current state.
+    key: u64 = 0
     /// Uploads that wait for the end of the pass, in their order.
     images: Vec<Waiting> = []
     /// The state has to be written again, because its texture may come from elsewhere now.
@@ -82,7 +88,9 @@ fn Waiting.pages(i: Waiting) -> (u32, u32) {
     (p.0, p.1 + ((i.x + i.w) >> l.wide))
 }
 const NOWHERE: i32 = 4096
-const RUNS: u32 = 16
+/// `n` primitives of one kind (0 any, 1 plain rectangles, 2 triangles), and the state's key.
+@derive(Copy) struct Run { key: u64, kind: u32, n: u32 }
+const RUNS: u64 = 256
 
 /// Memory for the card worker, or 0.
 pub fn card_memory() -> u64 needs { std.Unsafe, Host } {
@@ -204,6 +212,8 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
             for k in 0u32..ARENAS { card.wait(k) }
             let busy = std.perf.now_ns() - begun - idle
             for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, card.count.uploads), (24u64, card.count.ns), (32u64, busy)] { poke64(team + CARD + 16 + i, x) }
+            for (i, x) in [(40u64, card.count.pipelines), (48u64, card.count.building)] { poke64(team + CARD + 16 + i, x) }
+            card.tell(memory)
             show(team + GRANTED, wish)
         }
         if peek32(team + CLOSED) != 0 {
@@ -266,7 +276,8 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
     if right > c.right { c.right = right }
     if bottom > c.bottom { c.bottom = bottom }
     let plain = whole && (right - left + 1) * (bottom - top + 1) >= 4096 && d.plain(j.shape) is .Some(_)
-    c.count_run(if plain { 1 } else if j.kind == 1 { 2 } else { 0 })
+    // Triangles with soft edges take turns with these, so one pipeline draws both.
+    c.count_run(if plain { 1 } else if j.kind == 1 && (d.mode & EDGES) == 0 { 2 } else { 0 })
     write_prim(arena + c.prims.to_u64() * PRIM, j, c.states - 1, cover, turn)
     c.prims += 1
 }
@@ -289,31 +300,75 @@ fn Collected.add_edge(mut c: Collected, mut card: Gpu, memory: u64, known: Known
 /// The open pass begins at primitive `n`, with nothing in it.
 fn Collected.forget(mut c: Collected, n: u32) {
     c.first = n
-    c.run = 0
+    c.runs.clear()
     c.fresh = false
     c.left = NOWHERE
     c.top = NOWHERE
     c.right = -1
     c.bottom = -1
 }
-@overflow(wrap)
 fn Collected.count_run(mut c: Collected, kind: u32) {
-    let last = ((c.run - 1) * 2 & 31).to_u64()
-    if c.run > 0 && c.runs[last] == kind {
-        c.runs[last + 1] += 1
-        return
+    let n = c.runs.len()
+    let key = if kind == 1 { 0u64 } else { c.key }
+    if n > 0 {
+        let last = c.runs[n - 1]
+        // After too many changes, the shader that can draw anything takes the rest.
+        let full = n == RUNS
+        if full || (last.kind == kind && last.key == key) {
+            c.runs[n - 1] = Run { key: if full { 0 } else { key }, kind: if full { 0 } else { kind }, n: last.n + 1 }
+            return
+        }
     }
-    if c.run == RUNS {
-        // Too many changes: the shader that can draw anything takes them all.
-        c.runs[0] = 0
-        c.runs[1] = c.prims - c.first + 1
-        c.run = 1
-        return
+    c.runs.push(Run { key, kind, n: 1 })
+}
+/// What a pipeline of its own has to know about state `d`, for `ASK` in shader.blood. What makes no
+/// difference is left at 0, so that fewer are needed. `from` is what `texture_from` says.
+@overflow(wrap)
+fn key_of(d: Draw, from: (u64, u32, u32)) -> u64 {
+    let a = Packed {}
+    let soft = (d.mode & EDGES) != 0
+    let blend = soft || (d.mode & BLENDED) != 0
+    let textured = (d.mode & TEXTURED) != 0
+    let t = d.tex
+    a.put(1, 1)
+    for m in [TEXTURED, FOGGED, BLENDED] { a.put(1, if (d.mode & m) != 0 { 1 } else { 0 }) }
+    a.put(1, if textured { (d.mode >> 8) & 1 } else { 0 })
+    a.put(2, d.z_test)
+    a.put(1, if d.z_write { 1 } else { 0 })
+    a.put(3, d.alpha_test)
+    a.put(2, if d.alpha_test == 1 { 0 } else { d.alpha_fail })
+    a.put(2, d.there)
+    a.put(2, d.skip)
+    a.put(2, (32 - d.fb.bits) >> 3)
+    a.put(1, if d.zb.bits == 24 { 1 } else { 0 })
+    for x in [d.a, d.b, d.c, d.d] { a.put(2, if blend { x } else { 0 }) }
+    a.put(1, if d.clamp && (blend || d.dither) { 1 } else { 0 })
+    a.put(1, if d.dither { 1 } else { 0 })
+    a.put(1, if blend && d.only_high { 1 } else { 0 })
+    a.put(1, if soft { 1 } else { 0 })
+    a.put(1, if d.keep != 0 { 1 } else { 0 })
+    if textured {
+        a.put(2, t.l.units - 20)
+        a.put(2, if t.l.bits >= 24 { 0 } else if t.l.bits == 16 { 1 } else if t.l.bits == 8 { 2 } else { 3 })
+        a.put(1, if t.l.bits == 24 { 1 } else { 0 })
+        a.put(1, if t.indexed { 1 } else { 0 })
+        a.put(1, if t.near { 1 } else { 0 })
+        let same = t.far < 2 && (t.far == 1) == t.near
+        a.put(1, if same || (t.fixed && t.lod_add <= 0) { 1 } else { 0 })
+        a.put(2, t.how)
+        a.put(1, if t.alpha { 1 } else { 0 })
+        a.put(2, t.wrap_u)
+        a.put(2, t.wrap_v)
+        let whole = t.wrap_u < 2 && t.wrap_v < 2 && from.1 >= 1u32 << t.tw && from.2 >= 1u32 << t.th
+        a.put(2, if from.0 == 0 { 0 } else if whole { 2 } else { 1 })
+        a.put(1, if t.aem { 1 } else { 0 })
     }
-    let next = (c.run * 2 & 31).to_u64()
-    c.runs[next] = kind
-    c.runs[next + 1] = 1
-    c.run += 1
+    a.all
+}
+@derive(Copy) struct Packed { all: u64 = 0, at: u32 = 0 }
+@inline fn Packed.put(mut b: Packed, size: u32, x: u32) {
+    b.all |= x.to_u64() << b.at
+    b.at += size
 }
 @inline fn between(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }
 @inline fn least(a: i32, b: i32, c: i32) -> i32 { if a < b { if a < c { a } else { c } } else if b < c { b } else { c } }
@@ -359,6 +414,7 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
     write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1, from.2)
     c.states += 1
     c.again = false
+    c.key = if (peek32(memory + TRIES_AT) & 1) != 0 { 0 } else { key_of(d, from) }
 }
 /// Whether primitives with state `d` can go into the open pass: they draw into the same picture and
 /// don't read what was drawn in it.
@@ -472,9 +528,9 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
         poke32(memory + at + i, x)
         i += 4
     }
-    for k in 0u64..32u64 { poke32(memory + at + RUNS_AT + k * 4, c.runs[k]) }
+    poke32(memory + at + i, peek32(memory + TRIES_AT))
     let part = Part { x: c.left.to_u64(), y: c.top.to_u64(), w: (c.right - c.left + 1).to_u64(), h: (c.bottom - c.top + 1).to_u64() }
-    card.pass(memory, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, part, c.fresh, c.run)
+    card.pass(memory, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, part, c.fresh, c.runs)
     c.passes += 1
     c.forget(c.prims)
     c.new_ones += if n >= 4096 { 4 } else { 1 }
@@ -633,8 +689,46 @@ fn write_prim(at: u64, j: Order, state: u32, cover: u32, turn: u32) needs { std.
 }
 
 /// What the card did so far, when everything is drawn: passes, command buffers, uploads, nanoseconds in
-/// which it was busy, and those in which its worker was, waits for the card included.
-pub fn GsPort.card_did(g: GsPort) -> [u64; 5] needs { std.Unsafe } {
+/// which it was busy, and those in which its worker was, waits for the card included. Then how many
+/// pipelines were built, and for how many nanoseconds.
+pub fn GsPort.card_did(g: GsPort) -> [u64; 7] needs { std.Unsafe } {
     let at = g.team + CARD + 16
-    [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32)]
+    [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32), peek64(at + 40), peek64(at + 48)]
+}
+
+/// Before the card is opened: which of the faster ways to leave out (1 pipelines for each state,
+/// 2 narrow edges, 4 textures before tests), or what not to draw (8 soft edges, 16 textures), to
+/// see what each costs. And whether to note the time of each pass.
+pub fn card_try(memory: u64, tries: u32, note: bool) needs { std.Unsafe } {
+    poke32(memory + TRIES_AT, tries)
+    poke32(memory + TRIES_AT + 4, if note { 1 } else { 0 })
+}
+/// Begins with the notes again, while the card has nothing to do.
+pub fn card_forget(memory: u64) needs { std.Unsafe } { poke32(memory + NOTED_AT, 0) }
+/// The time of the passes that were noted, as text: all together, and those that took longest.
+pub fn card_notes(memory: u64) -> str needs { std.Unsafe } {
+    let n = peek32(memory + NOTED_AT)
+    let sums: [u64; 6] = [0; 6]
+    let slow: Vec<(u64, u32)> = []
+    for k in 0u32..n {
+        let at = memory + NOTES_AT + k.to_u64() * NOTE
+        let kind = peek32(at).to_u64()
+        sums[kind * 3] += 1
+        sums[kind * 3 + 1] += peek64(at + 32)
+        sums[kind * 3 + 2] += peek64(at + 40)
+        slow.push((peek64(at + 40), k))
+    }
+    if n == 0 { return "the card can't tell the time of a pass" }
+    let out = "of $n noted: ${sums[0]} passes with ${sums[1] / 1000} us for corners and ${sums[2] / 1000} us for pixels, ${sums[3]} uploads with ${sums[5] / 1000} us"
+    for _i in 0..8 {
+        let best: u64 = 0
+        for m in 0..slow.len() { if slow[m].0 > slow[best].0 { best = m } }
+        if slow[best].0 == 0 { break }
+        let k = slow[best].1
+        slow[best] = (0, k)
+        let at = memory + NOTES_AT + k.to_u64() * NOTE
+        let what = if peek32(at) == 1 { "upload of ${peek32(at + 4)} pixels" } else { "pass with ${peek32(at + 4)} primitives in ${peek32(at + 8)} runs on ${peek32(at + 12)}x${peek32(at + 16)}, corners ${peek64(at + 32) / 1000} us" }
+        out = "$out\n  ${peek64(at + 40) / 1000} us: number $k, $what"
+    }
+    out
 }
