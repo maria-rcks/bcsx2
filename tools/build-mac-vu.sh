@@ -1,20 +1,21 @@
 #!/bin/bash
 # The vector units on a Mac with Apple silicon, in two halves.
-#   on Linux:   tools/build-mac-vu.sh DIR vu1.elf [FILE.elf...]   compiles the random tests with bcsx2
+#   on Linux:   tools/build-mac-vu.sh DIR vu1.elf [FILE...]   compiles the random tests with bcsx2
 #   on the Mac: DIR/run.sh    links it, runs the seeds, random programs and instructions, VU1 under full
-#                             load, and 2 s of each program. At most 40 s, no window, nothing installed
-# The first program has to be ps2sdk's `vu1` sample. The Mac needs Apple's command line tools.
+#                             load, and 4 s of each program with what each part of the console took per
+#                             picture. At most 40 s, no window, nothing installed
+# The first program has to be ps2sdk's `vu1` sample. Files that aren't programs lie beside them. The Mac needs Apple's command line tools.
 set -eu
 out=$(realpath -m "$1"); shift
-[ $# -gt 0 ] || { sed -n 2,7p "$0"; exit 2; }
+[ $# -gt 0 ] || { sed -n 2,9p "$0"; exit 2; }
 files=(); for f in "$@"; do files+=("$(realpath "$f")"); done
 cd "$(dirname "$0")/.."
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 tests/vu/run.sh source "$w/src"
 (cd "$w/src" && blood --db "${MAC_STORE:-/tmp/bcsx2-mac-vu-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null)
-f=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt")
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "clang -c $f \$1 -o $out/parts/\$(basename \$1 .ll).o" _ {}
+tools/mac-objects.sh "$w/ir" "$out/parts"
+cp src/app/mac.m "$out/"
 cp "${files[@]}" "$out/programs/"
 grep -v '^#' tests/vu/seeds | awk '{print $1, $2, $3}' > "$out/seeds"
 echo "$(basename "${files[0]}")" > "$out/load"
@@ -23,13 +24,14 @@ cat > "$out/run.sh" <<'END'
 # At most 40 s. The speed is measured at normal priority, alone and in a few seconds, because at a low one
 # macOS may use a slow core. Everything after it runs at low priority. The last line is the result.
 cd "$(dirname "$0")" || exit 2
-[ -x bcsx2 ] || clang -O2 -Wl,-dead_strip parts/*.o -lobjc -o bcsx2 || { echo "RESULT: it could not be linked"; exit 2; }
+[ -x bcsx2 ] || clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m parts/*.o -lobjc -o bcsx2 -framework Foundation -framework AppKit \
+  -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers || { echo "RESULT: it could not be linked"; exit 2; }
 SECONDS=0
 rm -rf out; mkdir out
 # First what is measured, with nothing beside it.
 ./bcsx2 load "programs/$(cat load)" 5 2>&1 | grep "full load"
 echo "on $(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m), load $(uptime | sed 's/.*averages*: *//')"
-for p in programs/*.elf; do echo "$(basename "$p"), 2 s of console time: $(./bcsx2 --seconds 2 --within 6000 --log "$p" 2>&1 | grep -o 'in [0-9]* ms' | head -n 1)"; done
+for p in programs/*.elf; do n=$(basename "$p" .elf); ./bcsx2 --seconds 4 --within 4000 --part "$n:120:240" "$p" 2>/dev/null | grep -E "^(ms,|$n )" | cut -c1-90 | sed "${head:-}"; head=1d; done
 renice -n 10 $$ >/dev/null 2>&1
 left=$((32 - SECONDS)); [ $left -gt 20 ] && left=20
 if [ $left -lt 2 ]; then echo "RESULT: no time was left for the random programs"; exit 1; fi
