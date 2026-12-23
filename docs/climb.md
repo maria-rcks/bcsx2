@@ -38,20 +38,21 @@ No opponent has been measured yet. On an Apple M2 the first machine code did 160
 | Divide on the host and go back from the last digit, instead of working out 25 digits forward | 320 | 108% |
 | Hold vector registers across a block, keep an instruction's result as its flags until something reads them, find limits and underflows with one comparison, cut for the adder by adding and taking away a power of two | 388 | 132% |
 | Work out lost carries two rows at a time, with the digits cut out of the second factor by masks. Cut for the adder with a mask on x86-64. Don't rebuild the pipelines' tables at the start and end of a program | 456 | 154% |
-| A short way to the lost carry when the first factor has no low bits, like 0 and 1.0 | 490 | 166% |
+| A short way to the lost carry when the first factor has no low bits, like 0 and 1.0, and CLIP with a table of weights | 588, and 491 for the state before measured in turns with it | 199% |
 
 On arm64 a sum takes 12 vector instructions instead of 22, the numbers it needs stay in registers, and the block of the loop has 722 instructions instead of 926. It hasn't been measured on an M2 yet.
 
 ## Real programs
 
-The loop that never rests hides what real programs need, so they decide the order now. Milliseconds per picture in the median, on the 8-core VM, with drawing on the same core and noise of up to a quarter between days:
+The loop that never rests hides what real programs need, so they decide the order now. Milliseconds that the vector units take per picture, the middle of three medians, old and new in turns on the 8-core VM with nothing beside them and all drawing on one core. Runs of the same program differ by up to a fifth. Doom was run once.
 
-| Program | Vector units before | After | What it was |
+| Program | Before | After | What it was |
 |---|---|---|---|
-| ps2gl `logo` | 13.4 | 2.8 | squares, roots and reciprocals for its light, and underflows from squaring again and again, all in the interpreter |
-| ps2gl `performance` | 1.95 | 1.3 | every packet left machine code for three instructions, because the end follows XGKICK. Then unpacking, word by word through a queue |
-| Doom (ps2oom), first level | 0.39 | 0.19 | the same |
-| ps2gl `box` | 0.32 | 0.21 | the same |
+| ps2gl `logo` | 5.47 | 2.16 | squares, roots and reciprocals for its light, and underflows from squaring again and again, all in the interpreter |
+| Doom (ps2oom), first level | 0.26 | 0.16 | every packet left machine code for three instructions, because the end follows XGKICK. And data unpacked word by word through a queue |
+| ps2gl `box` | 0.17 | 0.13 | the same |
+| ps2gl `performance` | 1.12 | 1.19 | the same changes, but no difference that the noise lets through |
+| ps2gl `tricked_out` | 0.27 | 0.30 | no difference either |
 
 The samples themselves hardly load the units. For 2 s of console time they took with the first machine code, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters. With the changes above and the main processor's divisions in machine code they take 0.09 and 0.75 s.
 

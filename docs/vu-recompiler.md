@@ -18,7 +18,7 @@ Still interpreted: the elementary functions with a series (sine, arc tangent, po
 ## How it is checked
 
 - `--compare` runs every block of the units a second time in the interpreter, from the state before it, and compares registers, flags, pipelines, time and data memory.
-- Real programs with a VU1 of their own: ps2gl's `box`, `logo`, `performance`, `lesson5` and `tricked_out`, 13 million blocks altogether, and ps2oom with Freedoom for 68 s, into its first level, 0.75 million blocks. No difference. `--press` works in a comparison too, so games can be taken to their levels.
+- Real programs with a VU1 of their own: ps2gl's `box`, `logo`, `performance`, `lesson5` and `tricked_out`, 5.7 million blocks in one pass, and ps2oom with Freedoom for 68 s, into its first level, 0.75 million blocks. No difference. `--press` works in a comparison too, so games can be taken to their levels.
 - They don't reach everything, so `tests/vu/run.sh` makes random ones: 120,000 programs with 29 million blocks, 6 million single instructions, 60 million divisions and 6 million roots in 20 s. They found five mistakes that no sample had shown: the largest number less a lost carry, mixed-up clip bits, a quotient that arrives exactly behind a block, an elementary function that changed the P just arriving, and in the interpreter a wait for VI00. `tests/vu/seeds` has the seeds that find them again.
 
 **Not proven by any program from a console:** that a branch sees the old value of a whole-number register calculated right before it. Both the interpreter and the translator do it that way, after Play!.
