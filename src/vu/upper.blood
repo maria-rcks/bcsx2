@@ -10,15 +10,15 @@ namespace bcsx2
 
 /// The operation, the kind of second operand (0 to 3 a field of `ft`, 4 all of it, 5 Q, 6 I) and
 /// whether the result goes to the accumulator.
-@derive(Copy) struct Plan { math: Math, from: u32, acc: bool }
+@derive(Copy) struct Recipe { math: Math, from: u32, acc: bool }
 
 @inline fn special(op: u32) -> u32 { ((op >> 4) & 0x7c) | (op & 3) }
 
-fn upper_plan(op: u32) -> Plan {
+fn upper_plan(op: u32) -> Recipe {
     let low = op & 63
     if low < 0x1c {
         let math: Math = match low >> 2 { 0 => .Add, 1 => .Sub, 2 => .Madd, 3 => .Msub, 4 => .Max, 5 => .Min, _ => .Mul }
-        return Plan { math, from: low & 3, acc: false }
+        return Recipe { math, from: low & 3, acc: false }
     }
     if low < 0x3c {
         let math: Math = match low {
@@ -32,11 +32,11 @@ fn upper_plan(op: u32) -> Plan {
             _ => .None
         }
         let from: u32 = match low { 0x1c | 0x20 | 0x21 | 0x24 | 0x25 => 5, 0x1d | 0x1e | 0x1f | 0x22 | 0x23 | 0x26 | 0x27 => 6, _ => 4 }
-        return Plan { math, from, acc: false }
+        return Recipe { math, from, acc: false }
     }
     let id = special(op)
-    if id < 0x10 { return Plan { math: match id >> 2 { 0 => .Add, 1 => .Sub, 2 => .Madd, _ => .Msub }, from: id & 3, acc: true } }
-    if id >= 0x18 && id < 0x1c { return Plan { math: .Mul, from: id & 3, acc: true } }
+    if id < 0x10 { return Recipe { math: match id >> 2 { 0 => .Add, 1 => .Sub, 2 => .Madd, _ => .Msub }, from: id & 3, acc: true } }
+    if id >= 0x18 && id < 0x1c { return Recipe { math: .Mul, from: id & 3, acc: true } }
     let math: Math = match id {
         0x1c | 0x1e | 0x2a => .Mul
         0x20 | 0x22 | 0x28 => .Add
@@ -46,7 +46,7 @@ fn upper_plan(op: u32) -> Plan {
         _ => .None
     }
     let from: u32 = match id { 0x1c | 0x20 | 0x21 | 0x24 | 0x25 => 5, 0x1e | 0x22 | 0x23 | 0x26 | 0x27 => 6, _ => 4 }
-    Plan { math, from, acc: true }
+    Recipe { math, from, acc: true }
 }
 
 /// Waits for the registers that `op` reads. The accumulator, Q and I are never waited for.

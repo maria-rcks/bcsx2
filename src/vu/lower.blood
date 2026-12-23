@@ -239,8 +239,8 @@ fn Vu.lower_special(mut v: Vu, op: u32, mem: Mem) needs { std.Unsafe } {
             v.put_vi(ft, b - 1)
             v.store(mem, fs, dest, v.get_vi(ft))
         }
-        0x38 => v.divide(f_div(s, v.get(ft, dest >> 2)), 7)
-        0x39 => v.divide(f_sqrt(v.get(ft, dest >> 2)), 7)
+        0x38 => v.divide(f_quotient(s, v.get(ft, dest >> 2)), 7)
+        0x39 => v.divide(f_root(v.get(ft, dest >> 2)), 7)
         0x3a => v.divide(f_rsqrt(s, v.get(ft, dest >> 2)), 13)
         0x3c => v.put_vi(ft, s)
         0x3d => {

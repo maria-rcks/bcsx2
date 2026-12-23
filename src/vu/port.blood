@@ -268,6 +268,8 @@ fn Machine.control_read(mut m: Machine, r: u32) -> u32 needs { std.Unsafe, Host 
         27 => m.vu.start_at
         29 => {
             m.vu_catch_up(1)
+            // It can change between two events.
+            if m.vu.unit[0].running || m.vu.unit[1].running { m.unsteady = true }
             m.vu.unit[0].state() | (m.vu.unit[1].state() << 8)
         }
         31 => m.vu.unit[1].started_at

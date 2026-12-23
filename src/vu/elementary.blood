@@ -25,7 +25,7 @@ fn e_sin(x: u32) -> u32 {
 
 /// The angle whose tangent is `y / x`, for a quarter turn. The constant goes in before the last term.
 fn e_atan(y: u32, x: u32) -> u32 {
-    let t = f_div(add(y, x ^ 0x80000000), add(x, y)).bits
+    let t = f_quotient(add(y, x ^ 0x80000000), add(x, y)).bits
     let square = mul(t, t)
     let power = t
     let sum = mul(ARCTAN[0], t)
@@ -47,7 +47,7 @@ fn e_exp(x: u32) -> u32 {
         sum = add(sum, mul(power, POWER[k]))
     }
     let two = mul(sum, sum)
-    f_div(ONE, mul(two, two)).bits
+    f_quotient(ONE, mul(two, two)).bits
 }
 
 @overflow(wrap)
@@ -61,17 +61,17 @@ fn Vu.elementary(mut v: Vu, id: u32, fs: u32, s: u32) {
             let sum = add(add(mul(x, x), mul(y, y)), mul(z, z))
             match id {
                 0x70 => (sum, 11u64)
-                0x71 => (f_div(ONE, sum).bits, 18u64)
-                0x72 => (f_sqrt(sum).bits, 18u64)
+                0x71 => (f_quotient(ONE, sum).bits, 18u64)
+                0x72 => (f_root(sum).bits, 18u64)
                 _ => (f_rsqrt(ONE, sum).bits, 24u64)
             }
         }
         0x74 => (e_atan(y, x), 54u64)
         0x75 => (e_atan(z, x), 54u64)
         0x76 => (add(add(add(x, y), z), v.get(fs, 3)), 12u64)
-        0x78 => (f_sqrt(s).bits, 12u64)
+        0x78 => (f_root(s).bits, 12u64)
         0x79 => (f_rsqrt(ONE, s & 0x7fffffff).bits, 18u64)
-        0x7a => (f_div(ONE, s).bits, 12u64)
+        0x7a => (f_quotient(ONE, s).bits, 12u64)
         0x7c => (e_sin(s), 29u64)
         0x7d => (e_atan(s, ONE), 54u64)
         0x7e => (e_exp(s), 44u64)
