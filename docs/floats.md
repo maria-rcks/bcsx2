@@ -40,7 +40,11 @@ The rest is kept as a sum and its carries, doubled before each digit, and compar
 
 **Not solved:** 1 / 0x4096cbe4, 1 / 0x410297f3 and 1 / 0x5eadbeef are one too small. They are the three lines of `vu/lower/efu` that differ. Other widths, starts, signs of the rest, limits that depend on the divisor's upper bits, a last correction, and digits picked in groups of 2 to 4 were tried and don't give all 49 either. Rounding to the nearest is right for about 38.
 
-The main processor's `f_div` and `f_sqrt` still round to the nearest, as its translated code does. All its recorded results agree with that, but one quotient that was measured on a console doesn't (0x3ecccccd / 0x40400000 = 0x3e088888), so they should change together.
+There is a shorter way to the same result. The digits come to the exact quotient cut off, or one more, and that is decided by the last step that could go either way. Going back from the end, with the exact quotient's lowest bit and the rest of the division: with bit 0, a rest from 3/8 on means one more. With bit 1, a rest more than 1/4 below the divisor means cut off. Otherwise the step before decides, with half the rest, or half of rest and divisor. It takes 1.8 steps on average. Only 1 in 11 divisions comes so close to a limit that the digits have to be worked out.
+
+This also shows why the three are hard: 1 / 0x4096cbe4 and 1 / 0x5f1677e2 have nearly the same divisor (0.589 and 0.588) and nearly the same rest in their last step, but the console gives one more for the first and cuts off the second. So the console's choice hangs on something further back than these rules look.
+
+The main processor divides the same way (`f_quotient`), in the interpreter and in translated code. All 360 recorded lines of its division test agree with that, and so does a quotient measured on a console that rounding to the nearest missed (0x3ecccccd / 0x40400000 = 0x3e088888). Its `f_sqrt` still rounds to the nearest. All its recorded roots agree with that.
 
 ## The elementary functions
 

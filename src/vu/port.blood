@@ -4,6 +4,9 @@ namespace bcsx2
 
 pub struct VuPort {
     pub unit: [Vu; 2] = [Vu.new(0), Vu.new(1)]
+    /// Not a unit: room of the same shape for the main processor's own divisions, because the routine
+    /// for quotients leaves its result in such a state, and VU0's own may still be waiting there.
+    pub divider: Vu = Vu.new(0)
     pub vif: [Vif; 2] = [Vif {}, Vif {}]
     /// Where the next VCALLMSR starts.
     pub start_at: u32 = 0
@@ -125,6 +128,7 @@ fn Machine.vu_kick_on(mut m: Machine) needs { std.Unsafe, Host } {
 @overflow(wrap)
 fn Machine.vu_window(mut m: Machine) {
     let what = m.vu.unit[0].window
+    m.vu.unit[1].gather()
     m.vu.unit[0].window = 0
     let slot = (what >> 16) & 0x3f
     let r = (what >> 8) & 31
@@ -281,6 +285,7 @@ pub fn Machine.vu_q_settle(mut m: Machine) {
 /// The control registers: 0 to 15 are the whole-number registers.
 fn Machine.control_read(mut m: Machine, r: u32) -> u32 needs { std.Unsafe, Host } {
     if r < 16 { return m.vu.unit[0].get_vi(r) }
+    m.vu.unit[0].gather()
     if !m.vu.unit[0].running { m.vu.unit[0].flush_flags() }
     match r {
         16 => m.vu.unit[0].status
@@ -322,6 +327,7 @@ fn Vu.flush_flags(mut v: Vu) {
 @overflow(wrap)
 fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Unsafe, Host } {
     if r < 16 { return m.vu.unit[0].set_vi(r, x) }
+    m.vu.unit[0].gather()
     if r < 23 && !m.vu.unit[0].running { m.vu.unit[0].flush_flags() }
     match r {
         // Only the sticky half can be written, and the flags of the last result not at all.

@@ -87,6 +87,7 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     m.jit.faults = (area + FAULT_STACK - 1) & ~(FAULT_STACK - 1)
     m.cpu.table = table
     m.cpu.vu0 = m.vu_address(0)
+    m.cpu.divider = Host.vu_address(mut m.vu.divider, 0, 0)
     poke64(m.jit.faults, MAGIC)
     poke64(m.jit.faults + 8, base)
     poke64(m.jit.faults + 16, 0)

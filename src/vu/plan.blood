@@ -341,6 +341,7 @@ pub fn Vu.shape(v: Vu) -> VuShape {
 /// Puts the interpreter's times back in place after machine code.
 @overflow(wrap)
 pub fn Vu.thaw(mut v: Vu) {
+    v.gather()
     if !v.frozen { return }
     v.frozen = false
     let p = VuPipes.from(v.held)
@@ -351,7 +352,10 @@ pub fn Vu.thaw(mut v: Vu) {
     for i in 0u64..16u64 { if p.ready_i[i] != 0 { v.ready_i[i] = v.time + p.ready_i[i].to_u64() - 1 } }
     v.mac_first = 0
     v.mac_end = p.macs.len()
-    for i in 0..p.macs.len() { v.mac_at[i] = v.time + p.macs[i].to_u64() - 1 }
+    for i in 0..p.macs.len() {
+        v.mac_at[i] = v.time + p.macs[i].to_u64() - 1
+        v.mac_new[i] = v.bits_on(i)
+    }
     v.clip_first = 0
     v.clip_end = p.clips.len()
     for i in 0..p.clips.len() { v.clip_at[i] = v.time + p.clips[i].to_u64() - 1 }
@@ -359,6 +363,14 @@ pub fn Vu.thaw(mut v: Vu) {
     v.p_at = if p.p != 0 { v.time + p.p.to_u64() - 1 } else { 0 }
     v.late = p.late
     v.late_at = v.time - 1
+}
+
+/// Whether flags are on their way that a result can't stand for: an overflow or underflow, which only
+/// the interpreter makes.
+pub fn Vu.odd_flags(v: Vu) -> bool {
+    if v.frozen { return false }
+    for i in v.mac_first..v.mac_end { if v.mac_at[i & 7] > v.time && (v.mac_new[i & 7] & 0xff00) != 0 { return true } }
+    false
 }
 
 /// Brings the state into the form that machine code begins with: what has arrived is in place, and
@@ -370,7 +382,7 @@ pub fn Vu.freeze(mut v: Vu) {
     v.held = v.shape()
     let macs = v.mac_new
     let clips = v.clip_new
-    for i in 0..v.mac_end - v.mac_first { v.mac_new[i & 7] = macs[(v.mac_first + i) & 7] }
+    for i in 0..v.mac_end - v.mac_first { v.stand_for(i, macs[(v.mac_first + i) & 7]) }
     for i in 0..v.clip_end - v.clip_first { v.clip_new[i & 7] = clips[(v.clip_first + i) & 7] }
     v.frozen = true
 }

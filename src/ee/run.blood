@@ -379,7 +379,7 @@ fn Machine.cop1(mut m: Machine, op: u32, pc: u32) {
                 0x00 => m.cpu.float_to(fd, f_add(s, t), both)
                 0x01 => m.cpu.float_to(fd, f_sub(s, t), both)
                 0x02 => m.cpu.float_to(fd, f_mul(s, t), both)
-                0x03 => m.cpu.float_to(fd, only(f_div(s, t), split), split)
+                0x03 => m.cpu.float_to(fd, only(f_quotient(s, t), split), split)
                 0x04 => m.cpu.float_to(fd, f_sqrt(t), split)
                 0x05 => m.cpu.float_to(fd, F { bits: s & 0x7fffffff }, both)
                 0x06 => m.cpu.set_f(fd, s)
