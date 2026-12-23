@@ -167,6 +167,15 @@ pub fn Card.talk(mut c: Card, tx: [u8]) -> Vec<u8> needs { std.Unsafe } {
     c.closing(tx)
 }
 
+fn bytes_in_hex(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in d {
+        out.push_byte(HEX[(b >> 4).to_u64()])
+        out.push_byte(HEX[(b & 15).to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
 /// Carries out all orders. The time that their bytes take on the wire.
 @overflow(wrap)
 fn Machine.sio2_run(mut m: Machine) -> u64 needs { std.Unsafe } {
@@ -194,6 +203,7 @@ fn Machine.sio2_run(mut m: Machine) -> u64 needs { std.Unsafe } {
             rx = m.iop.sio.cards[port].talk(tx)
             connected = true
         }
+        if m.trace { m.note("serial $port: ${bytes_in_hex(tx)} -> ${bytes_in_hex(rx)}") }
         let start = m.iop.sio.out.len()
         for k in 0u64..answer { m.iop.sio.out.push(if k < rx.len() { rx[k] } else if rx.is_empty() { 0xff } else { 0 }) }
         if step != 0 { while m.iop.sio.out.len() < start + step { m.iop.sio.out.push(0) } }
