@@ -29,6 +29,9 @@ pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
     m.plan(.Vu, SLICE)
 }
 
+/// Where the state of unit `which` is in the host's memory. It stays there while the machine does.
+pub fn Machine.vu_address(mut m: Machine, which: u32) -> u64 needs { Host } { Host.vu_address(mut m.vu.unit[(which & 1).to_u64()], 0, 0) }
+
 /// The time that was planned with `Event.Vu` has come.
 pub fn Machine.vu_due(mut m: Machine) needs { std.Unsafe, Host } {
     m.vu_catch_up(0)
