@@ -37,6 +37,7 @@ pub struct Jit {
     /// Where the shared pieces are.
     end: u64 = 0
     find: u64 = 0
+    lost: u64 = 0
     first: u64 = 0
     table: u64 = 0
     faults: u64 = 0
@@ -125,9 +126,13 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     a.imm(t0, LOOKUP)
     let last = a.jump()
     a.aim(last, end)
+    let lost = a.here()
+    a.lost_carry_routine()
     m.write_code(base, a.out)
     m.jit.end = base + end.to_u64()
     m.jit.find = base + find.to_u64()
+    m.jit.lost = base + lost.to_u64()
+    // The shared pieces come first, the blocks behind them.
     m.jit.first = (a.out.len() + 63) & ~63u64
     m.jit.used = m.jit.first
     m.jit.on = true
@@ -223,10 +228,10 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     for s in t.sites { m.jit.sites.push(Far { at: at + s.at.to_u64(), pc: s.stub }) }
     // Jumps out of the block need its place.
     let code = std.mem.take(mut t.code)
-    for (list, to) in [(t.ends.clone(), m.jit.end), (t.finds.clone(), m.jit.find)] {
+    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32)] {
         for from in list {
             let here = at + from.to_u64()
-            if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(0x14000000, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }
+            if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(arm, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }
         }
     }
     m.write_code(at, code)
