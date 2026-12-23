@@ -1,39 +1,75 @@
-/// The link to the second processor. Until that processor is written, the far end is answered here:
-/// the calls that a program needs to start and to print.
+/// The link between the two processors: registers that both see, and transfers in both directions.
+/// Data is taken when a transfer is ordered and arrives when the bus would have moved it.
 namespace bcsx2
 
-/// A message for the main processor: 16 words, and what goes with it.
-pub struct Message { words: [u32; 16], to: u32 = 0, data: Vec<u8> }
+/// One transfer. `tell` interrupts whoever receives it.
+pub struct Transfer { id: u32, to: u32, data: Vec<u8>, tell: bool }
 
 pub struct Sif {
+    /// Message addresses of both sides, the flags of the main processor, and the control register.
     pub regs: [u32; 8] = [0; 8]
     pub kernel_regs: [u32; 8] = [0; 8]
-    waiting: Vec<Message>
+    /// Flags that the second processor sets and the main one clears: up and running.
+    pub smflag: u32 = 0x70000
+    to_ee: std.VecDeque<Transfer>
+    from_ee: std.VecDeque<Transfer>
+    next_id: u32 = 0
     /// Where the main processor reads messages.
     inbox: u32 = 0
-    /// Services that a program asked for, by number. A service's buffer comes from its place.
-    open: Vec<u32>
-    pub smflag: u32 = 0x70000
+    /// A message lies in our buffer and wasn't looked at yet.
+    full: bool = false
+    /// Software registers, and the functions of modules that handle messages, by number of the message.
+    pub sregs: [u32; 32] = [0; 32]
+    handlers: Map<u32, (u32, u32)>
+    user_table: u32 = 0
+    user_count: u32 = 0
+    /// Data that the main processor's DMA channel is in the middle of sending.
+    stream_to: u32 = 0
+    stream_left: u32 = 0
 }
 
-/// In the second processor's memory: where commands arrive, and where call data does.
-const COMMANDS: u32 = 0x1e0000
-const BUFFERS: u32 = 0x1e1000
+pub fn Sif.new() -> Sif { Sif { to_ee: std.VecDeque.new(), from_ee: std.VecDeque.new(), handlers: Map.new() } }
+
+/// Bytes of the transfer that is next, or `NEVER` without one.
+fn front_size(q: std.VecDeque<Transfer>) -> u64 { if q.front() is .Some(t) { t.data.len() } else { NEVER } }
+
+/// Whether transfer `id` to the main processor hasn't left yet.
+pub fn Sif.waits(s: Sif, id: u32) -> bool {
+    for i in 0..s.to_ee.len() { if s.to_ee.get(i) is .Some(t) { if t.id == id { return true } } }
+    false
+}
+
+/// In the second processor's memory: where messages arrive.
+pub const COMMANDS: u32 = 0x900
+/// Copies of messages while a module's function reads them: 4 of 128 bytes.
+const COMMAND_COPIES: u32 = 0xc00
 
 pub fn Machine.sif_reg(m: Machine, r: u32) -> u32 {
     match r { 0xf230 => m.sif.smflag, _ => m.sif.regs[((r >> 4) & 7).to_u64()] }
 }
 pub fn Machine.sif_set_reg(mut m: Machine, r: u32, x: u32) {
     match r {
+        0xf210 => {}
         0xf230 => m.sif.smflag &= ~x
         0xf220 => m.sif.regs[2] |= x
         _ => m.sif.regs[((r >> 4) & 7).to_u64()] = x
     }
 }
+/// The same registers from the other side.
+fn Machine.sif_iop_read(m: Machine, r: u32) -> u32 { if r == 0x30 { m.sif.smflag } else { m.sif.regs[((r >> 4) & 7).to_u64()] } }
+fn Machine.sif_iop_write(mut m: Machine, r: u32, x: u32) {
+    match r {
+        0x10 => m.sif.regs[1] = x
+        0x20 => m.sif.regs[2] &= ~x
+        0x30 => m.sif.smflag |= x
+        0x40 => m.sif.regs[4] = x
+        _ => {}
+    }
+}
 pub fn Machine.sif_kernel_reg(m: Machine, which: u32) -> u32 {
     match which {
         1 => m.sif.regs[0]
-        2 => COMMANDS
+        2 => m.sif.regs[1]
         3 => m.sif.regs[2]
         4 => m.sif.smflag
         _ => if (which >> 31) != 0 { m.sif.kernel_regs[(which & 7).to_u64()] } else { 0 }
@@ -49,116 +85,222 @@ pub fn Machine.sif_set_kernel_reg(mut m: Machine, which: u32, x: u32) -> u32 {
     0
 }
 
+/// Cycles of the second processor for `bytes` over the bus between the two: 4 in each, after a start.
+@overflow(wrap)
+fn sif_time(bytes: u64) -> u64 { 60 + bytes / 4 }
+
+// ---- From the main processor
+
 /// `count` transfers to the second processor: from, to, size, attributes.
 @overflow(wrap)
 pub fn Machine.sif_set_dma(mut m: Machine, list: u32, count: u32) needs { std.Unsafe, Host } {
+    m.sif.next_id += 1
+    if count > 32 { return m.answer(0) }
     for i in 0u32..count {
-        let from = m.mem.word(list + i * 16) & 0x1ffffff
+        let from = m.mem.word(list + i * 16)
         let to = m.mem.word(list + i * 16 + 4) & 0x1fffff
         let size = (m.mem.word(list + i * 16 + 8) + 15) & 0x1ffff0
-        if from.to_u64() + size.to_u64() > RAM_SIZE || to.to_u64() + size.to_u64() > IOP_RAM_SIZE { continue }
-        let _ = Host.copy(m.mem.iop + to.to_u64(), m.mem.ram + from.to_u64(), size.to_u64())
-        if to == COMMANDS { m.sif_command() }
+        let attributes = m.mem.word(list + i * 16 + 12)
+        let data: Vec<u8> = []
+        for k in 0u32..size / 4 { data.push_u32_le(m.mem.word((from & 0xfffffffc) + k * 4)) }
+        m.sif_push(Transfer { id: m.sif.next_id, to, data: move data, tell: (attributes & 4) != 0 })
     }
-    m.answer(1)
+    m.answer(sx(m.sif.next_id))
+}
+fn Machine.sif_push(mut m: Machine, move t: Transfer) needs { std.Unsafe, Host } {
+    m.iop_catch_up()
+    let first = m.sif.from_ee.is_empty()
+    let size = t.data.len()
+    m.sif.from_ee.push_back(move t)
+    if first && !m.sif.full { m.iop_plan(.FromEe, sif_time(size)) }
 }
 
-/// A transfer that the program started at the DMA channel itself.
-pub fn Machine.sif_from_ee(mut m: Machine, from: u32, n: u32) {
-    let _ = from
-    let _ = n
-    m.miss("sif.channel6")
+/// The DMA channel itself: a word with the address and one with the size, 8 bytes that say nothing,
+/// and then the data, again and again.
+@overflow(wrap)
+pub fn Machine.sif_from_ee(mut m: Machine, from: u32, n: u32) needs { std.Unsafe, Host } {
+    let at = m.mem.dma(from)
+    let i: u32 = 0
+    while i < n {
+        let here = at + i.to_u64() * 16
+        if m.sif.stream_left == 0 {
+            m.sif.stream_to = peek32(here)
+            m.sif.stream_left = (peek32(here + 4) & 0xfffff) * 4
+            i += 1
+            continue
+        }
+        let part = (n - i) * 16
+        if part > m.sif.stream_left { part = m.sif.stream_left }
+        let data: Vec<u8> = []
+        for k in 0u32..part / 4 { data.push_u32_le(peek32(here + k.to_u64() * 4)) }
+        let to = m.sif.stream_to
+        m.sif.stream_to = to + part
+        m.sif.stream_left = m.sif.stream_left - part
+        m.sif.next_id += 1
+        m.sif_push(Transfer { id: m.sif.next_id, to: to & 0x1fffff, data: move data, tell: m.sif.stream_left == 0 && (to & 0x40000000) != 0 })
+        i += (part + 15) / 16
+    }
 }
 
-fn Machine.send(mut m: Machine, move x: Message) {
-    m.sif.waiting.push(move x)
-    m.sif_ready()
+/// The first transfer from the main processor is complete.
+@overflow(wrap)
+fn Machine.sif_arrived(mut m: Machine) needs { std.Unsafe, Host } {
+    if m.sif.full { return }
+    let .Some(t) = m.sif.from_ee.pop_front() else { return }
+    m.iop_put(t.to, t.data)
+    if t.tell {
+        m.sif.full = true
+        m.iop_soft(SOFT_SIF)
+    }
+    m.sif_next_from_ee()
 }
-/// The main processor can take a message now, or a message is there: deliver soon.
+fn Machine.sif_next_from_ee(mut m: Machine) {
+    if m.sif.full { return }
+    let size = front_size(m.sif.from_ee)
+    if size == NEVER { return }
+    m.iop_plan(.FromEe, sif_time(size))
+}
+
+// ---- To the main processor
+
+fn Machine.sif_send(mut m: Machine, to: u32, move data: Vec<u8>, tell: bool) -> u32 {
+    m.sif.next_id += 1
+    let id = m.sif.next_id
+    let first = m.sif.to_ee.is_empty()
+    let size = data.len()
+    m.sif.to_ee.push_back(Transfer { id, to, data: move data, tell })
+    if first { m.iop_plan(.ToEe, sif_time(size)) }
+    id
+}
+
+/// The main processor can take a message now.
 pub fn Machine.sif_ready(mut m: Machine) {
-    if !m.sif.waiting.is_empty() && !m.planned(.Iop) { m.plan(.Iop, 3000) }
+    if !m.sif.to_ee.is_empty() && !m.iop_planned(.ToEe) { m.iop_plan(.ToEe, 20) }
 }
 
-@overflow(wrap)
-pub fn Machine.sif_due(mut m: Machine) needs { std.Unsafe, Host } {
-    m.sif.smflag |= 0x70000
-    if m.sif.waiting.is_empty() || (m.dmac.ch[SIF0].chcr & 0x100) == 0 || m.sif.inbox == 0 { return }
-    m.sif.waiting.reverse()
-    let next = (try m.sif.waiting.pop()).ok()
-    m.sif.waiting.reverse()
-    let .Some(x) = next else { return }
-    if x.data.len() > 0 { let _ = Host.copy_in(m.mem.ram + (x.to & 0x1ffffff).to_u64(), x.data, x.data.len()) }
-    for i in 0u32..16u32 { m.mem.set_word(m.sif.inbox + i * 4, x.words[i.to_u64()]) }
-    m.dma_done(SIF0)
+fn Machine.sif_to_ee_due(mut m: Machine) needs { std.Unsafe, Host } {
+    // Until the main processor opens its channel, everything waits.
+    if (m.dmac.ch[SIF0].chcr & 0x100) == 0 { return }
+    let .Some(t) = m.sif.to_ee.pop_front() else { return }
+    let at = (t.to & 0x1ffffff).to_u64()
+    if (t.to >> 28) == 7 || (t.to >> 31) != 0 && (t.to >> 28) < 10 && (t.to & 0x1fffffff) < 0x4000 {
+        for i in 0..t.data.len() { poke8(m.mem.pad + ((t.to.to_u64() + i) & 0x3fff), t.data[i]) }
+    } else if t.data.len() > 0 && at + t.data.len() <= RAM_SIZE { let _ = Host.copy_in(m.mem.ram + at, t.data, t.data.len()) }
+    if t.tell { m.dma_done(SIF0) }
+    let size = front_size(m.sif.to_ee)
+    if size == NEVER { return }
+    m.iop_plan(.ToEe, sif_time(size))
 }
 
+/// Memory of the second processor, copied for a transfer.
+fn Machine.iop_take(m: Machine, at: u32, size: u32) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if size > 0x200000 { return out }
+    for i in 0u32..(size + 3) / 4 { out.push_u32_le(m.iop_word(at.wrapping_add(i * 4))) }
+    out
+}
+
+/// A chain that a module started at DMA channel 9 itself: address and size on both sides in each tag.
 @overflow(wrap)
-fn Machine.sif_command(mut m: Machine) needs { std.Unsafe, Host } {
+fn Machine.sif_chain_to_ee(mut m: Machine) needs { std.Unsafe } {
+    let at = m.iop.ch[9].tadr
+    for _i in 0u32..1000u32 {
+        let tag = m.iop_word(at)
+        let words = m.iop_word(at + 4) & 0xfffff
+        let there = m.iop_word(at + 12)
+        let tell = (m.iop_word(at + 8) >> 31) != 0
+        let data = m.iop_take(tag & 0x1fffff, words * 4)
+        let _ = m.sif_send(there, move data, tell)
+        at += 16
+        if (tag >> 31) != 0 || (tag & 0x40000000) != 0 { break }
+    }
+    m.iop.ch[9].tadr = at
+    m.iop_dma_done(9)
+}
+
+// ---- Messages
+
+fn words_to_bytes(w: [u32; 16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in w { out.push_u32_le(x) }
+    out
+}
+/// Sends a message of 16 words, behind `data` for the address `to`.
+fn Machine.sif_message(mut m: Machine, w: [u32; 16], to: u32, move data: Vec<u8>) {
+    if data.len() > 0 { let _ = m.sif_send(to, move data, false) }
+    let _ = m.sif_send(m.sif.inbox, words_to_bytes(w), true)
+}
+
+/// In an interrupt: looks at the message in our buffer, or gives it to the function that a module set for it.
+@overflow(wrap)
+fn Machine.sif_command_arrived(mut m: Machine) needs { std.Unsafe, Host } {
+    if !m.sif.full { return }
+    let own = m.iop.k.lines[0x2b]
+    if own.entry != 0 {
+        // A module handles all messages itself, and opens the channel again.
+        m.iop.k.calls.push_back(IrqCall { entry: own.entry, a0: own.arg })
+        return
+    }
     let w: [u32; 16] = [0; 16]
-    for i in 0u32..16u32 { w[i.to_u64()] = m.mem.word(0x1c000000 + COMMANDS + i * 4) }
-    if m.trace { m.note("message ${hex(w[2])} (${hex(w[3])}, ${hex(w[4])}, ${hex(w[8])}, ${hex(w[13])})") }
-    match w[2] {
-        0x80000000 => m.sif.inbox = w[4] & 0x1ffffff
-        0x80000002 => {
-            if w[3] == 0 { m.sif.inbox = w[4] & 0x1ffffff } else {
+    for i in 0u32..16u32 { w[i.to_u64()] = m.iop_word(COMMANDS + i * 4) }
+    let id = w[2]
+    if m.trace { m.note("message ${hex(id)} (${hex(w[3])}, ${hex(w[4])}, ${hex(w[8])}, ${hex(w[13])})") }
+    let handler = m.sif.handlers.lookup(id) ?? (0u32, 0u32)
+    if (id >> 31) == 0 && id < m.sif.user_count && m.sif.user_table != 0 { handler = (m.iop_word(m.sif.user_table + id * 8), m.iop_word(m.sif.user_table + id * 8 + 4)) }
+    if handler.0 != 0 {
+        let copy = COMMAND_COPIES + (m.sif.next_id & 3) * 128
+        m.sif.next_id += 1
+        for i in 0u32..32u32 { m.iop_set_word(copy + i * 4, m.iop_word(COMMANDS + i * 4)) }
+        m.iop.k.calls.push_back(IrqCall { entry: handler.0, a0: copy, a1: handler.1 })
+    } else {
+        match id {
+            0x80000000 => m.sif.inbox = w[4]
+            0x80000001 => m.sif.sregs[(w[4] & 31).to_u64()] = w[5]
+            0x80000002 => if w[3] == 0 {
+                m.sif.inbox = w[4]
+                let _ = m.flag_set(m.iop.k.system_flag, 0x100)
+            } else {
                 // Tell it that calls are possible: set its register 0 to 1.
                 let r: [u32; 16] = [0; 16]
                 r[0] = 24
                 r[2] = 0x80000001
                 r[5] = 1
-                m.send(Message { words: r, data: [] })
+                m.sif_message(r, 0, [])
+                let _ = m.flag_set(m.iop.k.system_flag, 0x800)
             }
-        }
-        0x80000001 => {}
-        0x80000003 => m.plan(.Iop, 300000)
-        0x80000009 => {
-            let r = reply(w, 0x80000009)
-            let place = m.sif.place_of(w[8])
-            if place == m.sif.open.len() { m.sif.open.push(w[8]) }
-            r[9] = place.to_u32() + 1
-            r[10] = BUFFERS + place.to_u32() * 0x1000
-            r[11] = r[10]
-            m.send(Message { words: r, data: [] })
-        }
-        0x8000000a => {
-            let service = m.sif.open.get_cloned((w[13] - 1).to_u64()) ?? 0
-            let at = 0x1c000000 + BUFFERS + (w[13] - 1) * 0x1000
-            let result = m.sif_call(service, w[8], at)
-            let data: Vec<u8> = []
-            for i in 0u32..w[11] { data.push(if i < 4 { (result >> (i * 8)).to_u8() } else { 0 }) }
-            m.send(Message { words: reply(w, 0x8000000a), to: w[10], data: move data })
-        }
-        _ => m.miss("sif.command ${hex(w[2])}")
-    }
-}
-
-fn Sif.place_of(s: Sif, service: u32) -> u64 { s.open.find_index({ x => x == service }) ?? s.open.len() }
-
-/// The end of a call: the same names that the call came with.
-fn reply(w: [u32; 16], of: u32) -> [u32; 16] {
-    let r: [u32; 16] = [0; 16]
-    r[0] = 64
-    r[2] = 0x80000008
-    r[4] = w[4]
-    r[5] = w[5]
-    r[6] = w[6]
-    r[7] = w[7]
-    r[8] = of
-    r
-}
-
-@overflow(wrap)
-fn Machine.sif_call(mut m: Machine, service: u32, number: u32, at: u32) -> u32 needs { std.Unsafe } {
-    if service == 0x80000001 && number == 3 {
-        // write(fd, from, size, ...): the text still lies in the main processor's memory.
-        let fd = m.mem.word(at)
-        let from = m.mem.word(at + 4) & 0x1ffffff
-        let size = m.mem.word(at + 8)
-        if fd == 1 || fd == 2 {
-            for i in 0u32..size { m.out.push_byte(m.mem.byte(from + i)) }
-            return size
+            0x80000003 => {
+                if m.trace { m.note("iop reset ${m.iop_text(COMMANDS + 24, 80)}") }
+                m.sif.full = false
+                return m.iop_reboot()
+            }
+            0x80000008 => m.rpc_ended(w)
+            0x80000009 => m.rpc_bind(w)
+            0x8000000a => m.rpc_call(w)
+            0x8000000c => m.rpc_fetch(w)
+            _ => m.miss("sif.command ${hex(id)}")
         }
     }
-    m.miss("iop.call ${hex(service)} $number")
-    0
+    m.sif.full = false
+    m.sif_next_from_ee()
+}
+
+/// Starts this side again, as the main processor asked. The modules of the disc are gone, ours are back.
+fn Machine.iop_reboot(mut m: Machine) {
+    m.sif.smflag = 0
+    m.sif.to_ee.clear()
+    m.sif.from_ee.clear()
+    m.sif.handlers = Map.new()
+    m.sif.user_table = 0
+    m.sif.user_count = 0
+    m.sif.sregs = [0; 32]
+    m.sif.regs[1] = 0
+    m.iop.halted = true
+    m.iop.k.in_irq = false
+    m.iop.k.calls.clear()
+    m.iop.limit = 0
+    m.iop_plan(.Boot, 40000)
+}
+fn Machine.iop_booted(mut m: Machine) needs { std.Unsafe, Host } {
+    m.iop_boot()
+    m.sif.smflag = 0x70000
 }

@@ -1,0 +1,38 @@
+namespace bcsx2
+pub struct Sio2 { x: u32 = 0 }
+pub fn Sio2.new() -> Sio2 { Sio2 {} }
+pub struct Spu { x: u32 = 0 }
+pub fn Spu.new() -> Spu { Spu {} }
+pub struct PadLibrary { x: u32 = 0 }
+pub fn PadLibrary.new() -> PadLibrary { PadLibrary {} }
+pub struct CardLibrary { x: u32 = 0 }
+pub fn CardLibrary.new() -> CardLibrary { CardLibrary {} }
+fn Machine.pads_field(mut m: Machine) {}
+fn Machine.spu_due(mut m: Machine) {}
+fn Machine.sio2_due(mut m: Machine) {}
+fn Machine.spu_dma(mut m: Machine, c: u32) {}
+fn Machine.sio2_dma(mut m: Machine, c: u32) {}
+fn Machine.spu_read(mut m: Machine, p: u32, size: u32) -> u32 { 0 }
+fn Machine.spu_write(mut m: Machine, p: u32, x: u32, size: u32) {}
+fn Machine.sio2_read(mut m: Machine, r: u32) -> u32 { 0 }
+fn Machine.sio2_write(mut m: Machine, r: u32, x: u32) {}
+fn Machine.card_done(mut m: Machine, f: Frame) {}
+fn Machine.sound_tells(mut m: Machine) {}
+fn Machine.lib_secrman(mut m: Machine, n: u32) {}
+fn Machine.lib_sio2man(mut m: Machine, n: u32) {}
+fn Machine.lib_libsd(mut m: Machine, n: u32) {}
+fn Machine.pads_start(mut m: Machine, new: bool) {}
+fn Machine.cards_start(mut m: Machine) {}
+fn Machine.cards_serve(mut m: Machine, new: bool) {}
+fn Machine.serve_pads(mut m: Machine, b: u32) {}
+fn Machine.serve_cards(mut m: Machine, n: u32, b: u32) {}
+fn Machine.card_whole(mut m: Machine, unit: u32, path: str) -> Option<(Vec<u8>, u64)> { .None }
+fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i: u64, ee: bool) {}
+fn Machine.card_close(mut m: Machine, h: u32) {}
+fn Machine.card_read(mut m: Machine, h: u32, at: u32, host: u64, n: u32) -> (u32, u64) { (0, 0) }
+fn Machine.card_write(mut m: Machine, h: u32, at: u32, host: u64, n: u32) -> (u32, u64) { (0, 0) }
+pub struct Chd { unit: u64 = 2048 }
+pub fn Chd.open(at: u64, size: u64) -> Option<Chd> { .None }
+pub fn Chd.sectors(c: Chd) -> u32 { 0 }
+pub fn Chd.sector(mut c: Chd, lsn: u32, mut to: Vec<u8>) -> bool { false }
+fn inflate_raw(d: [u8], most: u64) -> Option<Vec<u8>> { .None }
