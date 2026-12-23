@@ -30,7 +30,17 @@ static CAMetalLayer *layer;
 static dispatch_queue_t presenter;   // waits for the display, so that the console doesn't
 static _Atomic uint32_t presenting;
 static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
-static _Atomic uint64_t missed;
+static _Atomic int sharpness = 1, drawn;       // what the menu says, and what the card does instead if that is too much
+static _Atomic bool up;              // the window is there and has a size
+static _Atomic bool playing, away;   // the game has begun, and nobody can see it: then it waits
+static id<NSObject> activity;        // held while a game runs, so that macOS gives it the fast cores
+// Pictures that were left out: how many, and of the first ones which and why.
+enum { BUSY, NO_PLACE, NO_PAGE, NOTED = 64 };
+static _Atomic uint64_t handed, missed, left_out[NOTED];
+static void leave_out(uint64_t number, uint64_t why) {
+  uint64_t i = atomic_fetch_add(&missed, 1);
+  if (i < NOTED) atomic_store(&left_out[i], number << 2 | why);
+}
 
 static NSString *const shader =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -76,6 +86,7 @@ static void choose(NSString *path) {
   atomic_store(&chosen, true);
 }
 
+static NSString *const names[3] = { @"Original", @"2x", @"3x" };
 @interface Host : NSObject <NSApplicationDelegate, NSWindowDelegate> @property NSWindow *window; @end
 @implementation Host
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -89,12 +100,27 @@ static void choose(NSString *path) {
   self.window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
   self.window.backgroundColor = NSColor.blackColor;
   [self.window center];
+  // Before it has a size, the layer has no place for a picture.
+  [screen resize];
+  atomic_store(&up, true);
   if (quiet) { [self.window orderBack:nil]; return; }
   [self.window makeKeyAndOrderFront:nil];
   [self.window makeFirstResponder:screen];
   [NSApp activateIgnoringOtherApps:YES];
   if (!atomic_load(&chosen)) dispatch_async(dispatch_get_main_queue(), ^{ [self open:nil]; });
 }
+// Without the activity, macOS put the console's thread on slow cores for a part of the time, and a quarter of a heavy
+// game's pictures came too late. It ends with the game, and while the game waits.
+- (void)settle {
+  bool hidden = NSApp.hidden || self.window.miniaturized, runs = atomic_load(&playing) && !hidden && !atomic_load(&closing);
+  atomic_store(&away, hidden);
+  if (runs && !activity) activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"A game runs"];
+  if (!runs && activity) { [NSProcessInfo.processInfo endActivity:activity]; activity = nil; }
+}
+- (void)windowDidMiniaturize:(NSNotification *)n { [self settle]; }
+- (void)windowDidDeminiaturize:(NSNotification *)n { [self settle]; }
+- (void)applicationDidHide:(NSNotification *)n { [self settle]; }
+- (void)applicationDidUnhide:(NSNotification *)n { [self settle]; }
 - (void)open:(id)sender {
   if (atomic_load(&chosen)) return;
   NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -104,9 +130,17 @@ static void choose(NSString *path) {
   if ([panel runModal] == NSModalResponseOK) choose(panel.URL.path); else stop();
 }
 - (void)drawByCard:(id)sender { atomic_store(&by_card, !atomic_load(&by_card)); }
+- (void)sharpen:(NSMenuItem *)sender { atomic_store(&drawn, 0); atomic_store(&sharpness, (int)sender.tag); }
 - (void)mute:(id)sender { atomic_store(&muted, !atomic_load(&muted)); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
   if (item.action == @selector(drawByCard:)) { item.state = atomic_load(&by_card) ? NSControlStateValueOn : NSControlStateValueOff; return !atomic_load(&no_card); }
+  if (item.action == @selector(sharpen:)) {
+    int n = (int)item.tag, less = atomic_load(&drawn); bool mine = n == atomic_load(&sharpness);
+    NSString *name = names[n - 1];
+    item.title = mine && less ? [NSString stringWithFormat:@"%@ (too slow here, now %@)", name, names[less - 1]] : name;
+    item.state = mine ? (less ? NSControlStateValueMixed : NSControlStateValueOn) : NSControlStateValueOff;
+    return atomic_load(&by_card);
+  }
   if (item.action == @selector(mute:)) item.state = atomic_load(&muted) ? NSControlStateValueOn : NSControlStateValueOff;
   return YES;
 }
@@ -119,7 +153,7 @@ static void choose(NSString *path) {
 static OSStatus fill(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *t, UInt32 bus, UInt32 n, AudioBufferList *out) {
   int16_t *to = out->mBuffers[0].mData;
   uint64_t at = atomic_load(&played), have = atomic_load(&written) - at;
-  if (!atomic_load(&sounding)) { memset(to, 0, n * 4); return noErr; }
+  if (!atomic_load(&sounding) || atomic_load(&away)) { memset(to, 0, n * 4); return noErr; }
   UInt32 take = have < n ? (UInt32)have : n;
   for (UInt32 i = 0; i < take; i++) memcpy(to + i * 2, ring + ((at + i) % RING) * 2, 4);
   if (take < n) { memset(to + take * 2, 0, (n - take) * 4); atomic_fetch_add(&silent, n - take); }
@@ -159,6 +193,9 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
     NSMenuItem *item = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
     [menu addItemWithTitle:@"Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     [menu addItemWithTitle:@"Draw with the Graphics Card" action:@selector(drawByCard:) keyEquivalent:@"g"].target = host;
+    NSMenu *sharp = [[NSMenu alloc] initWithTitle:@"Sharpness"];
+    for (int n = 1; n <= 3; n++) { NSMenuItem *i = [sharp addItemWithTitle:names[n - 1] action:@selector(sharpen:) keyEquivalent:@""]; i.tag = n; i.target = host; }
+    [menu addItemWithTitle:@"Sharpness" action:nil keyEquivalent:@""].submenu = sharp;
     [menu addItemWithTitle:@"Mute" action:@selector(mute:) keyEquivalent:@"M"].target = host;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit bcsx2" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -178,6 +215,7 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
     }
     [NSApp run];
     atomic_store(&closing, 1);
+    [host settle];
     if (unit) { AudioOutputUnitStop(unit); AudioComponentInstanceDispose(unit); }
     [host.window orderOut:nil];
   }
@@ -195,15 +233,19 @@ uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) {
 int32_t bcsx2_app_by_card(void) { return atomic_load(&by_card); }
 // Sets that: 1 or 0, or -1 when no card can draw. The menu doesn't offer it then.
 void bcsx2_app_set_card(int32_t on) { if (on < 0) atomic_store(&no_card, true); atomic_store(&by_card, on > 0); }
+// How fine the menu wants the card to draw, 1 to 3.
+int32_t bcsx2_app_sharpness(void) { return atomic_load(&sharpness); }
+// Sets that, or with 0 only says in the menu how fine the card draws for now.
+void bcsx2_app_set_sharpness(int32_t chosen, int32_t now) { if (chosen) atomic_store(&sharpness, chosen); atomic_store(&drawn, now); }
 // Begins without sound. The menu can turn it on.
 void bcsx2_app_mute(void) { atomic_store(&muted, true); }
 // The console has ended by itself.
 void bcsx2_app_end(void) { dispatch_async(dispatch_get_main_queue(), ^{ stop(); }); }
 
-static void present(id<MTLTexture> page) {
+static void present(id<MTLTexture> page, uint64_t number) {
   @autoreleasepool {
     id<CAMetalDrawable> to = atomic_load(&closing) ? nil : [layer nextDrawable];
-    if (!to) { atomic_fetch_add(&missed, 1); atomic_fetch_sub(&presenting, 1); return; }
+    if (!to) { if (!atomic_load(&closing)) leave_out(number, NO_PLACE); atomic_fetch_sub(&presenting, 1); return; }
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = to.texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -228,7 +270,8 @@ void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) {
   static uint32_t turn;
   if (!w || !h || !draw || atomic_load(&closing)) return;
   // Two may be on their way. A third means that the display doesn't take them: leave it out, and say so.
-  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1); return; }
+  uint64_t number = atomic_fetch_add(&handed, 1) + 1;
+  if (atomic_load(&presenting) >= 2) { leave_out(number, BUSY); return; }
   @autoreleasepool {
     uint32_t n = turn++ % 3;
     if (!pages[n] || pages[n].width != w || pages[n].height != h) {
@@ -238,7 +281,7 @@ void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) {
     [pages[n] replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:w * 4];
     id<MTLTexture> page = pages[n];
     atomic_fetch_add(&presenting, 1);
-    dispatch_async(presenter, ^{ present(page); });
+    dispatch_async(presenter, ^{ present(page, number); });
   }
 }
 // The same for a picture that `commands`, a command buffer of Metal that isn't committed yet, will have
@@ -248,7 +291,8 @@ void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h
   static id<MTLBuffer> memory[3];
   static id<MTLTexture> ready[3];
   if (!commands || !w || !h || !draw || atomic_load(&closing)) return;
-  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1); return; }
+  uint64_t number = atomic_fetch_add(&handed, 1) + 1;
+  if (atomic_load(&presenting) >= 2) { leave_out(number, BUSY); return; }
   @autoreleasepool {
     int n = 0;
     while (n < 2 && memory[n] && (uint64_t)memory[n].contents != at) n++;
@@ -261,9 +305,9 @@ void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h
       ready[n] = [memory[n] newTextureWithDescriptor:d offset:0 bytesPerRow:row * 4];
     }
     id<MTLTexture> page = ready[n];
-    if (!page) { atomic_fetch_add(&missed, 1); return; }
+    if (!page) { leave_out(number, NO_PAGE); return; }
     atomic_fetch_add(&presenting, 1);
-    [(__bridge id<MTLCommandBuffer>)(void *)commands addCompletedHandler:^(id<MTLCommandBuffer> c) { dispatch_async(presenter, ^{ present(page); }); }];
+    [(__bridge id<MTLCommandBuffer>)(void *)commands addCompletedHandler:^(id<MTLCommandBuffer> c) { dispatch_async(presenter, ^{ present(page, number); }); }];
   }
 }
 // Adds `frames` pairs of samples. Returns how many are waiting now.
@@ -279,6 +323,10 @@ uint64_t bcsx2_app_sound(const uint8_t *samples, uint64_t frames) {
 }
 uint64_t bcsx2_app_silent(void) { return atomic_load(&silent); }
 uint64_t bcsx2_app_missed(void) { return atomic_load(&missed); }
+// Number `i` of them: the number of the picture, from 1 on, and in the lowest two bits why.
+uint64_t bcsx2_app_left_out(uint64_t i) { return i < NOTED ? atomic_load(&left_out[i]) : 0; }
+// Whether the window can take pictures.
+int32_t bcsx2_app_up(void) { return atomic_load(&up); }
 
 // The buttons that are held, one bit each, and the four sticks from bit 32 on: right x, right y, left
 // x, left y, a byte each with 128 for the middle.
@@ -301,8 +349,13 @@ uint64_t bcsx2_app_buttons(void) {
   return out;
 }
 
-// Tells macOS how much of each picture's time this thread needs, as sound programs do.
+// The game waits while its window is minimised or the app is hidden.
+int32_t bcsx2_app_away(void) { return atomic_load(&away); }
+
+// The game begins. Tells macOS how much of each picture's time this thread needs, as sound programs do.
 int32_t bcsx2_app_punctual(uint64_t period_ns) {
+  atomic_store(&playing, true);
+  dispatch_async(dispatch_get_main_queue(), ^{ [(Host *)NSApp.delegate settle]; });
   mach_timebase_info_data_t b;
   mach_timebase_info(&b);
   double ticks = (double)b.denom / b.numer;

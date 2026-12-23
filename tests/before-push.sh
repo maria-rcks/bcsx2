@@ -18,6 +18,7 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 tests=${PS2AUTOTESTS:-$HOME/tests/ps2autotests}; samples=${SAMPLES:-$HOME/samples}
 elfs() { find "$@" -name '*.elf' 2>/dev/null | sort; }
 
+tests/mac/check.sh || { echo "NOT PASSED: the Mac's part is wrong"; exit 1; }
 blood build -o "$w/x64" > "$w/x64.log" 2>&1 || { cat "$w/x64.log"; echo "NOT PASSED: it doesn't build"; exit 1; }
 # These two are known. Everything else is new.
 cat > "$w/known" <<'END'

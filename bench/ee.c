@@ -1,7 +1,8 @@
 // Work for the main processor, to measure how fast bcsx2 runs it. Each part prints a checksum, so
 // that a wrong result can't pass for a fast one.
 // build: make -C bench      needs ps2dev
-// usage: bcsx2 --log bench/ee.elf      or bench/ee-int.elf, ee-mem.elf, ee-float.elf for one part
+// usage: bcsx2 --log bench/ee.elf      or bench/ee-int.elf, ee-mem.elf, ee-float.elf for one part,
+//        or ee-long.elf for the whole numbers ten times: a Mac needs a while to raise its clock
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,7 +63,11 @@ static unsigned floats(void) {
 }
 
 int main(void) {
+#ifndef TIMES
+#define TIMES 1
+#endif
 #if !defined(PART) || PART == 1
+	for (int i = 1; i < TIMES; i++) integers();
 	printf("integers %08x\n", integers());
 #endif
 #if !defined(PART) || PART == 2

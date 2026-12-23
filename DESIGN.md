@@ -88,3 +88,17 @@ On x86-64 Linux the first two reasons are gone, and PCSX2 has more than twenty y
 | 60 frames per second with work and allocation in each | yes, all of 1,200 ready in time | | yes, with a time constraint: all of 1,800 ready and none begun late, on a machine in use |
 
 On the Mac, a plain thread woke 1.6 ms late in the middle and missed 5 of 600 frames, and one marked as user-interactive missed 2. So the main thread tells macOS how much time it needs in each frame (`THREAD_TIME_CONSTRAINT_POLICY`), as sound programs do.
+
+That isn't enough for a heavy game at its own speed. On an M2 the dungeon game's main thread ran on slow cores for a third of its time, and 97 of 400 pictures came too late, although the work takes 2.7 ms when nothing waits. While a game runs, the app therefore holds an activity that is user-initiated and latency-critical (`NSProcessInfo`). Then the thread stays on the fast cores, at 1.9 to 2.0 GHz of 3.5, a picture takes 4.4 to 4.9 ms, and 1 of 400 is late. Other ways that were measured, twice each:
+
+| Way | Whole picture, median (99%) | Late of 400 | Clock |
+|---|---|---|---|
+| time constraint alone | 5.0 (21.8) ms | 96 to 99 | 1.8 GHz, and 1.1 to 1.2 on slow cores |
+| and the activity | 4.5 to 4.9 (5.3) | 1 | 1.9 to 2.0 |
+| QoS user-interactive instead of the time constraint | 5.1 to 5.2 (6.1) | 1 to 2 | 1.7 to 1.8 |
+| time constraint and a work interval with each deadline | 6.0 (6.2) | 1 | 1.5 to 1.6 |
+| all of them, and awake for 5 ms before each picture | 2.6 (2.9) | 1 | 3.4 to 3.5 |
+
+The last one is the fastest and wastes the most. It is worth another look for a game that needs more than about 10 ms.
+
+A game waits while its window is minimised or the app is hidden, and the activity ends for that time.
