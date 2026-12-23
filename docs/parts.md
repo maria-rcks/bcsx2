@@ -29,7 +29,7 @@ Arithmetic that a program controls goes into functions marked `@overflow(wrap)`.
 | Second processor | `src/iop/`, `src/disc/` | all of `src/iop/sif.blood` | `m.sif` | `cpu/iop`, `kernel/iop` (`.irx` files), ps2sdk's `rpc` samples |
 
 - **VU memory** at `m.mem.vu`: VU0 code at 0, VU0 data at 0x4000, VU1 code at 0x8000, VU1 data at 0xc000, as on the EE's bus. The small ones repeat every 4 KiB.
-- **Floats** are in `src/ee/float.blood`, for the EE's float unit and the vector units. docs/floats.md says how the console computes and what isn't certain about it.
+- **Floats** are in `src/ee/float.blood`, for the EE's float unit and the vector units. [floats.md](floats.md) says what the console does and what isn't certain. The vector units divide with `f_quotient` and `f_root`.
 - **The second processor** gets its time from `Event.Iop`, in short turns. `sif_set_dma` is the kernel's call, and `sif_from_ee` the same through DMA channel 6.
 - **Outside your files,** change only what your part needs, in a commit of its own.
 
