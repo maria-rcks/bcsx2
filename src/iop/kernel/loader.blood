@@ -122,32 +122,35 @@ pub fn Machine.module_load(mut m: Machine, d: [u8], want: u32) -> u32 needs { st
     m.relocate(d, base, whole)
     let id = m.iop.k.next_module
     m.iop.k.next_module = id + 1
-    let name_at = u32_at(d, about)
-    let version = u16_at(d, about + 24)
+    // Its first word leads to a pair of name and version. The file's own copy of the name is often empty.
+    let pair = u32_at(d, about)
+    let named = pair != 0xffffffff && pair < whole && (pair & 3) == 0
+    let name_at = if named { m.iop_word(base + pair) } else { 0 }
+    let version = if named { m.iop_word(base + pair + 4) & 0xffff } else { u16_at(d, about + 24) }
     let text = u32_at(d, about + 12)
     let info: [u32; 12] = [
-        0, if name_at == 0xffffffff { 0u32 } else { base + name_at }, version, id, base + u32_at(d, about + 4), base + u32_at(d, about + 8)
+        0, name_at, version, id, base + u32_at(d, about + 4), base + u32_at(d, about + 8)
         base, text, u32_at(d, about + 16), u32_at(d, about + 20), 0, 0,
     ]
     for i in 0u32..12u32 { m.iop_set_word(block + i * 4, info[i.to_u64()]) }
-    let name = std.bytes.Bytes.new()
-    let c = about + 26
-    while c < d.len() && d[c] != 0 && name.len() < 64 {
-        name.push_byte(d[c])
-        c += 1
-    }
+    let name = if name_at == 0 { "" } else { m.iop_text(name_at, 64) }
     if m.link(base, base + text) is .Some(missing) {
         m.miss("iop.library.$missing")
         m.unlink(base, base + text)
         let _ = m.memory_give(block)
         return err(200)
     }
-    if m.trace { m.note("iop module $id at ${hex(base)}: ${std.text.from_utf8_lossy(name)}") }
+    if m.trace { m.note("iop module $id at ${hex(base)}: $name") }
     // The list of modules hangs from the third word of the loader's data.
-    m.iop_set_word(block, m.iop_word(LOADCORE_DATA + 16))
-    m.iop_set_word(LOADCORE_DATA + 16, block)
+    let last = LOADCORE_DATA + 16
+    for _i in 0u32..500u32 {
+        let next = m.iop_word(last)
+        if next == 0 { break }
+        last = next
+    }
+    m.iop_set_word(last, block)
     m.iop_set_word(LOADCORE_DATA + 20, m.iop_word(LOADCORE_DATA + 20) + 1)
-    m.iop.k.modules.push(IopModule { id, name: std.text.from_utf8_lossy(name), at: block, text: base, size: whole, entry: info[4], info: block, version })
+    m.iop.k.modules.push(IopModule { id, name, at: block, text: base, size: whole, entry: info[4], info: block, version })
     id
 }
 

@@ -19,13 +19,33 @@ const LIBRARY_VERSIONS: [u32; 30] = [
 const LIBRARY_SIZES: [u32; 30] = [
     16, 16, 28, 10, 34, 20, 40, 26, 46, 18
     50, 16, 14, 14, 16, 14, 10, 24, 32, 15
-    36, 34, 120, 22, 64, 28, 4, 8, 32, 6,
+    36, 34, 120, 22, 64, 28, 4, 8, 52, 6,
 ]
 /// Libraries that are only there after a program has loaded their module from the ROM.
 fn later_library(i: u64) -> bool { i == 24 || i == 25 }
 
+/// The console's ROM starts these modules, and others look for some of them by name: library, module, version.
+/// One without a library of its own has 28, which nobody can link with.
+const OWN_MODULES: [(u64, str, u32); 22] = [
+    (1, "System_Memory_Manager", 0x203), (2, "Module_Manager", 0x206), (3, "Exception_Manager", 0x101), (4, "Interrupt_Manager", 0x101)
+    (5, "ssbus_service", 0x101), (6, "dmacman", 0x101), (7, "Timer_Manager", 0x202), (8, "System_C_lib", 0x101), (9, "Heap_lib", 0x101)
+    (10, "Multi_Thread_Manager", 0x203), (16, "Vblank_service", 0x101), (17, "IO/File_Manager", 0x101), (18, "Moldule_File_loader", 0x209)
+    (27, "ROM_file_driver", 0x201), (19, "Stdio", 0x101), (20, "IOP_SIF_manager", 0x205), (28, "LoadModuleByEE", 0x202), (22, "cdvd_driver", 0x226)
+    (21, "IOP_SIF_rpc_interface", 0x208), (28, "cdvd_ee_driver", 0x226), (28, "FILEIO_service", 0x101), (29, "SyncEE", 0x101),
+]
+const MODULE_LIST: u32 = 0x7000
+
 /// Where our part of the second processor's memory lies. Everything from `FREE_FROM` on is given out.
-const LOADCORE_DATA: u32 = 0x800
+///
+/// Programs look for some of it from outside (ps2sdk's `sbv` library does), beginning with what lies at fixed places on
+/// every console: the first module's record and behind it the first library's table. From the second module's record
+/// they get to its table at the end of its code, and from the first two instructions of a function in there to the list of libraries.
+const FIRST_MODULE: u32 = 0x800
+const FIRST_TABLE: u32 = 0x830
+const LOADCORE_DATA: u32 = 0x8a0
+const LOADCORE_CODE: u32 = 0x8c0
+/// `sbv_patch_disable_prefix_check` writes 16 bytes over the module loader's function 15, so it has that much room.
+const PREFIX_CODE: u32 = 0x8d0
 const SCRATCH: u32 = 0xe00
 /// The functions for interrupts, 8 bytes for each line, at their place on the console: some modules look here
 /// and put their own in front. The lowest two bits of an address say which registers the function needs saved.
@@ -33,7 +53,14 @@ const LINES: u32 = 0x480
 const INTRMAN_DATA: u32 = 0x1100
 const IRQ_STACK: u32 = 0x3000
 const TABLES: u32 = 0x3000
-pub const FREE_FROM: u32 = 0x8000
+/// Programs patch two of the ROM's modules in place, with ps2sdk's `sbv` library. For the module loader we have what
+/// they look for, and it works (see `loader_code`). In the file service they repair mistakes that ours doesn't have,
+/// so there is only room for what they write.
+const LOADER_CODE: u32 = 0x8000
+const LOADER_SIZE: u32 = 0x600
+const FILES_CODE: u32 = 0x8600
+const FILES_SIZE: u32 = 0x1100
+pub const FREE_FROM: u32 = 0x9800
 
 const CALL_END: u32 = 0
 const CALL_IRQ_END: u32 = 1
@@ -43,7 +70,7 @@ const CALL_THREAD_END: u32 = 2
 @derive(Copy, Eq) pub enum After {
     /// Its answer is the answer.
     Answer
-    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded
+    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded, Opened
 }
 /// One function of a module that we called, or a pause of ours, and where the thread goes on.
 @derive(Copy) pub struct Frame { pub after: After, pub ra: u32 = 0, pub sp: u32 = 0, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0 }
@@ -132,6 +159,8 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     let at = TABLES
     let stubs = TABLES + 0x2000
     for i in 0u64..LIBRARIES {
+        let next = at
+        if i == 1 { at = FIRST_TABLE }
         m.iop.k.tables[i] = at
         m.iop_set_word(at, 0x41c00000)
         m.iop_set_word(at + 8, LIBRARY_VERSIONS[i])
@@ -143,9 +172,16 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
             at += 4
             stubs += 4
         }
-        at += 4
+        at = if i == 1 { next } else { at + 4 }
         if LIBRARY_NAMES[i].len() > 0 && !later_library(i) { m.library_add(m.iop.k.tables[i]) }
     }
+    m.iop_set_word(LOADCORE_CODE, 0x3c020000) // lui v0, 0
+    m.iop_set_word(LOADCORE_CODE + 4, 0x24420000 | LOADCORE_DATA) // addiu v0, v0, LOADCORE_DATA
+    m.iop_set_word(LOADCORE_CODE + 8, 0x03e00008) // jr ra
+    m.iop_set_word(m.iop.k.tables[2] + 20 + 3 * 4, LOADCORE_CODE)
+    m.iop_set_word(PREFIX_CODE, m.iop_word(m.iop_stub(18, 15)))
+    m.iop_set_word(m.iop.k.tables[18] + 20 + 15 * 4, PREFIX_CODE)
+    m.own_modules_list()
     m.iop.k.blocks.push(Block { at: 0, size: FREE_FROM, used: true })
     m.iop.k.blocks.push(Block { at: FREE_FROM, size: IOP_RAM_SIZE.to_u32() - FREE_FROM, used: false })
     m.iop.k.system_flag = m.flag_create(2, 0, 0)
@@ -154,6 +190,32 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.set_line_handler(IRQ_DISC, m.iop_stub(28, S_LINE) | 1, 0)
     m.iop_plan(.VblankOn, IOP_SHOWN)
     m.services_start()
+}
+
+/// Lists our own modules as the console lists those of its ROM.
+@overflow(wrap)
+fn Machine.own_modules_list(mut m: Machine) needs { std.Unsafe, Host } {
+    let texts = MODULE_LIST + OWN_MODULES.len().to_u32() * 0x30
+    for i in 0..OWN_MODULES.len() {
+        let (library, name, version) = OWN_MODULES[i]
+        let at = if i == 0 { FIRST_MODULE } else { MODULE_LIST + i.to_u32() * 0x30 }
+        let id = m.iop.k.next_module
+        let from = match name { "LoadModuleByEE" => LOADER_CODE, "FILEIO_service" => FILES_CODE, "Module_Manager" => m.iop.k.tables[library], _ => m.iop_stub(library, 0) }
+        // The file manager's open files and devices are looked for 16 bytes behind its code.
+        let size = match from {
+            LOADER_CODE => LOADER_SIZE
+            FILES_CODE => FILES_SIZE
+            _ => if library == 2 { 20 + LIBRARY_SIZES[library] * 4 } else if library == 17 { DEVICE_LIST - 0x10 - from } else { LIBRARY_SIZES[library] * 4 }
+        }
+        m.iop.k.next_module = id + 1
+        m.iop_put(texts, name)
+        let info: [u32; 12] = [if i + 1 < OWN_MODULES.len() { MODULE_LIST + (i.to_u32() + 1) * 0x30 } else { 0 }, texts, version, id, from, 0, from, size, 0, 0, 0, 0]
+        for k in 0u32..12u32 { m.iop_set_word(at + k * 4, info[k.to_u64()]) }
+        texts += (name.len().to_u32() + 4) & 0xfffffffc
+        m.iop.k.modules.push(IopModule { id, name: name.clone(), at: 0, text: from, size, entry: from, info: at, version })
+    }
+    m.iop_set_word(LOADCORE_DATA + 16, FIRST_MODULE)
+    m.iop_set_word(LOADCORE_DATA + 20, OWN_MODULES.len().to_u32())
 }
 
 /// Address of the stub of function `n` in library `i`.
@@ -281,6 +343,7 @@ fn Machine.frame_end(mut m: Machine) needs { std.Unsafe, Host } {
         .FileDone => m.file_done(f, x)
         .Loaded => m.module_loaded(f)
         .ElfLoaded => m.elf_loaded(f)
+        .Opened => if x.to_i32() >= 0 { m.iop_set_word(f.a + 12, x) }
     }
 }
 

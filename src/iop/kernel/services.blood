@@ -22,7 +22,7 @@ pub struct Services {
     pub sd: SdLibrary
 }
 /// A read or write between a module's driver and the main processor, in pieces.
-@derive(Copy) pub struct Moving { op: u32 = 0, fd: u32 = 0, at: u32 = 0, left: u32 = 0, done: u32 = 0 }
+@derive(Copy) pub struct Moving { op: u32 = 0, fd: u32 = 0, at: u32 = 0, left: u32 = 0, done: u32 = 0, entry: u32 = 0 }
 
 pub fn Services.new() -> Services {
     Services { prints: [], coming: [], queues: [], call_ids: Map.new(), open_calls: [], cd: CdLibrary.new(), pads: PadLibrary.new(), cards: CardLibrary.new(), sd: SdLibrary.new() }
@@ -42,10 +42,13 @@ const S_PAD: u32 = 13
 const S_PAD_2: u32 = 14
 const S_CARD: u32 = 15
 const S_LINE: u32 = 16
+/// The seventeen functions of our own drivers begin here.
+const S_DRIVER: u32 = 32
 
 fn Machine.services_start(mut m: Machine) needs { std.Unsafe, Host } {
     m.classes_write()
     m.devices_start()
+    m.loader_code()
     m.sif.regs[1] = COMMANDS
     m.iop.k.services.reply = m.memory_take(0, 0x1000, 0)
     m.iop.k.services.bounce = m.memory_take(0, BOUNCE, 0)
@@ -54,6 +57,51 @@ fn Machine.services_start(mut m: Machine) needs { std.Unsafe, Host } {
     m.service_add(0x5a, 0x1000, [(0x80000003u32, S_HEAP, 0x200u32)])
     m.service_add(0x51, 0x1000, [(0x80000592u32, S_CD_INIT, 0x40u32), (0x80000593u32, S_CD_S, 0x440u32), (0x8000059au32, S_CD_READY, 0x40u32), (0x8000059cu32, S_CD_READY, 0x40u32)])
     m.service_add(0x51, 0x1000, [(0x80000595u32, S_CD_N, 0x440u32), (0x80000597u32, S_CD_SEARCH, 0x140u32)])
+}
+
+/// Where the module loader chooses what to do for a call, in its code.
+const LOADER_DISPATCH: u32 = 0x4c4
+
+/// Writes the module loader's dispatcher. `sbv_patch_enable_lmb` recognizes it by its first instructions, puts a function
+/// of its own at the end of the table behind it, and raises the number of functions from 6 to 7.
+@overflow(wrap)
+fn Machine.loader_code(mut m: Machine) needs { std.Unsafe } {
+    let at = LOADER_CODE + LOADER_DISPATCH
+    let ours = m.iop_stub(28, S_MODULES)
+    let table = at + 0x58
+    let short = at + 0x78
+    let code: [u32; 21] = [
+        0x27bdffe8 // addiu sp, sp, -24
+        0x2c820006 // sltiu v0, a0, 6
+        0x14400003 // bnez v0, known
+        0xafbf0010 // sw ra, 16(sp)
+        0x1000000c // b other
+        0x00001021 // move v0, zero
+        0x00041080 // known: sll v0, a0, 2
+        0x3c010000 | ((table + 0x8000) >> 16) // lui at, table
+        0x00220821 // addu at, at, v0
+        0x8c220000 | (table & 0xffff) // lw v0, table(at)
+        0 // the load takes one instruction more
+        0x0040f809 // jalr v0
+        0x00a02021 // move a0, a1
+        0x8fbf0010 // done: lw ra, 16(sp)
+        0x27bd0018 // addiu sp, sp, 24
+        0x03e00008 // jr ra
+        0
+        0x0c000000 | (ours >> 2) // other: jal ours
+        0
+        0x1000fff9 // b done
+        0
+    ]
+    for i in 0u32..21u32 { m.iop_set_word(at + i * 4, code[i.to_u64()]) }
+    // The functions in the table only get the data of the call. Ours want its number too.
+    for i in 0u32..6u32 {
+        let f = short + i * 12
+        m.iop_set_word(table + i * 4, f)
+        m.iop_set_word(f, 0x00802821) // move a1, a0
+        m.iop_set_word(f + 4, 0x08000000 | (ours >> 2)) // j ours
+        m.iop_set_word(f + 8, 0x24040000 | i) // li a0, i
+    }
 }
 
 /// A thread with a queue, and servers in it: number, our function, and the size of its buffer.
@@ -65,7 +113,8 @@ fn Machine.service_add(mut m: Machine, priority: u32, stack: u32, servers: [(u32
     for i in 0..servers.len() {
         let (number, f, size) = servers[i]
         let buffer = m.memory_take(0, size, 0)
-        m.rpc_register(at + 0x20 + i.to_u32() * 0x50, number, m.iop_stub(28, f), buffer, 0, 0, at)
+        let entry = if f == S_MODULES { LOADER_CODE + LOADER_DISPATCH } else { m.iop_stub(28, f) }
+        m.rpc_register(at + 0x20 + i.to_u32() * 0x50, number, entry, buffer, 0, 0, at)
     }
     let i = m.iop.k.thread(id)
     m.thread_begin(i, at, 0, 0)
@@ -109,7 +158,7 @@ fn Machine.service(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         S_PAD_2 => m.iop_ret(buffer)
         S_CARD => m.serve_cards(number, buffer)
         S_LINE => m.iop_ret(1)
-        _ => m.iop_unknown(28, n)
+        _ => if n >= S_DRIVER { m.own_driver(n - S_DRIVER) } else { m.iop_unknown(28, n) }
     }
 }
 
@@ -127,6 +176,8 @@ fn Machine.serve_files(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
     let w = [m.iop_word(b), m.iop_word(b + 4), m.iop_word(b + 8), m.iop_word(b + 12)]
     let guest = w[0] < 32 && m.iop.k.files[w[0].to_u64()].kind == .Module
     m.iop_then(Frame { after: .FileDone })
+    let other = m.other_manager()
+    if other != 0 { return m.serve_files_elsewhere(number, b, other + 20) }
     match number {
         0 => m.io_by_name(D_OPEN, [b + 4, w[0], 0, 0], true)
         1 => m.io_by_number(D_CLOSE, w, true)
@@ -168,6 +219,35 @@ fn Machine.serve_files(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
     }
 }
 
+/// The same calls, when a module has replaced the file manager: its functions do the work, with data in pieces.
+@overflow(wrap)
+fn Machine.serve_files_elsewhere(mut m: Machine, number: u32, b: u32, functions: u32) needs { std.Unsafe, Host } {
+    let w = [m.iop_word(b), m.iop_word(b + 4), m.iop_word(b + 8), m.iop_word(b + 12)]
+    let bounce = m.iop.k.services.bounce
+    if number > 16 { return m.iop_ret(err(1)) }
+    let entry = m.iop_word(functions + (4 + number) * 4)
+    let f = Frame { after: .Answer }
+    match number {
+        0 => m.iop_run(entry, [b + 4, w[0], 0x1ff, 0], f)
+        2 | 3 => {
+            if number == 2 && w[3] != 0 {
+                m.mem.set_word(w[3] & 0x1ffffff, 0)
+                m.mem.set_word((w[3] & 0x1ffffff) + 4, 0)
+            }
+            m.iop.k.services.file = Moving { op: if number == 2 { D_READ } else { D_WRITE }, fd: w[0], at: w[1], left: w[2], entry }
+            m.move_piece()
+        }
+        5 => m.iop_run(entry, [w[0], w[1], b + 8, 0], f)
+        6 | 7 | 8 | 9 | 14 => m.iop_run(entry, [b, 0x1ff, 0, 0], f)
+        11 | 12 => {
+            m.iop.k.services.file = Moving { op: if number == 11 { D_DREAD } else { D_GETSTAT }, at: if number == 11 { w[1] } else { w[0] }, left: if number == 11 { 300 } else { 40 } }
+            m.iop_run(entry, [if number == 11 { w[0] } else { b + 4 }, bounce, 0, 0], Frame { after: .FileDone, a: 1 })
+        }
+        13 => m.iop_run(entry, [b + 44, b + 4, w[0], 0], f)
+        _ => m.iop_run(entry, w, f)
+    }
+}
+
 /// The next piece between a module's driver and the main processor.
 @overflow(wrap)
 fn Machine.move_piece(mut m: Machine) needs { std.Unsafe, Host } {
@@ -179,6 +259,7 @@ fn Machine.move_piece(mut m: Machine) needs { std.Unsafe, Host } {
         if from == 0 { return m.iop_ret(err(14)) }
         let _ = Host.copy(m.mem.iop + bounce.to_u64(), from, n.to_u64())
     }
+    if f.entry != 0 { return m.iop_run(f.entry, [f.fd, bounce, n, 0], Frame { after: .FileDone, a: 1 }) }
     m.iop_then(Frame { after: .FileDone, a: 1 })
     m.io_by_number(f.op, [f.fd, bounce, n, 0], false)
 }
@@ -201,7 +282,7 @@ fn Machine.file_done(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe, Host 
         if to == 0 { return m.iop_ret(err(14)) }
         let _ = Host.copy(to, m.mem.iop + bounce.to_u64(), n.to_u64())
     }
-    m.iop.k.services.file = Moving { op: v.op, fd: v.fd, at: v.at + n, left: v.left - n, done: v.done + n }
+    m.iop.k.services.file = Moving { op: v.op, fd: v.fd, at: v.at + n, left: v.left - n, done: v.done + n, entry: v.entry }
     if n == BOUNCE && v.left > n { return m.move_piece() }
     m.iop_ret(v.done + n)
 }

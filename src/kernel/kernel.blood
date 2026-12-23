@@ -65,10 +65,12 @@ pub struct Kernel {
     /// Where such a function goes back to.
     returns: Vec<Return>
     config: u32 = 0
+    /// The program's own name and what it was started with.
+    pub args: Vec<str>
 }
 
 pub fn Kernel.new() -> Kernel {
-    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], replaced: Map.new(), returns: [] }
+    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], replaced: Map.new(), returns: [], args: ["prog"] }
 }
 
 /// No thread can run and no handler does.
@@ -132,6 +134,7 @@ fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.tlb = m.cpu.tlb
     saved.table = m.cpu.table
     saved.vu0 = m.cpu.vu0
+    saved.divider = m.cpu.divider
     saved.cond0 = m.cpu.cond0
     m.cpu = move saved
 }
@@ -517,7 +520,8 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         END_HANDLER_CALL => m.end_handler()
         END_CALL_CALL => m.end_replaced()
         0x02 => m.answer(0)
-        0x04 | 0x06 | 0x7b => {
+        0x06 => m.start_other(a0, a1, a2)
+        0x04 | 0x7b => {
             m.exit_code = a0
             m.stopped = true
             m.look()
@@ -634,11 +638,7 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             m.kernel.threads[now].stack_size = size
             m.kernel.threads[now].gp = a0
             m.cpu.set(31, sx(m.cpu.w(8)))
-            // No arguments but the program's name.
-            m.mem.set_word(a3, 1)
-            m.mem.set_word(a3 + 4, a3 + 68)
-            m.mem.set_word(a3 + 68, 0x676f7270)
-            m.mem.set_word(a3 + 72, 0)
+            m.write_arguments(a3)
             m.answer(sx(top))
         }
         0x3d => {

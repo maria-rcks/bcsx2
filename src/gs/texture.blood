@@ -60,7 +60,7 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
     let how = g.r[0x1c]
     let bw = if straight { (how & 0x3f).to_u32() } else { 1 }
     let p = c.pages(from, bw, if straight { ((how >> 12) & 0x3ff).to_u32() } else { 15 })
-    g.settle_pages((p.0, p.1 + 16), false)
+    if g.in_use((p.0, p.1 + 16), false) { g.catch_up() }
     for i in 0u32..n {
         let x = i & 7
         let y = i >> 3

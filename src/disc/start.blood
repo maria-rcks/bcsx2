@@ -1,0 +1,50 @@
+/// Starting a program from the disc, at first and when a running one hands over to another.
+namespace bcsx2
+
+/// `LoadExecPS2`: ends the running program and starts the one at `path` with `count` arguments. The threads and
+/// handlers of the old one are gone. The second processor goes on, and the new program restarts it if it wants to.
+@overflow(wrap)
+pub fn Machine.start_other(mut m: Machine, path: u32, count: u32, args: u32) needs { std.Unsafe, Host } {
+    let name = m.mem.text(path, 255)
+    if m.trace { m.note("start $name") }
+    let all: Vec<str> = [name.clone()]
+    for i in 0u32..(if count < 15 { count } else { 15 }) { all.push(m.mem.text(m.mem.word(args + i * 4), 255)) }
+    let found = m.file_whole(name)
+    let entry: Option<u32> = if found is .Some(f) { m.load_elf(f.0) } else { .None }
+    let .Some(entry) = entry else {
+        // On a console the browser would come now.
+        m.miss("ee.start.${name}")
+        m.stopped = true
+        return m.look()
+    }
+    m.kernel = Kernel.new()
+    m.kernel.args = move all
+    m.intc_mask = 0
+    m.intc_stat = 0
+    m.dmac.stat = 0
+    m.sif.kernel_regs = [0; 8]
+    for i in 1u32..32u32 { m.cpu.set_q(i, Q { lo: 0, hi: 0 }) }
+    // What was translated of the old program lies at the same addresses.
+    m.forget_all()
+    m.start(entry)
+    m.look()
+}
+
+/// Writes the arguments for the program: how many, up to 16 addresses, and then the texts.
+@overflow(wrap)
+pub fn Machine.write_arguments(mut m: Machine, to: u32) needs { std.Unsafe } {
+    let text = to + 68
+    let count: u32 = 0
+    for i in 0..m.kernel.args.len() {
+        let a = m.kernel.args[i].clone()
+        if count == 16 || text + a.len().to_u32() + 1 > to + 324 { break }
+        m.mem.set_word(to + 4 + count * 4, text)
+        for k in 0u64..=a.len() {
+            let at = m.mem.at(text)
+            if at != 0 { poke8(at, if k < a.len() { a.byte(k) } else { 0 }) }
+            text += 1
+        }
+        count += 1
+    }
+    m.mem.set_word(to, count)
+}

@@ -1,0 +1,84 @@
+/// The console with a window around it: one step per picture. The window, the sound output and the
+/// controllers are the system's (`mac.m`). What is shown, when, and at what speed is decided here.
+namespace bcsx2
+
+pub shareable extern service Window {
+    /// Opens the window and stays until it is closed. For the program's first thread.
+    fn run(path: std.ffi.CStr, without_focus: i32) = "bcsx2_app_run"
+    fn closing() -> i32 = "bcsx2_app_closing"
+    fn disc(@ptr mut to: [u8], most: u64) -> u64 = "bcsx2_app_disc"
+    fn end() = "bcsx2_app_end"
+    fn show(@ptr rgba: [u8], w: u32, h: u32) = "bcsx2_app_show"
+    fn sound(@ptr samples: [u8], frames: u64) -> u64 = "bcsx2_app_sound"
+    fn silent() -> u64 = "bcsx2_app_silent"
+    fn missed() -> u64 = "bcsx2_app_missed"
+    fn buttons() -> u64 = "bcsx2_app_buttons"
+    fn punctual(period: u64) -> i32 = "bcsx2_app_punctual"
+    fn sleep(ns: u64) = "bcsx2_app_sleep"
+}
+
+/// A picture lasts this long: 59.94 in a second.
+const PICTURE_NS: u64 = 16683350
+/// Samples that should be waiting to be played: enough for a late picture, and not more.
+const SOUND_LOW: u64 = 1900
+const SOUND_HIGH: u64 = 3400
+
+pub struct Show {
+    pub on: bool = false
+    /// When the next picture may begin.
+    due: u64 = 0
+    pub pictures: u64 = 0
+    /// Pictures that weren't ready when the next one was due.
+    pub late: u64 = 0
+}
+
+/// Waits until a disc is chosen. An empty text when the window was closed instead.
+pub fn chosen_disc() -> str needs { Window } {
+    let room: [u8; 4096] = [0; 4096]
+    while Window.closing() == 0 {
+        let n = Window.disc(mut room, 4096)
+        if n > 0 { return std.text.from_utf8_lossy(room[0..n]) }
+        Window.sleep(5000000)
+    }
+    ""
+}
+
+/// Hands over the picture and the sound that the console just made.
+@overflow(wrap)
+pub fn Machine.show(mut m: Machine, mut s: Show) needs { std.Unsafe, Host, Window } {
+    let was = m.spend(SPENT_SHOW)
+    m.spu_catch_up()
+    let waiting = Window.sound(m.iop.spu.out, m.iop.spu.out.len() / 4)
+    m.iop.spu.out.clear()
+    let p = m.gs.picture()
+    if p.w > 0 { Window.show(p.rgba, p.w, p.h) }
+    s.pictures += 1
+    // The sound card's clock isn't ours. A picture is a little longer or shorter to stay beside it.
+    s.due += if waiting > SOUND_HIGH { PICTURE_NS + PICTURE_NS / 400 } else if waiting < SOUND_LOW { PICTURE_NS - PICTURE_NS / 400 } else { PICTURE_NS }
+    let _ = m.spend(was)
+}
+
+/// Waits for the time of the next picture, then takes the buttons as they are now.
+@overflow(wrap)
+pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool) needs { Window } {
+    let now = std.perf.now_ns()
+    if s.due == 0 {
+        let _ = Window.punctual(PICTURE_NS)
+        s.due = now
+    }
+    if now > s.due {
+        if s.pictures > 0 { s.late += 1 }
+        // After a long stop, such as a sleeping computer, there is nothing to catch up with.
+        if now - s.due > PICTURE_NS * 4 { s.due = now }
+    } else {
+        // The last half millisecond awake: no system wakes a thread that exactly.
+        if s.due - now > 500000 { Window.sleep(s.due - now - 500000) }
+        while std.perf.now_ns() < s.due {}
+    }
+    if !recorded {
+        let held = Window.buttons()
+        let sticks = held >> 32
+        m.pad_input(0, ~(held.to_u16()), [sticks.to_u8(), (sticks >> 8).to_u8(), (sticks >> 16).to_u8(), (sticks >> 24).to_u8()])
+    }
+    m.spent_go_on()
+}

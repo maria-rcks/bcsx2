@@ -101,22 +101,6 @@ pub fn f_mul(a: u32, b: u32) -> F {
     join(sign, ea + eb - 127, (product >> 23).to_u32())
 }
 
-@overflow(wrap)
-pub fn f_div(a: u32, b: u32) -> F {
-    let sign = (a ^ b) & 0x80000000
-    let ea = exponent(a)
-    let eb = exponent(b)
-    if eb == 0 { return F { bits: sign | MAX_FLOAT, flags: if ea == 0 { INVALID } else { BY_ZERO } } }
-    if ea == 0 { return F { bits: sign } }
-    let ma = mantissa(a).to_u64()
-    let mb = mantissa(b).to_u64()
-    let e = ea - eb + 127
-    // One more bit than fits, to round to the nearest: only the divider does that.
-    let q = if ma < mb { (ma << 25) / mb } else { (ma << 24) / mb }
-    let near = ((q + 1) >> 1).to_u32()
-    join(sign, if ma < mb { e - 1 } else { e }, near)
-}
-
 /// The root of the size of `a`. A negative number raises the invalid flag.
 @overflow(wrap)
 pub fn f_sqrt(a: u32) -> F {
@@ -217,10 +201,12 @@ fn root_digits(x: u64) -> u64 {
     ((if more >= 0 { q >> more.to_u64() } else { q << (-more).to_u64() }).to_u32(), more)
 }
 
-/// `a` divided by `b` as the vector units do it.
+/// `a` divided by `b` as the console's dividers do it: in the main processor and in the vector units.
 @overflow(wrap)
 pub fn f_quotient(a: u32, b: u32) -> F {
-    if exponent(a) == 0 || exponent(b) == 0 { return f_div(a, b) }
+    let sign = (a ^ b) & 0x80000000
+    if exponent(b) == 0 { return F { bits: sign | MAX_FLOAT, flags: if exponent(a) == 0 { INVALID } else { BY_ZERO } } }
+    if exponent(a) == 0 { return F { bits: sign } }
     let (m, more) = top(quotient(mantissa(a), mantissa(b)))
     join((a ^ b) & 0x80000000, exponent(a) - exponent(b) + 126 + more, m)
 }

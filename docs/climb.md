@@ -40,3 +40,16 @@ No opponent has been measured yet. On an Apple M2 the first machine code did 160
 | Work out lost carries two rows at a time, with the digits cut out of the second factor by masks. Cut for the adder with a mask on x86-64. Don't rebuild the pipelines' tables at the start and end of a program | 456 | 154% |
 
 The samples themselves hardly load the units. For 2 s of console time they took with the first machine code, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters. With the changes above and the main processor's divisions in machine code they take 0.09 and 0.75 s.
+
+# The climb of the main processor
+
+What was tried to make its translated code faster, and what it brought. Measured on a cloud machine with 4 cores of an AMD EPYC 9555P, middle of 9 runs, whole program with its start. Two runs of the same program differ by about 3%.
+
+| Tried | Row | Before | After | Kept |
+|---|---|---|---|---|
+| Starting point (`bench/ee-float.elf`) | floats | | 85.8 million cycles | |
+| Cut the operands of a sum without a branch, both alike, instead of finding the smaller one first | floats | 85.8 | 78.5 | yes |
+| Test a result for "too large" and "too small" with one comparison | floats | 78.5, 279.8 million instructions | 78.6, 262.1 million instructions | yes: no faster, but less code |
+| Divide with the console's rounding instead of to the nearest | floats, which divides three times in 40 operations | 97.7 on that day | 144.8 | yes: it is slower and right. About 100 cycles more per division. Saving fewer registers around the routine is the first thing to try |
+
+What the time goes into now: it is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.

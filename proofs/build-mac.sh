@@ -13,8 +13,7 @@ one() {
   mkdir -p "$out/$1"
   cd "$here/$1"
   blood --db "$w/store-$1" build --target macos-arm64 --emit ir -o "$w/$1" >/dev/null
-  f=$(sed -n 's/^cflags: //p' "$w/$1/MANIFEST.txt")
-  ls "$w/$1"/*.ll | xargs -P 2 -I{} sh -c "clang -c $f \$1 -o $out/$1/\$(basename \$1 .ll).o" _ {}
+  JOBS=2 "$here/../tools/mac-objects.sh" "$w/$1" "$out/$1"
 }
 pids=
 for n in $names; do one "$n" & pids="$pids $!"; done
