@@ -46,4 +46,4 @@ seed=${SEED:-1000}
   for i in $(seq "$(nproc)"); do echo "kicks $((seed + i)) $((n ? 2000 * n : 40)) $most"; done
   for i in $(seq "$(nproc)"); do echo "instructions $((seed + i)) $((n ? 2500 * n : 500)) $most"; done
 } | xargs -P "$(nproc)" -L 1 "$w/test" > "$w/out" 2>&1 || { grep -A 60 WRONG "$w/out" | head -n 70; echo "The units differ from their interpreter."; exit 1; }
-awk '/^programs/ {p += $4; b += $5} /^instructions/ {r += $4; d += $13; q += $15} /^macros/ {c += $4; v += $7} /^kicks/ {k += $6} END {print p, "programs with", b, "blocks,", r, "instructions,", d, "divisions and", q, "roots, and", c, "programs of the main processor with", v, "visits,", k, "packets with their way blocked: no difference"}' "$w/out"
+awk '/^programs/ {p += $4; b += $5} /^instructions/ {r += $4; d += $13; q += $15} /^macros/ {c += $4; v += $7} /^kicks/ {k += $7} END {print p, "programs with", b, "blocks,", r, "instructions,", d, "divisions and", q, "roots, and", c, "programs of the main processor with", v, "visits,", k, "packets with their way blocked: no difference"}' "$w/out"
