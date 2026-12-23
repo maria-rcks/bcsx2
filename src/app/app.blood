@@ -19,8 +19,11 @@ pub shareable extern service Window {
     fn show_after(commands: u64, at: u64, w: u32, h: u32, row: u32) = "bcsx2_app_show_after"
     fn sound(@ptr samples: [u8], frames: u64) -> u64 = "bcsx2_app_sound"
     fn silent() -> u64 = "bcsx2_app_silent"
-    /// Pictures that were left out, 21 bits for each reason. See `missed_line`.
+    /// How many pictures were left out, and which: its number, and in the lowest two bits why.
     fn missed() -> u64 = "bcsx2_app_missed"
+    fn left_out(i: u64) -> u64 = "bcsx2_app_left_out"
+    /// Whether the window can take pictures.
+    fn up() -> i32 = "bcsx2_app_up"
     fn buttons() -> u64 = "bcsx2_app_buttons"
     fn punctual(period: u64) -> i32 = "bcsx2_app_punctual"
     fn sleep(ns: u64) = "bcsx2_app_sleep"
@@ -41,15 +44,31 @@ pub struct Show {
     pub late: u64 = 0
 }
 
-/// How many pictures the display didn't take, and why.
+/// How many pictures the display didn't take, which, and why. The numbers count what the window was
+/// given, from 1 on, and only the first 64 are known.
 fn missed_line() -> str needs { Window } {
-    let x = Window.missed()
-    let busy = x & 0x1fffff
-    let place = (x >> 21) & 0x1fffff
-    let page = x >> 42
-    let all = busy + place + page
-    if all == 0 { return "0 not taken by the display" }
-    "$all not taken by the display ($busy because two were still on their way, $place because it gave no place, $page for lack of memory)"
+    let all = Window.missed()
+    let out = "$all not taken by the display"
+    let known = if all > 64 { 64u64 } else { all }
+    for (why, words) in [(0u64, "two were still on their way"), (1u64, "it gave no place"), (2u64, "there was no memory")] {
+        let which = ""
+        for i in 0u64..known {
+            let x = Window.left_out(i)
+            if (x & 3) == why && x != 0 { which = "$which ${x >> 2}" }
+        }
+        if !which.is_empty() { out = "$out, because $words:$which" }
+    }
+    out
+}
+
+/// Waits until the window can take pictures. A game that shows one at once would lose its first ones.
+/// False when the window was closed instead.
+pub fn window_up() -> bool needs { Window } {
+    while Window.closing() == 0 {
+        if Window.up() != 0 { return true }
+        Window.sleep(1000000)
+    }
+    false
 }
 
 /// Waits until a disc is chosen. An empty text when the window was closed instead.
