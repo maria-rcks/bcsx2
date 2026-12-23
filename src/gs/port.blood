@@ -251,6 +251,8 @@ fn Machine.gs_download_work(mut m: Machine, at: u64, n: u32) -> u32 needs { std.
 /// The interface's own registers, 0x10003000 to 0x100030a0.
 pub fn Machine.gif_read(mut m: Machine, address: u32) -> u32 {
     let x = m.gs.gif.read(address)
+    // A packet of VU1 waits for its way.
+    if (address & 0xff) == 0x20 && m.gs.kicked.len() > 0 { x |= 0x100 }
     if (address & 0xff) == 0x20 && (x & 0x200) == 0 {
         // A path whose data the chip hasn't got to yet is still busy.
         for i in 0u32..3u32 { if m.gs.free_at[i.to_u64()] > m.cpu.cycles && (x & 0x200) == 0 {
