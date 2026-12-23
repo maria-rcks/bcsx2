@@ -66,7 +66,9 @@ fn Asm.jump_unordered(mut a: Asm) -> u32 {
 
 // ---- The console's float registers in ours. Number 32 is the accumulator.
 
-const F_POOL: u64 = 10
+const F_MOST: u64 = 10
+/// x86-64 needs some of its 16 for whole 128-bit registers.
+fn Work.f_pool(w: Work) -> u64 { if w.a.arm { 10 } else { 6 } }
 /// The first of them on each processor; the ones below are for passing values on.
 fn Work.f_host(w: Work, k: u64) -> u32 { if w.a.arm { k.to_u32() + 16 } else { k.to_u32() + 6 } }
 fn f_at(g: u32) -> u32 { if g == 32 { 680 } else { AT_FPR + g * 4 } }
@@ -76,7 +78,7 @@ fn Work.f_hold(mut w: Work, g: u32, filled: bool) -> u32 {
     w.clock += 1
     let best: u64 = 0
     let oldest = 0xffffffffu32
-    for k in 0..F_POOL {
+    for k in 0..w.f_pool() {
         if w.h.f_owner[k].to_u32() == g + 1 {
             w.h.f_used[k] = w.clock
             return w.f_host(k)
@@ -105,7 +107,7 @@ fn Work.f_write(mut w: Work, g: u32) -> u32 {
 }
 @overflow(wrap)
 fn Work.f_store_all(mut w: Work) {
-    for k in 0..F_POOL {
+    for k in 0..F_MOST {
         if w.h.f_owner[k] == 0 { continue }
         let g = (w.h.f_owner[k] - 1).to_u32()
         if (w.h.f_dirty >> g.to_u64()) & 1 != 0 { w.a.f_put(w.f_host(k), f_at(g)) }
@@ -285,7 +287,7 @@ fn Work.f_check_small_product(mut w: Work, n: u32, m: u32) {
     let fine = w.a.jump()
     let there = w.a.here()
     w.a.aim(whole, there)
-    w.f_check_carry(n, m)
+    w.f_lose_carry(2, n, m)
     let here = w.a.here()
     w.a.aim(fine, here)
     w.a.aim(also, here)
@@ -378,7 +380,7 @@ fn Work.float(mut w: Work, op: u32) {
             w.a.word_and(x, 0x7f800000)
             w.a.compare_word(x, 0)
             let nothing = w.a.jump_if(.Eq)
-            w.f_check_carry(n, m)
+            w.f_lose_carry(4, n, m)
             let product = w.a.here()
             w.a.aim(nothing, product)
             let minus = (f & 1) != 0
@@ -390,6 +392,8 @@ fn Work.float(mut w: Work, op: u32) {
             w.f_clear(OVER | UNDER)
         }
         0x03 | 0x04 => {
+            let nothing: u32 = 0
+            let is_zero = false
             // In double precision, then half of the last place added and cut off: to the nearest.
             let m = w.f_read(ft)
             w.f_check_operand(m)
@@ -408,7 +412,18 @@ fn Work.float(mut w: Work, op: u32) {
                 w.a.f_to_bits(x, n)
                 w.a.word_and(x, 0x7f800000)
                 w.a.compare_word(x, 0)
-                w.f_unless(.Eq)
+                let some = w.a.jump_if(.Ne)
+                // Zero by a number is zero with their sign.
+                w.a.f_to_bits(x, n)
+                w.a.f_to_bits(y, m)
+                w.a.alu(.Xor, x, x, y)
+                w.a.imm(y, 0x80000000)
+                w.a.alu(.And, x, x, y)
+                w.a.f_from_bits(2, x)
+                nothing = w.a.jump()
+                is_zero = true
+                let here = w.a.here()
+                w.a.aim(some, here)
                 w.a.f_widen(0, n)
                 w.a.f_widen(1, m)
                 w.a.f_op(.Div, true, 2, 0, 1)
@@ -423,6 +438,10 @@ fn Work.float(mut w: Work, op: u32) {
             w.a.word_and(x, 0x7f800000)
             w.a.compare_word(x, 0)
             w.f_unless(.Eq)
+            if is_zero {
+                let here = w.a.here()
+                w.a.aim(nothing, here)
+            }
             let d = w.f_write(fd)
             w.a.f_mov(d, 2)
             w.f_clear(INVALID | BY_ZERO)
@@ -486,27 +505,3 @@ fn Work.f_order(mut w: Work, d: u32, v: u32) {
 }
 fn Asm.bits_of_double(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e660000 | (s << 5) | d) } else { a.sse(0x66, 0x7e, true, s, d) } }
 fn Asm.double_of_bits(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e670000 | (s << 5) | d) } else { a.sse(0x66, 0x6e, true, d, s) } }
-
-/// Switches the host's floats to the console's way and back. Room for the old setting is in the
-/// console's registers.
-fn Asm.floats_on(mut a: Asm) {
-    if a.arm {
-        // mrs x16, fpcr; keep it; round toward zero and take tiny numbers as zero
-        a.i(0xd53b4410)
-        a.put64(16, AT_HOST_FLOATS)
-        a.imm(16, 0x1c00000)
-        a.i(0xd51b4410)
-    } else {
-        // stmxcsr; ldmxcsr of the setting behind it
-        a.xs(false, 0x0fae, 3, AT_HOST_FLOATS)
-        a.imm(0, 0xffc0)
-        a.put32(0, AT_HOST_FLOATS + 4)
-        a.xs(false, 0x0fae, 2, AT_HOST_FLOATS + 4)
-    }
-}
-fn Asm.floats_off(mut a: Asm) {
-    if a.arm {
-        a.get64(17, AT_HOST_FLOATS)
-        a.i(0xd51b4411)
-    } else { a.xs(false, 0x0fae, 2, AT_HOST_FLOATS) }
-}

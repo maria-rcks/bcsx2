@@ -33,20 +33,55 @@ pub struct GsPort {
     /// The palette as the current texture sees it.
     pub pal: [u32; 256] = [0; 256]
 
+    /// Pixels in the batch, whether the next primitive may use it, and never when `simple`.
+    pub held: u32 = 0
+    /// This primitive goes through the batch.
+    pub batched: bool = true
+    /// Where the lists of the batch are.
+    pub desk: u64 = 0
+    pub fast: bool = false
+    pub simple: bool = false
+    /// How the texture is read (`Texture.way`), and whose rows are listed, up to which.
+    pub how_sampled: u32 = 2
+    pub rows_of: u32 = 0xffffffff
+    pub rows: u32 = 0
+
+    /// This is worker `me` of `hands`, which draws every `hands`th strip.
+    pub me: u32 = 0
+    pub hands: u32 = 1
+    /// The memory of the workers that draw for this chip, or 0, and how many they are (team.blood).
+    pub team: u64 = 0
+    pub staff: u32 = 0
+    /// Jobs on the ring so far, and how many the slowest worker has surely done.
+    pub sent: u32 = 0
+    pub slowest: u32 = 0
+    pub state_known: bool = false
+    pub states: u32 = 0
+    pub state_used: [u32; 64] = [0; 64]
+    /// For each page, which buffer waiting primitives draw into there, and whether they read it.
+    pub owner: [u32; 512] = [0; 512]
+    pub read_by: [bool; 512] = [false; 512]
+    pub marked: bool = false
+
     pub move_: Transfer = Transfer {}
     pub count: Count = Count {}
     pub tape: Tape = Tape {}
 }
 
 /// Work done, for `--log` and measurements.
-@derive(Copy) pub struct Count { pub prims: u64 = 0, pub pixels: u64 = 0, pub uploaded: u64 = 0 }
+@derive(Copy) pub struct Count { pub prims: u64 = 0, pub pixels: u64 = 0, pub uploaded: u64 = 0, pub waits: u64 = 0 }
 
 /// Revision 0x55, id 0x1b, FIFO empty.
 const CSR_START: u64 = 0x551b4000
 const CSR_SIGNAL: u64 = 1
 const CSR_FINISH: u64 = 2
 
-pub fn GsPort.new(vram: u64) -> GsPort { GsPort { vram } }
+/// The chip with its memory at `vram`. Behind the 4 MB it needs another 256 KiB for its own use.
+pub fn GsPort.new(vram: u64) -> GsPort needs { std.Unsafe } {
+    let g = GsPort { vram, desk: vram + BATCH }
+    g.fill_tables()
+    g
+}
 
 /// A new field of the picture begins.
 pub fn GsPort.field(mut g: GsPort, n: u64) {

@@ -4,8 +4,9 @@ namespace bcsx2
 const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--within MS]
                  [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]...
-                 [--png FILE] [--tape FILE] [--wav FILE] [--memory FILE] [FILE.elf | FILE.irx]
-           bcsx2 play [--png DIR] [--field N] [--sums] [--times N] TAPE
+                 [--png FILE] [--tape FILE] [--wav FILE] [--memory FILE] [--hands N]
+                 [FILE.elf | FILE.irx]
+           bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --hands N] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
       --disc IMAGE the disc to start or to have in the drive
       --list       only print the disc's files, with checksums
@@ -15,6 +16,7 @@ const HELP: str = """
       --memory FILE  write the main memory as it is at the end
       --png FILE   write the last picture
       --tape FILE  record everything that the graphics chip gets, for `play`
+      --hands N    how many more cores draw. As many as make sense without it
     """
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
@@ -29,7 +31,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let path = ""
     let png = ""
     let tape = ""
-    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host } { return play(args) } } }
+    let asked: u32 = MOST_HANDS
+    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, std.tasks.PoolTasks } { return play(args) } } }
     let disc = ""
     let list = false
     let wav = ""
@@ -46,6 +49,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             i += 1
         } else if args[i] == "--png" && i + 1 < args.len() {
             png = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--hands" && i + 1 < args.len() {
+            asked = (std.num.parse_u64(args[i + 1]) ?? 0).to_u32()
             i += 1
         } else if args[i] == "--tape" && i + 1 < args.len() {
             tape = args[i + 1].clone()
@@ -81,16 +87,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let _ = std.sys.Fs.write(c, Vec.filled(CARD_SIZE, 0xffu8)) ?? ()
         }
     }
-    provide { std.Unsafe } { provide { Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac } {
+    provide { std.Unsafe } { provide { Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, std.tasks.PoolTasks } {
         let .Some(mem) = Mem.open() else {
             std.sys.Stdio.eprintln("bcsx2: the system gave no memory")
             return 1
         }
         let m = Machine.new(mem)
         m.trace = trace
-        m.pad_input(0, 0xffff, [0x80; 4])
         m.iop.spu.keep = !wav.is_empty()
-        if !disc.is_empty() && !insert(mut m, disc, 2) {
+        if !equip(mut m, disc, path) {
             std.sys.Stdio.eprintln("bcsx2: $disc isn't a disc image that can be read")
             return 1
         }
@@ -104,9 +109,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 return 1
             }
         }
-        if !path.is_empty() { m.iop.host_folder = folder_of(path) }
         m.iop_boot()
+        let host_path = path.clone()
         if path.is_empty() {
+            host_path = ""
             let program = m.disc_program() ?? ""
             let .Some((data, _)) = m.file_whole(program) else {
                 std.sys.Stdio.eprintln("bcsx2: $disc has no program to start")
@@ -132,42 +138,64 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         if compare {
             let .Some(second) = Mem.open() else { return 1 }
             let check = Machine.new(second)
-            // The same things are plugged in, except for memory cards: two consoles can't share one.
-            check.pad_input(0, 0xffff, [0x80; 4])
-            if !disc.is_empty() { let _ = insert(mut check, disc, 2) }
+            let _ = equip(mut check, disc, host_path)
             check.iop_boot()
             let .Some(again) = check.load_elf(file) else { return 1 }
             check.start(again)
+            // Both, so that they stop at the same places.
+            m.vu.checks = true
+            check.vu.checks = true
             let done: u64 = 0
             let since = std.perf.now_ns()
             // In short pieces, so that the limit is kept.
             while !m.stopped && done < seconds * 600 && !out_of_time(since, within) {
                 let why = m.run_compared(mut check, 492004)
+                if why.is_empty() { why = check.vu.wrong.clone() }
                 if !why.is_empty() {
                     std.sys.Stdio.eprintln("DIFFERENT $why")
                     return 4
                 }
                 done += 1
             }
-            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks")
+            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks, ${check.vu.checked} blocks of the vector units as planned")
             return 0
         }
         m.jit.count = log
         if !tape.is_empty() { m.gs.record() }
         let begun = std.perf.now_ns()
         let fields: u64 = 0
-        while !m.stopped && fields < seconds * 60 && !out_of_time(begun, within) {
-            m.run(4920038)
-            fields += 1
-            for (at, buttons) in presses { if at == fields { m.pad_input(0, ~buttons.to_u16(), [0x80; 4]) } }
-            if m.traced.len() > 0 {
-                let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
-                m.traced.clear()
+        let hands = hands_here(asked)
+        let team = if hands == 0 { 0 } else { team_open() }
+        let vram = m.mem.vram
+        scope {
+            let a = fork { team_work(team, vram, 0, hands) }
+            let b = fork { team_work(team, vram, 1, hands) }
+            let c = fork { team_work(team, vram, 2, hands) }
+            let d = fork { team_work(team, vram, 3, hands) }
+            let e = fork { team_work(team, vram, 4, hands) }
+            let f = fork { team_work(team, vram, 5, hands) }
+            m.gs.hire(team, hands)
+            while !m.stopped && fields < seconds * 60 && !out_of_time(begun, within) {
+                m.run(4920038)
+                fields += 1
+                for (at, buttons) in presses { if at == fields { m.pad_input(0, ~buttons.to_u16(), [0x80; 4]) } }
+                if m.traced.len() > 0 {
+                    let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
+                    m.traced.clear()
+                }
+                if m.out.len() > 0 {
+                    let _ = std.sys.Stdio.write_out(m.out) ?? ()
+                    m.out.clear()
+                }
             }
-            if m.out.len() > 0 {
-                let _ = std.sys.Stdio.write_out(m.out) ?? ()
-                m.out.clear()
-            }
+            m.gs.dismiss()
+            team_close(team)
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+            d.join_ok()
+            e.join_ok()
+            f.join_ok()
         }
         let _ = std.sys.Stdio.write_out(m.out) ?? ()
         let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
@@ -182,7 +210,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let _ = std.sys.Fs.write(wav, wave_file(m.iop.spu.out)) ?? ()
         }
         if log {
-            std.sys.Stdio.eprintln("${m.gs.count.prims} primitives, ${m.gs.count.pixels} pixels, ${m.gs.count.uploaded} bytes uploaded, ${m.frames} fields")
+            std.sys.Stdio.eprintln("${m.gs.count.prims} primitives, ${m.gs.pixels()} pixels, ${m.gs.count.uploaded} bytes uploaded, ${m.frames} fields")
             let took = std.perf.now_ns() - begun
             std.sys.Stdio.eprintln("${m.cpu.cycles / 1000} thousand instructions and waits in ${took / 1000000} ms, at ${hex(m.cpu.pc)}")
             if m.jit.on { std.sys.Stdio.eprintln("${m.jit.translated} blocks, ${m.jit.interpreted} visits to the interpreter, ${m.jit.slow} to devices, ${m.jit.resets} times all code forgotten, ${m.jit.skipped / 1000} thousand cycles of waiting skipped") }
@@ -209,6 +237,14 @@ fn folder_of(path: str) -> i32 needs { HostFile } {
         let name = try { std.ffi.CStr.from_str(if folder.is_empty() { "." } else { folder })? } catch { _ => return -1 }
         HostFile.open_file(name, 0)
     }
+}
+
+/// Plugs in what belongs to a run. Both consoles of `--compare` get it, so everything that can change
+/// what a program does goes here. Memory cards are the exception: two consoles can't share one.
+fn equip(mut m: Machine, disc: str, path: str) -> bool needs { std.Unsafe, std.sys.Fs, Host, HostFile } {
+    m.pad_input(0, 0xffff, [0x80; 4])
+    if !path.is_empty() { m.iop.host_folder = folder_of(path) }
+    disc.is_empty() || insert(mut m, disc, 2)
 }
 
 /// Maps a file and puts it into port `where` for memory cards, or into the disc drive (2).

@@ -55,7 +55,7 @@ pub const STRAIGHT: u32 = 256
 
 /// Works out `draw` from the registers.
 @overflow(wrap)
-fn GsPort.settle(mut g: GsPort) {
+fn GsPort.settle(mut g: GsPort) needs { std.Unsafe, Host } {
     g.stale = false
     let mode = g.mode()
     let c = ((mode >> 9) & 1).to_u64()
@@ -110,6 +110,11 @@ fn GsPort.settle(mut g: GsPort) {
         if d.tex.indexed { g.fill_pal(d.tex, g.r[0x06 + c]) }
     }
     g.draw = d
+    g.settle_fast()
+    if g.team != 0 {
+        g.state_known = false
+        if g.fast { g.claim() }
+    }
 }
 
 @overflow(wrap)
@@ -188,6 +193,8 @@ fn GsPort.settle_texture(mut g: GsPort, c: u64) -> Texture {
     pub y0: f32 = 0.0
     /// How much of a pixel on the edge is covered, up to 128. 256 is any other pixel.
     pub cover: u32 = 256
+    /// Sprites have a single color, whatever the shading says.
+    pub one_color: bool = false
 }
 
 /// The steps from the first vertex to the other two, or to one in one direction, and the factor
@@ -260,7 +267,7 @@ fn GsPort.shape(g: GsPort, p: Span, a: Vertex, b: Vertex, c: Vertex) -> Shape {
 /// A triangle covers the pixels whose corner is inside. One on an edge belongs to the triangle on
 /// its right or below.
 @overflow(wrap)
-fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.Unsafe } {
+fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.Unsafe, Host } {
     let pa = g.place(a)
     let pb = g.place(b)
     let pc = g.place(c)
@@ -300,19 +307,25 @@ fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.U
     let s = g.shape(span, a, b, c)
     // The long edge is left when the middle vertex is right of it.
     let long_left = (q.0 - p.0).to_i64() * (r.1 - p.1).to_i64() > (r.0 - p.0).to_i64() * (q.1 - p.1).to_i64()
-    for y in first..=last {
-        let at = y * 16
-        let long = edge(p, r, at)
-        let short = if at < q.1 { edge(p, q, at) } else { edge(q, r, at) }
-        let from = if long_left { long } else { short }
-        let to = (if long_left { short } else { long }) - 1
-        if from < g.draw.left { from = g.draw.left }
-        if to > g.draw.right { to = g.draw.right }
-        if from <= to { g.row(s, y, from, to) }
-    }
-    if (g.draw.mode & EDGES) != 0 {
-        for e in [(pa, pb, pc), (pb, pc, pa), (pc, pa, pb)] { g.soften(s, e.0, e.1, e.2) }
-    }
+    let edges = (g.draw.mode & EDGES) != 0
+    // Smooth edges reach one pixel further.
+    let right = (if p.0 > q.0 { if p.0 > r.0 { p.0 } else { r.0 } } else if q.0 > r.0 { q.0 } else { r.0 }) + if edges { 16 } else { 0 }
+    g.order(Order { kind: 1, first, last, p, q, r, long_left, edges, corners: (pa, pb, pc), shape: s }, g.fits(right))
+}
+
+/// The first and the last pixel in row `y` of the triangle with corners `p`, `q` and `r` from top to
+/// bottom.
+@inline @overflow(wrap)
+fn GsPort.across(g: GsPort, p: (i32, i32), q: (i32, i32), r: (i32, i32), long_left: bool, y: i32) -> (i32, i32) {
+    let at = y * 16
+    let long = edge(p, r, at)
+    let short = if at < q.1 { edge(p, q, at) } else { edge(q, r, at) }
+    let from = if long_left { long } else { short }
+    let to = (if long_left { short } else { long }) - 1
+    if from < g.draw.left { from = g.draw.left }
+    if to > g.draw.right { to = g.draw.right }
+    if from > to || (g.draw.skip >= 2 && ((y & 1) == 1) == (g.draw.skip == 3)) { return NO_PIXELS }
+    (from, to)
 }
 
 /// Draws the pixels just outside of the edge from `p` to `q`, as strong as they are covered. The
@@ -352,7 +365,9 @@ fn GsPort.soften(mut g: GsPort, s: Shape, p: (i32, i32), q: (i32, i32), r: (i32,
     let q = a / b
     if q * b > a { q - 1 } else { q }
 }
+/// One pixel, if it is inside the window and in a strip of this worker.
 @inline fn GsPort.dot(mut g: GsPort, s: Shape, x: i32, y: i32) needs { std.Unsafe } {
+    if g.hands > 1 && y >= 0 && (y >> 4).to_u32() % g.hands != g.me { return }
     if x >= g.draw.left && x <= g.draw.right && y >= g.draw.top && y <= g.draw.bottom { g.row(s, y, x, x) }
 }
 
@@ -365,7 +380,7 @@ fn GsPort.soften(mut g: GsPort, s: Shape, p: (i32, i32), q: (i32, i32), r: (i32,
 
 /// A rectangle with corners `a` and `b`. Color, depth and fog are those of `b`.
 @overflow(wrap)
-fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
+fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe, Host } {
     let p = g.place(a)
     let q = g.place(b)
     let left = up(if p.0 < q.0 { p.0 } else { q.0 })
@@ -393,22 +408,78 @@ fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
         }
         s.q = Slope { at: b.q }
     }
-    for y in top..=bottom { g.row(s, y, left, right) }
+    s.one_color = true
+    g.order(Order { kind: 2, first: top, last: bottom, p: (left, right), shape: s }, g.fits(if p.0 > q.0 { p.0 } else { q.0 }))
+}
+
+/// Draws what of a primitive is in this worker's strips.
+@overflow(wrap)
+fn GsPort.carry_out(mut g: GsPort, j: Order) needs { std.Unsafe } {
+    if j.kind == 3 { return g.trace_line(j.shape, j.p, j.q) }
+    if j.kind == 4 { return g.dot(j.shape, j.p.0, j.p.1) }
+    if !g.batched {
+        for y in j.first..=j.last {
+            let row = if j.kind == 2 { j.p } else { g.across(j.p, j.q, j.r, j.long_left, y) }
+            if row.0 <= row.1 { g.row(j.shape, y, row.0, row.1) }
+        }
+        if j.edges { g.soften_all(j) }
+        return
+    }
+    let ramps = j.shape.ramps()
+    let strip = j.first >> 4
+    while strip <= j.last >> 4 {
+        // Without other workers, everything is one strip.
+        let first = j.first
+        let last = j.last
+        if g.hands > 1 {
+            if strip.to_u32() % g.hands != g.me {
+                strip += 1
+                continue
+            }
+            if strip * 16 > first { first = strip * 16 }
+            if strip * 16 + 15 < last { last = strip * 16 + 15 }
+        }
+        let y = first & ~1
+        while y <= last {
+            if j.kind == 2 {
+                g.collect(j.shape, ramps, y, g.sprite_row(first, last, j.p.0, j.p.1, y), g.sprite_row(first, last, j.p.0, j.p.1, y + 1))
+            } else {
+                let a = if y >= first { g.across(j.p, j.q, j.r, j.long_left, y) } else { NO_PIXELS }
+                let b = if y < last { g.across(j.p, j.q, j.r, j.long_left, y + 1) } else { NO_PIXELS }
+                g.collect(j.shape, ramps, y, a, b)
+            }
+            y += 2
+        }
+        strip = if g.hands > 1 { strip + 1 } else { (j.last >> 4) + 1 }
+    }
+    g.finish_batch(j.shape)
+    if j.edges { g.soften_all(j) }
+}
+fn GsPort.soften_all(mut g: GsPort, j: Order) needs { std.Unsafe } {
+    let c = j.corners
+    g.soften(j.shape, c.0, c.1, c.2)
+    g.soften(j.shape, c.1, c.2, c.0)
+    g.soften(j.shape, c.2, c.0, c.1)
+}
+@inline @overflow(wrap)
+fn GsPort.sprite_row(g: GsPort, top: i32, bottom: i32, left: i32, right: i32, y: i32) -> (i32, i32) {
+    if y < top || y > bottom || (g.draw.skip >= 2 && ((y & 1) == 1) == (g.draw.skip == 3)) { return NO_PIXELS }
+    (left, right)
 }
 
 @overflow(wrap)
-fn GsPort.point(mut g: GsPort, a: Vertex) needs { std.Unsafe } {
+fn GsPort.point(mut g: GsPort, a: Vertex) needs { std.Unsafe, Host } {
     let p = g.place(a)
     let x = (p.0 + 8) >> 4
     let y = (p.1 + 8) >> 4
     if x < g.draw.left || x > g.draw.right || y < g.draw.top || y > g.draw.bottom { return }
     let still = Span { x: p.0, y: p.1, x1: 1.0, y1: 0.0, x2: 0.0, y2: 1.0, scale: 0.0 }
-    g.row(g.shape(still, a, a, a), y, x, x)
+    g.order(Order { kind: 4, first: y, last: y, p: (x, y), shape: g.shape(still, a, a, a) }, g.fits(x * 16 + 16))
 }
 
 /// A line covers one pixel in each column or row that it crosses, without its last point.
 @overflow(wrap)
-fn GsPort.line(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
+fn GsPort.line(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe, Host } {
     let p = g.place(a)
     let q = g.place(b)
     let dx = q.0 - p.0
@@ -423,6 +494,20 @@ fn GsPort.line(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
     }
     let s = if flat { g.shape(along, a, b, a) } else { g.shape(along, a, a, b) }
     if (g.draw.mode & SMOOTH) == 0 { s.color(b.rgba) }
+    // It may touch the pixels beside it.
+    let top = (if p.1 < q.1 { p.1 } else { q.1 }) - 16
+    let bottom = (if p.1 < q.1 { q.1 } else { p.1 }) + 32
+    if bottom < 0 { return }
+    g.order(Order { kind: 3, first: if top < 0 { 0 } else { top >> 4 }, last: bottom >> 4, p, q, shape: s }, g.fits((if p.0 > q.0 { p.0 } else { q.0 }) + 32))
+}
+/// The pixels of a line from `p` to `q`.
+@overflow(wrap)
+fn GsPort.trace_line(mut g: GsPort, s: Shape, p: (i32, i32), q: (i32, i32)) needs { std.Unsafe } {
+    let s = s
+    let dx = q.0 - p.0
+    let dy = q.1 - p.1
+    let flat = size(dx) >= size(dy)
+    let long = if flat { dx } else { dy }
     let from = if flat { p.0 } else { p.1 }
     let to = from + long
     let first = if long > 0 { up(from) } else { (to >> 4) + 1 }

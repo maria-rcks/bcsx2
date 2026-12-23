@@ -1,0 +1,26 @@
+# The climb of the software renderer
+
+Every change has to leave all recordings and 40 tapes of random commands bit for bit the same as `bcsx2 play --simple`, which draws one pixel at a time. Measured are user cycles (`perf stat -e cycles:u`) on a 4-core AMD EPYC VM, old and new in turn. The first change was still measured in time, which drifts by 60% there. The same program differs from itself by up to 9% in the lowest of 3 rounds, and by 2 to 7% in the mean of the fastest quarter of 16 to 20 short runs, because every process gets other memory pages. A win has to be larger than that. One tape is 61 fields.
+
+No opponent has been measured yet.
+
+On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217 ms, the cube in 219 and the textured cube in 239, every field the same as on Linux.
+
+## Kept
+
+| Change | Before and after |
+|---|---|
+| Collect a primitive's pixels and run each step over all of them, with 8 at a time in vectors | teapot 415 to 223 ms, textured cube 501 to 143, gsKit `basic` 693 to 178, `fb` 1298 to 401. 1,000 small plain sprites per field got slower: 281 to 412 |
+| Draw in blocks of 4 by 2 pixels, which are eight words in a row, for 32 and 24 bits. Use batches for primitives that end at the buffer's edge | million cycles: teapot 1323 to 1024, cube 1113 to 381, textured cube 1190 to 375, `basic` 1128 to 367, small plain sprites 2709 to 311. `font` +2%, `textures` +6% |
+| The same blocks for 16-bit pictures and depth, whose words hold two blocks each, so the row path is gone. Mipmaps with a single level count as none | `clut` 3771 to 764, `textures` 1479 to 544, `font` 393 to 172, `fb` 1283 to 803, others 1 to 10% less |
+| More cores draw, each its own strips of 16 rows (`src/gs/team.blood`) | Time for a tape in ms with 0, 1, 2 and 3 workers, best of 6 on 4 shared virtual cores: teapot 109, 85, 53, 58. Cube 33, 35, 22, 19. `clut` 135, 177, 122, 96. `fb` 108, 131, 98, 78. `textures` 64, 78, 86, 61. Small plain sprites 46, 59, 40, 25. The first worker only replaces the thread that prepares |
+| Upload a row at a time, with the format chosen once per row | cycles without workers: `clut` -14%, `fb` -12% |
+
+Races are tested with 16 more tapes, which draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits, all 16 come out wrong. The 40 other tapes had not noticed that.
+
+## Tried and undone
+
+| Change | What happened |
+|---|---|
+| Test the depth first, drop blocks without visible pixels, and work out color, texture place and fog in a loop each, only for the rest | 2 to 6% fewer instructions in most tapes, but no difference in cycles beyond the noise: small sprites -5.6%, then -0.1%. Copying every block even when none was dropped cost 10 to 25% in flat pictures. Worth another try with scenes that hide much more |
+| Write orders for the workers field by field, only what the primitive needs, instead of copying the whole struct | no difference that the noise lets through: teapot +7%, small sprites -2% in time, and the preparing thread's own cycles between 71 and 114 million in both versions |

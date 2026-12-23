@@ -57,7 +57,8 @@ fn Circuit.color(c: Circuit, vram: u64, x: u32, y: u32, halved: bool) -> Option<
 
 /// What is on the screen now. Both fields of an interlaced picture are in it.
 @overflow(wrap)
-pub fn GsPort.picture(g: GsPort) -> Picture needs { std.Unsafe } {
+pub fn GsPort.picture(mut g: GsPort) -> Picture needs { std.Unsafe, Host } {
+    g.catch_up()
     let mode = g.regs[0]
     let one = circuit((mode & 1) != 0, g.regs[7], g.regs[8])
     let two = circuit((mode & 2) != 0, g.regs[9], g.regs[10])
