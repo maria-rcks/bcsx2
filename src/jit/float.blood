@@ -266,6 +266,35 @@ fn Work.f_check_small_sum(mut w: Work, minus: bool) {
     let here = w.a.here()
     w.a.aim(fine, here)
 }
+/// v = n * m. In double precision the product is exact. When the bits right below the result are
+/// zero, the console may lose a carry (`f_mul`), and the interpreter looks into it. That can't happen
+/// when the second factor ends in 16 zeros or the first is zero.
+@overflow(wrap)
+fn Work.f_product(mut w: Work, v: u32, n: u32, m: u32) {
+    let x = w.a.plan.t0
+    let y = w.a.plan.t1
+    w.a.f_widen(0, n)
+    w.a.f_widen(1, m)
+    w.a.f_op(.Mul, true, 0, 0, 1)
+    w.a.bits_of_double(x, 0)
+    w.a.f_narrow(v, 0)
+    // Bits 16 to 22 of the product, wherever its first one stands.
+    w.a.shift(.Right, true, x, x, 22)
+    w.a.word_and(x, 0x3f)
+    w.a.compare_word(x, 0)
+    let fine = w.a.jump_if(.Ne)
+    w.a.f_to_bits(y, m)
+    w.a.shift_word(.Left, y, 16)
+    w.a.compare_word(y, 0)
+    let round = w.a.jump_if(.Eq)
+    w.a.f_to_bits(x, n)
+    w.a.word_and(x, 0x7f800000)
+    w.a.compare_word(x, 0)
+    w.f_unless(.Ne)
+    let here = w.a.here()
+    w.a.aim(fine, here)
+    w.a.aim(round, here)
+}
 @overflow(wrap)
 fn Work.f_check_small_product(mut w: Work, n: u32, m: u32) {
     let x = w.a.plan.t0
@@ -357,7 +386,7 @@ fn Work.float(mut w: Work, op: u32) {
         0x02 | 0x1a => {
             let n = w.f_read(fs)
             let m = w.f_read(ft)
-            w.a.f_op(.Mul, false, 2, n, m)
+            w.f_product(2, n, m)
             w.f_check_big(2)
             w.f_check_small_product(n, m)
             let d = w.f_write(if f == 0x1a { 32 } else { fd })
@@ -368,7 +397,7 @@ fn Work.float(mut w: Work, op: u32) {
             let n = w.f_read(fs)
             let m = w.f_read(ft)
             let acc = w.f_read(32)
-            w.a.f_op(.Mul, false, 4, n, m)
+            w.f_product(4, n, m)
             w.f_check_big(4)
             let minus = (f & 1) != 0
             w.f_sum(minus, acc, 4)
