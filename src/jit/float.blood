@@ -287,7 +287,7 @@ fn Work.f_check_small_product(mut w: Work, n: u32, m: u32) {
     let fine = w.a.jump()
     let there = w.a.here()
     w.a.aim(whole, there)
-    w.f_check_carry(n, m)
+    w.f_lose_carry(2, n, m)
     let here = w.a.here()
     w.a.aim(fine, here)
     w.a.aim(also, here)
@@ -380,7 +380,7 @@ fn Work.float(mut w: Work, op: u32) {
             w.a.word_and(x, 0x7f800000)
             w.a.compare_word(x, 0)
             let nothing = w.a.jump_if(.Eq)
-            w.f_check_carry(n, m)
+            w.f_lose_carry(4, n, m)
             let product = w.a.here()
             w.a.aim(nothing, product)
             let minus = (f & 1) != 0
@@ -392,6 +392,8 @@ fn Work.float(mut w: Work, op: u32) {
             w.f_clear(OVER | UNDER)
         }
         0x03 | 0x04 => {
+            let nothing: u32 = 0
+            let is_zero = false
             // In double precision, then half of the last place added and cut off: to the nearest.
             let m = w.f_read(ft)
             w.f_check_operand(m)
@@ -410,7 +412,18 @@ fn Work.float(mut w: Work, op: u32) {
                 w.a.f_to_bits(x, n)
                 w.a.word_and(x, 0x7f800000)
                 w.a.compare_word(x, 0)
-                w.f_unless(.Eq)
+                let some = w.a.jump_if(.Ne)
+                // Zero by a number is zero with their sign.
+                w.a.f_to_bits(x, n)
+                w.a.f_to_bits(y, m)
+                w.a.alu(.Xor, x, x, y)
+                w.a.imm(y, 0x80000000)
+                w.a.alu(.And, x, x, y)
+                w.a.f_from_bits(2, x)
+                nothing = w.a.jump()
+                is_zero = true
+                let here = w.a.here()
+                w.a.aim(some, here)
                 w.a.f_widen(0, n)
                 w.a.f_widen(1, m)
                 w.a.f_op(.Div, true, 2, 0, 1)
@@ -425,6 +438,10 @@ fn Work.float(mut w: Work, op: u32) {
             w.a.word_and(x, 0x7f800000)
             w.a.compare_word(x, 0)
             w.f_unless(.Eq)
+            if is_zero {
+                let here = w.a.here()
+                w.a.aim(nothing, here)
+            }
             let d = w.f_write(fd)
             w.a.f_mov(d, 2)
             w.f_clear(INVALID | BY_ZERO)
