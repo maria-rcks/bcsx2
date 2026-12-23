@@ -26,10 +26,16 @@ fn Work.q_release(mut w: Work, g: u32, keep: bool) {
     }
     if !keep { w.h.q_owner[k] = 0 }
 }
-fn Work.q_store_all(mut w: Work) { for g in 1u32..32u32 { w.q_release(g, true) } }
+fn Work.q_store_all(mut w: Work) {
+    for g in 1u32..32u32 { w.q_release(g, true) }
+    for k in 0..Q_MOST { if w.h.q_owner[k] >= VU0_OWNER { w.v_release(k, true) } }
+}
 
 @overflow(wrap)
-fn Work.q_place(mut w: Work, g: u32) -> u64 {
+fn Work.q_place(mut w: Work, g: u32) -> u64 { w.q_place_for((g + 1).to_u8()) }
+/// A place for `owner`: a register of the main processor plus one, or one of VU0 plus `VU0_OWNER`.
+@overflow(wrap)
+fn Work.q_place_for(mut w: Work, owner: u8) -> u64 {
     let best: u64 = 0
     let oldest = 0xffffffffu32
     for k in 0..w.q_pool() {
@@ -39,8 +45,8 @@ fn Work.q_place(mut w: Work, g: u32) -> u64 {
             best = k
         }
     }
-    if w.h.q_owner[best] != 0 { w.q_release((w.h.q_owner[best] - 1).to_u32(), false) }
-    w.h.q_owner[best] = (g + 1).to_u8()
+    if w.h.q_owner[best] >= VU0_OWNER { w.v_release(best, false) } else if w.h.q_owner[best] != 0 { w.q_release((w.h.q_owner[best] - 1).to_u32(), false) }
+    w.h.q_owner[best] = owner
     w.h.q_used[best] = w.clock
     best
 }
