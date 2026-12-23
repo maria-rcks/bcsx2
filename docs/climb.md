@@ -109,6 +109,8 @@ The loop that never rests hides what real programs need, so they decide the orde
 
 COP2 instructions in the main processor's blocks leave their flags for whoever looks, as the units' own programs do. Old and new in turns, all drawing on one core: the dungeon game runs 174.5 instead of 184.0 billion host instructions in 20 s, and `teapot` 50.2 instead of 50.7 in 6 s. In time that is little: the main processor takes 3.32 instead of 3.39 ms per picture in the dungeon, less than the noise, and 5.33 instead of 5.59 in `teapot`.
 
+Holding VU0's registers in ours across a block's COP2 instructions, in the places for 128-bit registers, brings the dungeon's main processor from 2.71 to 2.54 ms per picture, the middle of 9 in turns, and the whole run from 49.0 to 45.8 billion cycles. The accumulator alone saved most of the cycles, but the time per picture only moved with all of them. `teapot` shows no difference beyond the noise.
+
 The samples themselves hardly load the units. For 2 s of console time they took with the first machine code, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters. With the changes above and the main processor's divisions in machine code they take 0.09 and 0.75 s.
 
 # The climb of the main processor
