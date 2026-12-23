@@ -532,7 +532,8 @@ fn Machine.lib_thsemap(mut m: Machine, n: u32) needs { std.Unsafe } {
     if n >= 4 && !m.iop_context(n == 7 || n == 12) { return }
     if n == 4 {
         let attr = m.iop_word(a0)
-        if (attr & ~1u32) != 0 { return m.iop_ret(err(401)) }
+        // Users by their priority, and the same for a call from an interrupt's function, which 1.2 added.
+        if (attr & ~0x101u32) != 0 { return m.iop_ret(err(401)) }
         return m.iop_ret(m.sema_create(attr, m.iop_word(a0 + 4), m.iop_word(a0 + 8).to_i32(), m.iop_word(a0 + 12).to_i32()))
     }
     let .Some(s) = m.iop.k.sema(a0) else { return m.iop_ret(err(408)) }

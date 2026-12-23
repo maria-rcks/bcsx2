@@ -42,6 +42,7 @@ const S_PAD: u32 = 13
 const S_PAD_2: u32 = 14
 const S_CARD: u32 = 15
 const S_LINE: u32 = 16
+const S_TAP: u32 = 17
 /// The seventeen functions of our own drivers begin here.
 const S_DRIVER: u32 = 32
 
@@ -128,6 +129,7 @@ fn Machine.rom_module(mut m: Machine, name: str) needs { std.Unsafe, Host } {
         "LIBSD" => m.library_once(25)
         "PADMAN" | "TPADMAN" => m.pads_start(false)
         "XPADMAN" => m.pads_start(true)
+        "XMTAPMAN" => m.taps_start()
         "MCMAN" | "XMCMAN" => m.cards_start()
         "MCSERV" | "XMCSERV" => m.cards_serve(name == "XMCSERV")
         _ => {}
@@ -158,7 +160,7 @@ fn Machine.service(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         S_PAD_2 => m.iop_ret(buffer)
         S_CARD => m.serve_cards(number, buffer)
         S_LINE => m.iop_ret(1)
-        _ => if n >= S_DRIVER { m.own_driver(n - S_DRIVER) } else { m.iop_unknown(28, n) }
+        _ => if n >= S_TAP && n < S_TAP + 5 { m.serve_taps(n - S_TAP, buffer) } else if n >= S_DRIVER { m.own_driver(n - S_DRIVER) } else { m.iop_unknown(28, n) }
     }
 }
 
