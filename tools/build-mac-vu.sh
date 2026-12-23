@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 tests/vu/run.sh source "$w/src"
-(cd "$w/src" && blood --db "${MAC_STORE:-/tmp/bcsx2-mac-vu-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null)
+NAMED=vu tools/blood-ir.sh macos-arm64 "$w/ir" "${MAC_STORE:-}" "$w/src"
 tools/mac-objects.sh "$w/ir" "$out/parts"
 cp src/app/mac.m "$out/"
 cp "${files[@]}" "$out/programs/"

@@ -18,7 +18,9 @@ source_to() {
 }
 build() {
   source_to "$w/src"
-  (cd "$w/src" && blood --db "${VU_STORE:-/tmp/bcsx2-vu-store}" build -o "$1" | grep -v '^ok' || true)
+  # A store of this checkout, or blood builds the source of another one and only warns.
+  (cd "$w/src" && blood --db "${VU_STORE:-/tmp/bcsx2-vu-$(cksum <<< "$here" | cut -d' ' -f1)}" build -o "$1" > "$w/built" 2>&1) || { cat "$w/built"; exit 1; }
+  if grep "belongs to workspace" "$w/built"; then echo "The store belongs to other source. Delete it, or name another with VU_STORE."; exit 1; fi
 }
 case ${1:-short} in
   build) build "$(realpath -m "$2")"; exit ;;
@@ -33,7 +35,7 @@ if [ $n = 0 ]; then
   # Under qemu everything takes far longer, so each part has a limit.
   most=20
   source_to "$w/src"; cp -r "$here/tools" "$w/src/"
-  ARM_STORE="${VU_ARM_STORE:-/tmp/bcsx2-vu-arm-store}" "$w/src/tools/build-arm64.sh" "$w/test"
+  ARM_STORE="${VU_ARM_STORE:-/tmp/bcsx2-vu-arm-$(cksum <<< "$here" | cut -d' ' -f1)}" "$w/src/tools/build-arm64.sh" "$w/test"
 else build "$w/test"; fi
 seed=${SEED:-1000}
 {

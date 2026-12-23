@@ -512,6 +512,8 @@ fn Work.f_order(mut w: Work, d: u32, v: u32) {
 fn Asm.bits_of_double(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e660000 | (s << 5) | d) } else { a.sse(0x66, 0x7e, true, s, d) } }
 fn Asm.double_of_bits(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e670000 | (s << 5) | d) } else { a.sse(0x66, 0x6e, true, d, s) } }
 
+/// Digits that are looked at without a jump. Measured with 0 to 3, see docs/climb.md.
+const QUOTIENT_STEPS: u32 = 1
 /// v2 = v0 / v1 as the console divides, for numbers that are neither zero nor at the upper limit. Like
 /// `vu_quotient_routine`, which says why this is right, but with everything in registers and without
 /// taking the numbers apart: the host's quotient, cut off to a float, is right or the next one is.
@@ -556,6 +558,22 @@ fn Asm.quotient_routine(mut a: Asm, whole: u32) {
     a.multiply(false, t2, q, d)
     a.alu(.Sub, u, u, t2)
     a.alu_imm(.Add, q, q, 0x2000000)
+    // The first step without a jump: half of all divisions are decided by then, and the jump below is easier to
+    // foresee. A step changes nothing once it is decided. There are at least 24 digits, so none is missing.
+    for _i in 0u32..QUOTIENT_STEPS {
+        a.alu_imm(.And, t0, q, 1)
+        a.alu(.Sub, t2, d, u)
+        a.alu_imm(.Add, t2, t2, 0x27ffff)
+        a.alu(.Add, t1, u, d)
+        a.compare_imm(t0, 0)
+        a.move_if(.Eq, t2, u)
+        a.move_if(.Eq, t1, u)
+        a.shift(.Right, true, t1, t1, 1)
+        a.shift(.Right, true, t0, q, 1)
+        a.compare_imm(t2, 0x600000)
+        a.move_if(.Lt, u, t1)
+        a.move_if(.Lt, q, t0)
+    }
     let back = a.here()
     a.compare_imm(q, 1)
     let first = a.jump_if(.Eq)
