@@ -144,7 +144,9 @@ fn Machine.lone_instruction(mut m: Machine, op: u32, state: u64, at: u64) needs 
     let s = a.pool(1)
     a.imm(s, state)
     let made = VuMade { outs: [], calls: [], divides: [] }
-    if (op & 63) >= 0x3c && special(op) == 0x38 { a.vu_divide(op, s, mut made) } else { a.vu_macro(op, s, mut made) }
+    if (op & 63) >= 0x3c && special(op) == 0x38 { a.vu_divide(op, s, mut made) } else if (op & 63) >= 0x3c && special(op) == 0x39 {
+        a.vu_root((((op >> 16) & 31) * 4 + ((op >> 23) & 3)) * 4, s, mut made)
+    } else { a.vu_macro(op, s, mut made) }
     a.imm(a.plan.t0, 7)
     let done = a.jump()
     let out = a.here()
@@ -166,7 +168,7 @@ fn Machine.lone_instruction(mut m: Machine, op: u32, state: u64, at: u64) needs 
 }
 
 /// `count` random COP2 instructions, each on 300 random states, and then ten times as many divisions
-/// as states.
+/// and as many roots as states.
 @overflow(wrap)
 fn Machine.random_instructions(mut m: Machine, seed: u64, count: u64, seconds: u64) -> bool needs { std.Unsafe, Host, CacheLinux, CacheMac, std.sys.Stdio } {
     let d = Dice.of(seed)
@@ -226,7 +228,20 @@ fn Machine.random_instructions(mut m: Machine, seed: u64, count: u64, seconds: u
         }
         divided += 1000
     }
-    vu_say("instructions, seed $seed: $ran runs, $left of them left to the interpreter, $divided divisions")
+    // The root of VF02y, after the divisions, so that the old seeds still mean the same
+    m.lone_instruction(0x4a000000 | (1u32 << 23) | (2u32 << 16) | 0x3bd, state, at)
+    for _k in 0..ran {
+        let x = d.float(true)
+        m.vu.unit[0].vf[9] = x
+        let _ = Host.visit(m.jit.base, state, m.mem.base, 1000, at)
+        let want = f_root(x)
+        let flags = if (want.flags & INVALID) != 0 { 0x10u32 } else { 0 }
+        if m.vu.unit[0].q_new != want.bits || m.vu.unit[0].q_flags != flags {
+            vu_say("WRONG: the root of ${hex(x)} is ${hex(m.vu.unit[0].q_new)} and should be ${hex(want.bits)}, flags ${hex(m.vu.unit[0].q_flags)} and ${hex(flags)}")
+            return false
+        }
+    }
+    vu_say("instructions, seed $seed: $ran runs, $left of them left to the interpreter, $divided divisions, $ran roots")
     true
 }
 

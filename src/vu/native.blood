@@ -71,7 +71,7 @@ fn vu_native_can(upper: u32, lower: u32, which: u32) -> bool {
     match lower & 63 {
         0x30 | 0x31 | 0x32 | 0x34 | 0x35 => true
         0x3c | 0x3d | 0x3e | 0x3f => match special(lower) {
-            0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x38 | 0x3b | 0x3c | 0x3d | 0x3e | 0x3f | 0x68 | 0x69 => true
+            0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x38 | 0x39 | 0x3a | 0x3b | 0x3c | 0x3d | 0x3e | 0x3f | 0x68 | 0x69 => true
             0x64 | 0x6c | 0x7b => which == 1
             _ => false
         }
@@ -464,6 +464,20 @@ fn VuWork.lower(mut w: VuWork, s: VuStep) {
             }
             w.a.vu_call_quotient(cpu, mut w.made)
         }
+        0x39 | 0x3a => {
+            let n = w.read_old(ft)
+            w.a.vu_field(t0, n, dest >> 2)
+            w.a.put32(t0, VU_DIVIDE + 4)
+            if special(op) == 0x3a {
+                // The number above, and what is below, for later.
+                w.a.put32(t0, VU_DIVIDE + 12)
+                let m = w.read_old(fs)
+                w.a.vu_field(t0, m, dest & 3)
+                w.a.put32(t0, VU_DIVIDE + 16)
+            }
+            w.a.vu_call_root(cpu, mut w.made)
+            if special(op) == 0x3a { w.divide_by_root() }
+        }
         0x3c => {
             let n = w.read_old(fs)
             w.a.vu_field(x, n, dest & 3)
@@ -496,6 +510,30 @@ fn VuWork.lower(mut w: VuWork, s: VuStep) {
         _ => {}
     }
     let _ = t0
+}
+
+/// The second half of RSQRT: the first number divided by the root that was put aside. Its flags are its
+/// own: the divider's for zero, whatever is divided, or invalid for the root of a negative number.
+@overflow(wrap)
+fn VuWork.divide_by_root(mut w: VuWork) {
+    let t0 = w.a.plan.t0
+    let t2 = w.a.plan.t2
+    let cpu = w.a.plan.cpu
+    let x = w.r(1)
+    w.a.get32(t0, VU_Q_NEW)
+    w.a.put32(t0, VU_DIVIDE + 4)
+    w.a.get32(t0, VU_DIVIDE + 16)
+    w.a.put32(t0, VU_DIVIDE)
+    w.a.vu_call_quotient(cpu, mut w.made)
+    w.a.get32(x, VU_DIVIDE + 12)
+    w.a.shift(.Right, true, t2, x, 31)
+    w.a.shift(.Left, true, t2, t2, 4)
+    w.a.imm(t0, 0x20)
+    w.a.shift(.Left, true, x, x, 33)
+    w.a.shift(.Right, true, x, x, 56)
+    w.a.compare_imm(x, 0)
+    w.a.move_if(.Eq, t2, t0)
+    w.a.put32(t2, VU_Q_FLAGS)
 }
 
 /// Writes a calculated whole number, and keeps the old one for a branch right behind it.
