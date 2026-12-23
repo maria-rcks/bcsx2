@@ -1,7 +1,7 @@
 /// Runs a program file for the console and passes on what it prints.
 namespace bcsx2
 
-const HELP: str = "usage: bcsx2 [--seconds N] [--log] [--trace] FILE.elf|FILE.irx"
+const HELP: str = "usage: bcsx2 [--seconds N] [--log] [--trace] [--disc IMAGE] [--card FILE]... [--wav FILE] [--press N:BUTTONS]... [FILE.elf|FILE.irx]"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
@@ -9,27 +9,72 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let log = false
     let trace = false
     let path = ""
+    let disc = ""
+    let wav = ""
+    let cards: Vec<str> = []
+    let presses: Vec<(u64, u64)> = []
     let i: u64 = 0
     while i < args.len() {
         if args[i] == "--seconds" && i + 1 < args.len() {
             seconds = std.num.parse_u64(args[i + 1]) ?? 20
             i += 1
+        } else if args[i] == "--disc" && i + 1 < args.len() {
+            disc = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--wav" && i + 1 < args.len() {
+            wav = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--card" && i + 1 < args.len() {
+            cards.push(args[i + 1].clone())
+            i += 1
+        } else if args[i] == "--press" && i + 1 < args.len() {
+            // From picture N on, these buttons: a number with a bit for each, as a controller sends them.
+            let parts = args[i + 1].split(":")
+            if parts.len() == 2 { presses.push((std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)) }
+            i += 1
         } else if args[i] == "--log" { log = true } else if args[i] == "--trace" { trace = true } else { path = args[i].clone() }
         i += 1
     }
-    if path.is_empty() {
+    if path.is_empty() && disc.is_empty() {
         std.sys.Stdio.eprintln(HELP)
         return 2
     }
-    let file: Vec<u8> = std.sys.Fs.read(path) ?? []
-    provide { std.Unsafe } { provide { Host, HostLinux, HostMac } {
+    let file: Vec<u8> = if path.is_empty() { [] } else { std.sys.Fs.read(path) ?? [] }
+    for c in cards {
+        if !(std.sys.Fs.exists(c) ?? false) {
+            // A new card, as it leaves the factory: every bit is set, and nothing is on it.
+            let _ = std.sys.Fs.write(c, Vec.filled(CARD_SIZE, 0xffu8)) ?? ()
+        }
+    }
+    provide { std.Unsafe } { provide { Host, HostLinux, HostMac, HostFile } {
         let .Some(mem) = Mem.open() else {
             std.sys.Stdio.eprintln("bcsx2: the system gave no memory")
             return 1
         }
         let m = Machine.new(mem)
         m.trace = trace
+        m.pad_input(0, 0xffff, [0x80; 4])
+        m.iop.spu.keep = !wav.is_empty()
+        if !disc.is_empty() && !insert(mut m, disc, 2) {
+            std.sys.Stdio.eprintln("bcsx2: $disc isn't a disc image that can be read")
+            return 1
+        }
+        for k in 0..cards.len() {
+            if k > 1 || !insert(mut m, cards[k], k) {
+                std.sys.Stdio.eprintln("bcsx2: ${cards[k]} isn't a memory card")
+                return 1
+            }
+        }
         m.iop_boot()
+        if path.is_empty() {
+            let program = m.disc_program() ?? ""
+            let .Some((data, _)) = m.file_whole(program) else {
+                std.sys.Stdio.eprintln("bcsx2: $disc has no program to start")
+                return 1
+            }
+            file = move data
+            path = move program
+        }
         if is_module(file) {
             if !m.iop_start_alone(file, path) {
                 std.sys.Stdio.eprintln("bcsx2: $path can't be loaded by the second processor")
@@ -47,6 +92,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         while !m.stopped && fields < seconds * 60 {
             m.run(4920038)
             fields += 1
+            for (at, buttons) in presses { if at == fields { m.pad_input(0, ~buttons.to_u16(), [0x80; 4]) } }
             if m.traced.len() > 0 {
                 let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
                 m.traced.clear()
@@ -58,6 +104,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         let _ = std.sys.Stdio.write_out(m.out) ?? ()
         let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
+        if !wav.is_empty() {
+            m.spu_catch_up()
+            let _ = std.sys.Fs.write(wav, wave_file(m.iop.spu.out)) ?? ()
+        }
         if log {
             let took = std.perf.now_ns() - begun
             std.sys.Stdio.eprintln("${m.cpu.cycles / 1000} thousand instructions and waits in ${took / 1000000} ms, at ${hex(m.cpu.pc)}")
@@ -65,4 +115,36 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if m.stopped { 0 } else { 3 }
     } }
+}
+
+/// Maps a file and puts it into port `where` for memory cards, or into the disc drive (2).
+fn insert(mut m: Machine, path: str, where: u64) -> bool needs { std.Unsafe, std.sys.Fs, Host, HostFile } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { _ => 0 }
+    provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str(path)? } catch { _ => return false }
+        let at = map_file(name, size, where < 2)
+        if at == 0 { return false }
+        if where == 2 { return m.insert_disc(at, size) }
+        m.insert_card(where, at, size)
+        size >= CARD_SIZE
+    }
+}
+
+/// Stereo samples of 16 bits, 48000 in a second, as a file that other programs play.
+fn wave_file(samples: [u8]) -> Vec<u8> {
+    let size = samples.len().to_u32()
+    let out = std.bytes.of_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_bytes(b"WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(192000)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_bytes(b"data")
+    out.push_u32_le(size)
+    out.push_bytes(samples)
+    out
 }
