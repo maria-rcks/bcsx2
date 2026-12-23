@@ -96,6 +96,8 @@ fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
         .VblankOn => {
             m.frames += 1
             m.gs.field(m.frames)
+            // Programs can wait for this with the graphics chip's own interrupt.
+            m.gs_news()
             m.kernel_vblank()
             m.raise(2)
             m.plan(.VblankOff, FIELD - SHOWN)

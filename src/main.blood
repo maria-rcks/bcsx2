@@ -4,7 +4,7 @@ namespace bcsx2
 const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--within MS]
                  [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]...
-                 [--png FILE] [--tape FILE] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
+                 [--png FILE] [--tape FILE [--tape-from N]] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
                  [--window | --background] [--hands N]
                  [FILE.elf | FILE.irx]
            bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --card | --hands N] [--times N] TAPE
@@ -16,7 +16,7 @@ const HELP: str = """
       --wav FILE   write the sound
       --memory FILE  write the main memory as it is at the end
       --png FILE   write the last picture
-      --tape FILE  record everything that the graphics chip gets, for `play`
+      --tape FILE  record everything that the graphics chip gets, for `play`, from picture N on
       --times-to FILE  a line per picture with the microseconds of each part
       --part ...   sum up the times of pictures FROM to TO, as often as you like
       --window     play it: arrows, S D A W for cross, circle, square and triangle, Return for start,
@@ -39,6 +39,7 @@ pub struct Options {
     list: bool = false
     png: str = ""
     tape: str = ""
+    tape_from: u64 = 0
     wav: str = ""
     memory: str = ""
     times: str = ""
@@ -60,7 +61,7 @@ fn options(args: Vec<str>) -> Options {
         let more = i + 1 < args.len()
         let next = if more { args[i + 1].clone() } else { "" }
         let took = more
-        if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more { o.hands = (std.num.parse_u64(next) ?? 0).to_u32() } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--press" && more {
+        if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more { o.hands = (std.num.parse_u64(next) ?? 0).to_u32() } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--tape-from" && more { o.tape_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--press" && more {
             // From picture N on, these buttons: a number with a bit for each, as a controller sends them.
             let parts = next.split(":")
             if parts.len() == 2 { o.presses.push((std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)) }
@@ -192,7 +193,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         return 0
     }
     m.jit.count = o.log
-    if !o.tape.is_empty() { m.gs.record() }
+    if !o.tape.is_empty() && o.tape_from == 0 { m.gs.record() }
     let begun = std.perf.now_ns()
     let fields: u64 = 0
     let rows: Vec<SpentRow> = []
@@ -224,6 +225,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
             }
             m.run(4920038)
             fields += 1
+            if !o.tape.is_empty() && fields == o.tape_from { m.gs.record() }
             if show.on { m.show(mut show) }
             if m.spent.on { rows.push(m.spent_row(fields)) }
             for (at, buttons) in o.presses { if at == fields { m.pad_input(0, ~buttons.to_u16(), [0x80; 4]) } }

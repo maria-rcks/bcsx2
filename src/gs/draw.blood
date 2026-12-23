@@ -368,7 +368,8 @@ fn GsPort.soften(mut g: GsPort, s: Shape, p: (i32, i32), q: (i32, i32), r: (i32,
 /// One pixel, if it is inside the window and in a strip of this worker.
 @inline fn GsPort.dot(mut g: GsPort, s: Shape, x: i32, y: i32) needs { std.Unsafe } {
     if g.hands > 1 && y >= 0 && (y >> 4).to_u32() % g.hands != g.me { return }
-    if x >= g.draw.left && x <= g.draw.right && y >= g.draw.top && y <= g.draw.bottom { g.row(s, y, x, x) }
+    if x < g.draw.left || x > g.draw.right || y < g.draw.top || y > g.draw.bottom { return }
+    if g.listing { g.dots.push((x, y, s.cover)) } else { g.row(s, y, x, x) }
 }
 
 /// The first pixel right of the edge from `p` down to `q`, or on it, in the row at `y` sixteenths.

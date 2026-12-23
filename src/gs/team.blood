@@ -41,7 +41,10 @@ const SPOOL: u64 = ORDERS + 384 * 8192
 const SPOOL_SIZE: u64 = 0x1000000
 const SPOOL_MOST: u64 = 0x400000
 const UPLOADS_KEPT: u32 = 64
-const TEAM_SIZE: u64 = SPOOL + SPOOL_SIZE
+/// The data of the last small uploads.
+const SMALLS: u64 = SPOOL + SPOOL_SIZE
+const SMALL: u64 = 0x1000
+const TEAM_SIZE: u64 = SMALLS + 32 * 0x1000
 /// Orders that aren't primitives.
 const UPLOAD: u32 = 5
 const MEET: u32 = 6
@@ -211,12 +214,21 @@ pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
     g.team = 0
 }
 
+/// Whether a primitive that is wider than the buffer stays inside of the pages that its state uses.
+/// The card then draws it again for each time that it wraps around.
+@overflow(wrap)
+fn GsPort.wraps_well(g: GsPort, j: Order) -> bool {
+    let d = g.draw
+    if !g.fast || ((d.z_write || d.z_test != 1) && d.zb.high != d.fb.high) { return false }
+    let turns = d.right.to_u32() / (d.bw * 64)
+    turns <= 3 && j.last + 1 + (turns << d.fb.high).to_i32() <= d.bottom
+}
+
 /// Puts a primitive on the ring. Without a team, or when `fits` says that its pixels may not be drawn
 /// out of order, it is drawn right away.
 @overflow(wrap)
 fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } {
-    // The card draws triangles and rectangles.
-    let fits = fits && (!g.card || (j.kind < 3 && !j.edges))
+    let fits = fits || (g.card && g.wraps_well(j))
     if g.team == 0 || !fits {
         g.catch_up()
         g.batched = fits
@@ -302,6 +314,8 @@ pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
     if g.any_busy {
         g.busy = [0; 512]
         g.any_busy = false
+        g.upload_small = 0
+        g.drawn_at = [0; 512]
     }
 }
 /// From here on, everything before is finished before anything after begins.
@@ -365,6 +379,11 @@ fn GsPort.send_upload(mut g: GsPort, from: u64, size: u64) -> bool needs { std.U
     let p = t.pages()
     for i in p.0..p.1 { g.busy[(i & 511).to_u64()] |= 1 }
     g.any_busy = true
+    // Every upload is remembered, but only the data of small ones.
+    let i = (g.upload_small & 31).to_u64()
+    g.small[i] = Sent { psm: t.l.psm, base: t.base, end: p.1 * 32, w: t.w, h: t.h, whole: first == 0 && n == left && t.x == 0 && t.y == 0 && size <= SMALL, order: g.sent }
+    if size <= SMALL { let _ = Host.copy(g.team + SMALLS + i * SMALL, from, size) }
+    g.upload_small += 1
     let now = first + n
     g.move_.at_x = (now % t.w.to_u64()).to_u32()
     g.move_.at_y = (now / t.w.to_u64()).to_u32()
@@ -376,6 +395,29 @@ pub fn GsPort.pixels(g: GsPort) -> u64 needs { std.Unsafe } {
     let n = g.count.pixels
     if g.team != 0 { for k in 0u32..g.staff { n += peek64(g.team + DONE + k.to_u64() * 128 + 8) } }
     n
+}
+
+/// An upload on the ring: its format, the blocks it may reach, its size, whether its data is here.
+@derive(Copy) pub struct Sent { psm: u32 = 0, base: u32 = 0, end: u32 = 0, w: u32 = 0, h: u32 = 0, whole: bool = false, order: u32 = 0 }
+
+/// Where the data is that will be in block `base` as `w` by `h` pixels of format `psm`, and its width,
+/// when the last thing on the ring that writes there is a small upload. 0 otherwise.
+@overflow(wrap)
+fn GsPort.on_its_way(g: GsPort, psm: u32, base: u32, w: u32, h: u32) -> (u64, u32) {
+    let k: u32 = 0
+    while k < 32 && k < g.upload_small {
+        k += 1
+        let i = ((g.upload_small - k) & 31).to_u64()
+        let s = g.small[i]
+        // Palettes of 256 colors take up to 4 blocks.
+        if s.base >= base + 4 || s.end <= base { continue }
+        let page = ((base >> 5) & 511).to_u64()
+        let after = ((base + 3) >> 5) & 511
+        let late = (g.drawn_at[page] != 0 && (g.drawn_at[page] - s.order).to_i32() > 0) || (g.drawn_at[after.to_u64()] != 0 && (g.drawn_at[after.to_u64()] - s.order).to_i32() > 0)
+        if late || !s.whole || s.psm != psm || s.base != base || s.w < w || s.h < h { return (0, 0) }
+        return (g.team + SMALLS + i * SMALL, s.w)
+    }
+    (0, 0)
 }
 
 /// Whether anything on the ring writes to pages `p`, or, with `change`, reads them.
@@ -413,10 +455,12 @@ fn GsPort.claim(mut g: GsPort) needs { std.Unsafe, Host } {
     g.any_busy = true
     for i in f.0..f.1 {
         g.owner[(i & 511).to_u64()] = f_name
+        g.drawn_at[(i & 511).to_u64()] = g.sent + 1
         g.busy[(i & 511).to_u64()] |= 1
     }
     for i in z.0..z.1 {
         g.owner[(i & 511).to_u64()] = z_name
+        g.drawn_at[(i & 511).to_u64()] = g.sent + 1
         g.busy[(i & 511).to_u64()] |= 1
     }
     for k in 0u32..sizes {
