@@ -436,8 +436,12 @@ fn Asm.vu_larger(mut a: Asm, larger: bool) {
 }
 
 /// The routine for lost carries: v0 and v1 are the factors and v2 their product cut off, which comes
-/// back one lower where the console loses a carry that shows. The state is in t1. All else is kept,
-/// except for registers 3 to 5.
+/// back one lower where the console loses a carry that shows. Register 3 has all ones where that is
+/// possible. The state is in t1. All else is kept, except for registers 3 to 5 and t0.
+///
+/// A first factor without its low 16 bits, such as 0, 1.0 and 0.5, has rows of only zeros or only ones,
+/// and loses a carry whenever a digit is negative: when the second one has a bit at an odd place there.
+/// Matrices are full of those, so they have a way of their own.
 @overflow(wrap)
 pub fn Asm.vu_carry_routine(mut a: Asm) {
     let state = a.plan.t1
@@ -446,6 +450,18 @@ pub fn Asm.vu_carry_routine(mut a: Asm) {
         r[i.to_u64()] = i + if a.arm { 16 } else { 6 }
         a.q_put_at(r[i.to_u64()], state, VU_SPARE + i * 16)
     }
+    a.vu_with(.And, 4, 0, state, VU_LOW)
+    a.q_zero(5)
+    a.q(.Greater, 2, 4, 4, 5)
+    a.q(.And, 2, 4, 4, 3)
+    let usual = a.vu_test(true, 4, 15)
+    a.vu_from(4, 0xaaaa)
+    a.q(.And, 2, r[2], 1, 4)
+    a.q(.Greater, 2, r[2], r[2], 5)
+    a.q_shift(.Right, 2, r[2], r[2], 31)
+    let quick = a.jump()
+    let tree = a.here()
+    a.aim(usual, tree)
     // Only the low 16 bits of everything count, so each word holds two rows. Row i is the first factor
     // times digit i, moved up by 2i. Digit i, moved like that, is the bits 2i and 2i - 1 of the second
     // factor less bit 2i + 1, each in its place. A negative row is one less, and the ones for it are
@@ -505,6 +521,8 @@ pub fn Asm.vu_carry_routine(mut a: Asm) {
     a.vu_with(.And, s4, s4, state, VU_LOW)
     a.q(.Add, 2, r[2], r[0], s4)
     a.q_shift(.Right, 2, r[2], r[2], 16)
+    let shows = a.here()
+    a.aim(quick, shows)
     // It shows when all bits below the result are zero down to bit 16: 16 to 22, and 23 as well
     // when the product has 48 bits. Then the exponents of the factors add up to 126 more.
     let ma = r[3]
