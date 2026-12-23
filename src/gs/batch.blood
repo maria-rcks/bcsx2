@@ -90,13 +90,17 @@ fn GsPort.fill_tables(g: GsPort) needs { std.Unsafe } {
     let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
     (base >> 5, ((base + 31) >> 5) + ((last >> l.high) + 1) * (if across == 0 { 1 } else { across }))
 }
+/// The same for the first `w` columns only, which may be more or fewer than the buffer has.
+@inline @overflow(wrap) fn Layout.pages_of(l: Layout, base: u32, bw: u32, w: u32, last: u32) -> (u32, u32) {
+    let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
+    (base >> 5, ((base + 31) >> 5) + (last >> l.high) * across + ((w - 1) >> l.wide) + 1)
+}
 /// The blocks that the first `w` by `h` pixels of a buffer may reach. Fairly exact inside a page, and
 /// otherwise all of the pages'.
 @overflow(wrap) fn Layout.blocks(l: Layout, base: u32, bw: u32, w: u32, h: u32) -> (u32, u32) {
     if w == 0 || h == 0 { return (base, base) }
     if w > 1u32 << l.wide || h > 1u32 << l.high || l.flip != 0 {
-        let p = l.pages(base, bw, h - 1)
-        return (base, (p.1 + (w >> l.wide)) * 32)
+        return (base, l.pages_of(base, bw, w, h - 1).1 * 32)
     }
     // Inside a page, no block of a rectangle has a higher number than its last, if its sides are powers
     // of two.
@@ -159,8 +163,7 @@ fn Texture.pages(t: Texture, k: u32) -> (u32, u32) {
     let rows = if t.wrap_v >= 2 { 1023u32 } else { (1u32 << t.th) - 1 }
     // A texture wider than its buffer goes on in the next pages.
     let columns = if t.wrap_u >= 2 { 1024u32 } else { 1u32 << t.tw }
-    let q = t.l.pages(t.base[i], t.bw[i], rows)
-    (q.0, q.1 + (columns >> t.l.wide))
+    t.l.pages_of(t.base[i], t.bw[i], columns, rows)
 }
 /// The blocks of size `k`.
 fn Texture.blocks(t: Texture, k: u32) -> (u32, u32) {
@@ -759,10 +762,20 @@ fn Draw.store_depth(d: Draw, vram: u64, at: u64, end: u64, mask: u64) needs { st
     uput(to, (uget(to) & ~(us(0xffff) << shift)) | (x << shift))
 }
 
+/// Whether all pixels of a rectangle pass the test of their alpha: without a test, or when all have
+/// the same alpha and that one passes. Many programs clear the screen without turning the test off.
+@overflow(wrap)
+fn Draw.passes(d: Draw, s: Shape) -> bool {
+    if d.alpha_test == 1 { return true }
+    if (d.mode & TEXTURED) != 0 || s.a.dx != 0 || s.a.dy != 0 { return false }
+    let a = ((s.a.at >> 24) & 255).to_u32()
+    let r = d.alpha_ref
+    match d.alpha_test { 0 => false, 2 => a < r, 3 => a <= r, 4 => a == r, 5 => a >= r, 6 => a > r, _ => a != r }
+}
 /// Whether a rectangle replaces every pixel, whatever was there before.
-fn Draw.replaces(d: Draw) -> bool {
+fn Draw.replaces(d: Draw, s: Shape) -> bool {
     let has: u32 = match d.fb.bits { 32 => 0xffffffff, 24 => 0xffffff, _ => 0x80f8f8f8 }
-    if d.alpha_test != 1 || d.z_test != 1 || d.skip >= 2 || (d.keep & has) != 0 || (d.there != 0 && d.fb.bits != 24) { return false }
+    if !d.passes(s) || d.z_test != 1 || d.skip >= 2 || (d.keep & has) != 0 || (d.there != 0 && d.fb.bits != 24) { return false }
     // Blending may read what is there: as A, B or D, or its alpha as C.
     (d.mode & BLENDED) == 0 || (d.a != 1 && d.b != 1 && d.c != 1 && d.d != 1 && !d.only_high)
 }
@@ -772,7 +785,7 @@ fn Draw.replaces(d: Draw) -> bool {
 fn Draw.plain(d: Draw, s: Shape) -> Option<u32> {
     // The bits of a color that the format has.
     let has: u32 = match d.fb.bits { 32 => 0xffffffff, 24 => 0xffffff, _ => 0x80f8f8f8 }
-    if (d.mode & (TEXTURED | FOGGED)) != 0 || d.alpha_test != 1 || d.z_test != 1 || d.dither || d.skip >= 2 || (d.keep & has) != 0 { return .None }
+    if (d.mode & (TEXTURED | FOGGED)) != 0 || !d.passes(s) || d.z_test != 1 || d.dither || d.skip >= 2 || (d.keep & has) != 0 { return .None }
     if d.there != 0 && d.fb.bits != 24 { return .None }
     let a = ((s.a.at >> 24) & 255).to_u32()
     // Blending the new color fully over the old one is the same as none.

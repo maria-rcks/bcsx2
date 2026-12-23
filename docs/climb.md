@@ -19,6 +19,9 @@ On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217
 | Rectangles that take nothing but writing are written block by block | with the row above, the drawing of that game's 90 seconds takes 3.0 s instead of 11.2 with 3 workers |
 | Convert the finished picture line by line, with a way of its own for a single visible circuit | 3.65 to 0.6 ms per picture |
 | Where the scissor ends lower than the picture, claim only the rows that lie apart from the texture and the depths (`settle_fast`) | Freedoom lets the scissor end one row too late and keeps its texture right behind the picture. The main thread waited and drew alone for every picture. A tape of 61 fields: 17 waits to 1, and 215 to 68 ms on one shared virtual core |
+| Claim only the pages that a texture or an upload really reaches (`pages_of`), without one more on the right | doomgl keeps a texture in the last two pages of memory, which counted as going around the end. Each of its triangles waited and was drawn alone. 21 fields: 11 waits to 1, and 69 to 19 ms with 3 workers on shared virtual cores. On the card the tape is a single pass |
+| A rectangle of one color has a single answer to the test of its alpha, so decide it once (`Draw.passes`). libdraw and ps2gl clear the screen with a test that every pixel passes | one shared virtual core: cube 55 to 35 ms, textured cube 59 to 41, teapot 185 to 155 |
+| On the card: join strips of one color into one rectangle, since gsKit clears the screen in strips, and clear the tiles when a pass begins with a rectangle over all of it | pixels shaded, in millions: SuperTux 169.7 to 32.1, `font` 17.5 to 0, Freedoom 22.9 to 18.4. With the row above, cube 23.5 to 0.07 and teapot 16.3 to 6.5. Time on an M2 not measured yet |
 
 On an Apple M2, 3 workers are the best number: a fourth gets a slow core, and everybody waits for it.
 
@@ -63,6 +66,8 @@ What each change is worth, measured by leaving it out:
 - Reading a texture before or after the test of the depth makes no difference.
 
 A pipeline takes 17 to 22 ms to build the first time. So a thread of its own does that, and the general shader draws until it is ready (`src/gs/pipelines.blood`).
+
+With that thread, and with the narrower claims above, again on the M2 (3 workers / card): cube 17.0 / 6.1, dungeon 301.5 / 96.8, Freedoom 14.2 / 8.1, basic 23.5 / 6.8, `clut` 47.3 / 16.6, `fb` 39.7 / 9.7, `font` 0.8 / 5.4, logo 25.0 / 7.4, small plain sprites 22.1 / 6.8, SuperTux 58.7 / 23.8, teapot 35.4 / 19.5, textured cube 16.7 / 3.8, tricked_out 33.1 / 6.6. 55 seconds of Freedoom take 1,925 ms instead of 3,354 with the cores, and no picture is late with either. A second run builds no pipeline and has all of them from the folder within 2 ms.
 
 `tests/graphics/random_tape.py` makes the random tapes. With `--races` they draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits that the first version had, all of them came out wrong. The other tapes had not noticed that.
 
