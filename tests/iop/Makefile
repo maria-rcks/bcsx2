@@ -5,7 +5,7 @@ LINK = -nostdlib -r -T$(PS2SDK)/iop/startup/linkfile -Wl,-e,_start
 EE = mips64r5900el-ps2-elf-gcc -D_EE -O2 -G0 -Wall -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include -I. -L$(PS2SDK)/ee/lib -T$(PS2SDK)/ee/startup/linkfile -Wl,-zmax-page-size=128
 P = out/parts
 PARTS = part1 part2 part3 other
-all: out/loader.irx out/loader-newer.irx out/exceptions.irx out/slots.elf out/slots-mixed.elf out/slots-ps2sdk.elf out/sound.elf out/sound-ps2sdk.elf out/disc-two-layers.iso
+all: out/loader.irx out/loader-newer.irx out/exceptions.irx out/slots.elf out/slots-mixed.elf out/slots-ps2sdk.elf out/slots-early.elf out/slots-early-mixed.elf out/slots-early-ps2sdk.elf out/sound.elf out/sound-ps2sdk.elf out/disc-two-layers.iso out/models/many-voices.elf out/models/many-voices-ps2sdk.elf out/models/effects.elf
 .SECONDARY:
 
 # The first 16 bytes of a module stay empty, because srxfixup takes a function at address 0 for one of another module.
@@ -40,20 +40,43 @@ out/exceptions.irx: $(P)/exceptions.irx
 ROM = "rom0:XSIO2MAN", "rom0:XMTAPMAN", "rom0:XPADMAN", "rom0:XMCMAN", "rom0:XMCSERV"
 MIXED = "rom0:XSIO2MAN", "host:parts/freemtap.irx", "host:parts/freepad.irx", "host:parts/mcman.irx", "host:parts/mcserv.irx"
 OWN = "host:parts/freesio2.irx", "host:parts/freemtap.irx", "host:parts/freepad.irx", "host:parts/mcman.irx", "host:parts/mcserv.irx"
-SDK = freesio2 freemtap freepad mcman mcserv freesd
+SDK = freesio2 freemtap freepad mcman mcserv freesd sio2man-old padman-old mcman-old mcserv-old
 $(SDK:%=$(P)/%.irx): $(P)/start.o
 	cp $(PS2SDK)/iop/irx/$(@F) $@
+EARLY_ROM = "rom0:SIO2MAN", "rom0:PADMAN", "rom0:MCMAN", "rom0:MCSERV"
+EARLY_MIXED = "rom0:SIO2MAN", "host:parts/padman-old.irx", "host:parts/mcman-old.irx", "host:parts/mcserv-old.irx"
+EARLY_OWN = "host:parts/sio2man-old.irx", "host:parts/padman-old.irx", "host:parts/mcman-old.irx", "host:parts/mcserv-old.irx"
 SLOTS = $(EE) $< -o $@ -lmtap -lpadx -lmc
+EARLY = $(EE) $< -o $@ -lpad -lmc -DEARLY
 out/slots.elf: slots.c say.h $(P)/serial.irx
 	$(SLOTS) -DSERIAL -DDRIVERS='$(ROM)'
 out/slots-mixed.elf: slots.c say.h $(SDK:%=$(P)/%.irx)
 	$(SLOTS) -DDRIVERS='$(MIXED)'
 out/slots-ps2sdk.elf: slots.c say.h $(SDK:%=$(P)/%.irx)
 	$(SLOTS) -DDRIVERS='$(OWN)'
+out/slots-early.elf: slots.c say.h
+	$(EARLY) -DDRIVERS='$(EARLY_ROM)'
+out/slots-early-mixed.elf: slots.c say.h $(SDK:%=$(P)/%.irx)
+	$(EARLY) -DDRIVERS='$(EARLY_MIXED)'
+out/slots-early-ps2sdk.elf: slots.c say.h $(SDK:%=$(P)/%.irx)
+	$(EARLY) -DDRIVERS='$(EARLY_OWN)'
 out/sound.elf: start.c say.h $(P)/sound.irx
 	$(EE) $< -o $@ -DMODULES='"rom0:LIBSD", "host:parts/sound.irx"'
 out/sound-ps2sdk.elf: start.c say.h $(P)/sound.irx $(P)/freesd.irx
 	$(EE) $< -o $@ -DMODULES='"host:parts/freesd.irx", "host:parts/sound.irx"'
+# These play, and a model works out how that has to sound: see sound-models.sh.
+$(P)/sample.h: sample.py sound_model.py $(P)/start.o
+	cd ../.. && python3 tests/iop/sample.py tests/iop/$(P)/sample.bin tests/iop/$(P)/sample.h
+$(P)/many-voices.whole $(P)/effects.whole: $(P)/sample.h
+out/models/%.irx: $(P)/%.irx
+	mkdir -p out/models
+	cp $< $@
+out/models/many-voices.elf: start.c say.h out/models/many-voices.irx
+	$(EE) $< -o $@ -DMODULES='"rom0:LIBSD", "host:many-voices.irx"'
+out/models/many-voices-ps2sdk.elf: start.c say.h out/models/many-voices.irx out/models/freesd.irx
+	$(EE) $< -o $@ -DMODULES='"host:freesd.irx", "host:many-voices.irx"'
+out/models/effects.elf: start.c say.h out/models/effects.irx
+	$(EE) $< -o $@ -DMODULES='"rom0:LIBSD", "host:effects.irx"'
 $(P)/disc/MAIN.ELF: disc-ee.c say.h
 	mkdir -p $(P)/disc
 	$(EE) $< -o $@ -lcdvd

@@ -19,12 +19,14 @@ pub struct PadLibrary {
     /// Table of connected ports, for the later driver.
     table: u32 = 0
     lock: u32 = 0
+    /// Threads of early drivers that have the lock or wait for it. For them the transfer gives it back, later drivers do it with a call.
+    early: Vec<u32>
     /// Whether the multitap's servers are there.
     taps: bool = false
     /// What a multitap's driver has put into the serial port's library: change the slot, two for the number of slots, look again.
     tap: [u32; 4] = [0; 4]
 }
-pub fn PadLibrary.new() -> PadLibrary { PadLibrary {} }
+pub fn PadLibrary.new() -> PadLibrary { PadLibrary { early: [] } }
 
 fn Machine.pads_start(mut m: Machine, new: bool) needs { std.Unsafe, Host } {
     if m.iop.k.services.pads.on { return }
@@ -221,6 +223,14 @@ fn Machine.serve_taps(mut m: Machine, what: u32, b: u32) needs { std.Unsafe } {
 
 // ---- The library of the serial port
 
+/// Whether this thread began as an early driver does. It is asked once for each time.
+fn IopKernel.serial_early(mut k: IopKernel) -> bool {
+    let id = k.threads[k.current].id
+    let was = k.services.pads.early.len()
+    k.services.pads.early.retain({ x => x != id })
+    k.services.pads.early.len() != was
+}
+
 @overflow(wrap)
 fn Machine.lib_sio2man(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     let c = m.iop.cpu
@@ -232,9 +242,13 @@ fn Machine.lib_sio2man(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         // One user at a time.
         23 | 24 | 46 | 47 | 48 => {
             m.iop_ret(0)
+            // A driver of the first kind only knows 23 to 25.
+            let _ = m.iop.k.serial_early()
+            if n < 26 { m.iop.k.services.pads.early.push(m.iop.k.threads[m.iop.k.current].id) }
             m.sema_take(lock)
         }
         26 | 50 => {
+            let _ = m.iop.k.serial_early()
             let _ = m.sema_signal(lock)
             m.iop_ret(0)
             m.schedule_iop()
@@ -262,6 +276,7 @@ fn Machine.lib_sio2man(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             m.iop_set_word(a0 + 104, 0)
             m.iop.sio.step = 0
             m.iop_ret(1)
+            if m.iop.k.serial_early() { let _ = m.sema_signal(lock) }
             m.iop_pause(time, Frame { after: .Answer })
         }
         4 | 27 => m.sio2_write(0x268, a0)
@@ -283,6 +298,8 @@ fn Machine.lib_sio2man(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         // A multitap's driver brings four functions of its own, and the drivers of controllers and cards call them.
         51 | 52 | 53 | 54 => m.iop.k.services.pads.tap[(n - 51).to_u64()] = a0
         55 | 56 | 57 | 58 => {
+            // Only later drivers ask this, and some of them begin with 23 or 24.
+            if n == 55 { let _ = m.iop.k.serial_early() }
             let own = m.iop.k.services.pads.tap[(n - 55).to_u64()]
             if own != 0 { return m.iop_run(own, [a0, a1, 0, 0], Frame { after: .Answer }) }
             // Without one, every port has one slot, and changing to any other fails. -1 leaves a port as it is.
