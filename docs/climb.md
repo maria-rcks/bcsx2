@@ -36,5 +36,6 @@ No opponent has been measured yet. On an Apple M2 the first machine code did 160
 | Interpreter | 34 | 11% |
 | First machine code, registers in memory | 204 | 69% |
 | Divide on the host and go back from the last digit, instead of working out 25 digits forward | 320 | 108% |
+| Hold vector registers across a block, keep an instruction's result as its flags until something reads them, find limits and underflows with one comparison, cut for the adder by adding and taking away a power of two | 388 | 132% |
 
 The samples themselves hardly load the units. For 2 s of console time they take, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters.
