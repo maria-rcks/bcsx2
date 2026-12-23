@@ -90,12 +90,12 @@ typedef enum : NSUInteger { NSTerminateCancel = 0 } NSApplicationTerminateReply;
 @interface NSView : NSResponder @property (readonly) NSWindow *window; @property (readonly) NSRect bounds; @property NSRect frame; @property BOOL wantsLayer;
 - (instancetype)initWithFrame:(NSRect)r; - (void)setFrameSize:(NSSize)s; - (void)viewDidChangeBackingProperties; - (CALayer *)makeBackingLayer; - (void)keyDown:(NSEvent *)e; - (void)keyUp:(NSEvent *)e; @end
 @protocol NSWindowDelegate <NSObject> @end
-@interface NSWindow : NSResponder @property (readonly) CGFloat backingScaleFactor; @property BOOL releasedWhenClosed; @property NSString *title; @property NSView *contentView; @property (weak) id<NSWindowDelegate> delegate; @property NSWindowCollectionBehavior collectionBehavior; @property NSColor *backgroundColor;
+@interface NSWindow : NSResponder @property (readonly) CGFloat backingScaleFactor; @property BOOL releasedWhenClosed; @property (getter=isMiniaturized, readonly) BOOL miniaturized; @property NSString *title; @property NSView *contentView; @property (weak) id<NSWindowDelegate> delegate; @property NSWindowCollectionBehavior collectionBehavior; @property NSColor *backgroundColor;
 - (instancetype)initWithContentRect:(NSRect)r styleMask:(NSWindowStyleMask)m backing:(NSBackingStoreType)b defer:(BOOL)d; - (void)center; - (void)orderBack:(id)s; - (void)orderOut:(id)s; - (void)makeKeyAndOrderFront:(id)s; - (BOOL)makeFirstResponder:(NSResponder *)r; - (void)toggleFullScreen:(id)s; @end
 @interface NSMenuItem : NSObject @property (class, readonly) NSMenuItem *separatorItem; @property (readonly) SEL action; @property NSString *title; @property NSControlStateValue state; @property (weak) id target; @property NSInteger tag; @property NSMenu *submenu; @end
 @interface NSMenu : NSObject - (instancetype)initWithTitle:(NSString *)t; - (NSMenuItem *)addItemWithTitle:(NSString *)t action:(SEL)a keyEquivalent:(NSString *)k; - (void)addItem:(NSMenuItem *)i; @end
 @protocol NSApplicationDelegate <NSObject> @end
-@interface NSApplication : NSResponder + (NSApplication *)sharedApplication; @property NSMenu *mainMenu; @property (weak) id<NSApplicationDelegate> delegate;
+@interface NSApplication : NSResponder + (NSApplication *)sharedApplication; @property (getter=isHidden, readonly) BOOL hidden; @property NSMenu *mainMenu; @property (weak) id<NSApplicationDelegate> delegate;
 - (void)stop:(id)s; - (void)run; - (void)terminate:(id)s; - (void)postEvent:(NSEvent *)e atStart:(BOOL)b; - (void)activateIgnoringOtherApps:(BOOL)b; - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)p; @end
 extern NSApplication *NSApp;
 @interface UTType : NSObject + (UTType *)typeWithFilenameExtension:(NSString *)x; @end

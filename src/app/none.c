@@ -42,5 +42,6 @@ uint64_t bcsx2_app_missed(void) { return 0; }
 uint64_t bcsx2_app_left_out(uint64_t i) { (void)i; return 0; }
 int32_t bcsx2_app_up(void) { return 1; }
 uint64_t bcsx2_app_buttons(void) { return (uint64_t)0x80808080 << 32; }
+int32_t bcsx2_app_away(void) { return 0; }
 int32_t bcsx2_app_punctual(uint64_t period_ns) { (void)period_ns; return 0; }
 void bcsx2_app_sleep(uint64_t ns) { struct timespec t = { (time_t)(ns / 1000000000u), (long)(ns % 1000000000u) }; nanosleep(&t, 0); }
