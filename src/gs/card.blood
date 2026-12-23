@@ -7,7 +7,7 @@
 /// is done. It draws primitives that read what they write.
 namespace bcsx2
 
-const PRIM: u64 = 280
+const PRIM: u64 = 296
 const PRIMS: u32 = 32768
 const STATE_SIZE: u64 = 1372
 /// A soft edge: from `p` to `q`, with the triangle on the side of `r`.
@@ -18,7 +18,7 @@ const PASSES: u32 = 1024
 /// Numbers for the card lie in one of three arenas, so that one can be filled while others are drawn.
 pub const ARENAS: u32 = 3
 const ARENA: u64 = 0x1800000
-const STATES_AT: u64 = 0x900000
+const STATES_AT: u64 = 0x940000
 const PASSES_AT: u64 = 0xc00000
 /// Data of uploads.
 const DATA_AT: u64 = 0x1000000
@@ -26,6 +26,8 @@ const DATA_SIZE: u64 = 0x800000
 const WHERE_AT: u64 = ARENA * 3
 /// Behind the tables for places: whether to note times, a few words for Metal, and what each pass cost.
 const NOTING_AT: u64 = WHERE_AT + 0x1400
+/// How many pixels stand for one of the console's in each direction (docs/resolution.md).
+const SCALE_AT: u64 = WHERE_AT + 0x1404
 const WORDS_AT: u64 = WHERE_AT + 0x1440
 const NOTED_AT: u64 = WHERE_AT + 0x1480
 const RUNS_AT: u64 = WHERE_AT + 0x1800
@@ -34,10 +36,12 @@ const NOTE: u64 = 64
 const NOTES: u32 = 768
 /// Three finished pictures, for the window.
 const PAGES_AT: u64 = ARENA * 3 + 0x40000
-const PAGE: u64 = 0x900000
+const PAGE: u64 = 0xc00000
 pub const CARD_MEMORY: u64 = PAGES_AT + PAGE * 3
 /// An order that isn't a primitive: a picture for the screen.
 const SHOW: u32 = 7
+/// Another: the processor changed some pages, which all planes have to get.
+const SPREAD: u32 = 8
 
 // In the team's memory: a wish to have everything drawn, its answer, and whether there is a card.
 const WISH: u64 = 512
@@ -137,6 +141,42 @@ pub fn GsPort.hire_card(mut g: GsPort, team: u64, memory: u64) needs { std.Unsaf
     g.hire(team, 1)
     g.pages = memory + PAGES_AT
     g.card = g.team != 0
+    g.scale = if g.card { peek32(memory + SCALE_AT) } else { 1 }
+    // The other planes know nothing yet.
+    if g.scale > 1 { g.touch((0, 512)) }
+}
+/// Before the card is opened: how many pixels stand for one of the console's in each direction, 1 to 3.
+pub fn card_scale(memory: u64, scale: u32) needs { std.Unsafe } { poke32(memory + SCALE_AT, scale) }
+/// Notes that the processor changed these pages.
+fn GsPort.touch(mut g: GsPort, p: (u32, u32)) {
+    if g.scale < 2 || !g.card { return }
+    let last = if p.1 > p.0 + 512 { p.0 + 512 } else { p.1 }
+    for i in p.0..last { g.touched[(i & 511).to_u64()] = true }
+    g.any_touched = true
+}
+/// Asks the card to copy the changed pages into the other planes, before anything that may need them.
+@overflow(wrap)
+fn GsPort.spread(mut g: GsPort) needs { std.Unsafe, Host } {
+    if !g.any_touched { return }
+    g.any_touched = false
+    let i: u64 = 0
+    while i < 512 {
+        let from = i
+        while i < 512 && g.touched[i] {
+            g.touched[i] = false
+            i += 1
+        }
+        if i > from {
+            g.room()
+            let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+            poke32(at, SPREAD)
+            poke32(at + 16, from.to_u32())
+            poke32(at + 20, (i - from).to_u32())
+            g.sent += 1
+        }
+        i += 1
+    }
+    g.any_busy = true
 }
 /// Waits until the card has written everything back.
 fn GsPort.wait_for_card(mut g: GsPort) needs { std.Unsafe, Host } {
@@ -211,16 +251,27 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
                 let w = peek32(at + 24)
                 let h = peek32(at + 28)
-                let row = row_of(w)
+                let row = row_of(w * card.scale)
                 let _ = Host.copy(memory + what, at + 64, PASS)
                 let page = PAGES_AT + peek32(at + 16).to_u64() * PAGE
-                card.picture(what, page, WHERE_AT, w.to_u64() * h.to_u64())
+                let n = card.scale
+                card.picture(what, page, WHERE_AT, w.to_u64() * h.to_u64() * (n * n).to_u64())
                 c.passes += 1
-                if peek32(at + 20) != 0 { card.show_after(memory + page, w, h, row) }
+                if peek32(at + 20) != 0 { card.show_after(memory + page, w * n, h * n, row) }
                 card.commit(c.arena)
                 c.new_ones = 0
                 card.wait_for_picture()
                 card.pictured = card.count.commits
+            } else if peek32(at) == SPREAD {
+                c.end_pass(mut card, memory)
+                if c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
+                let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
+                let words = peek32(at + 20) * 2048
+                let p = Pen { at: memory + what }
+                for x in [peek32(at + 16) * 2048, words, 0, 0] { p.u(x) }
+                card.spread(what, words.to_u64())
+                c.passes += 1
+                c.again = true
             } else if peek32(at) < UPLOAD {
                 let j = std.ffi.Ptr.from_raw<Order>(at + 16).read()
                 let again = team + STATES + peek32(team + CARD + 8).to_u64() * STATE + 1024
@@ -348,7 +399,9 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
     // Triangles with soft edges take turns with these, so one pipeline draws both. A joined rectangle
     // is counted already, unless it made everything before it needless.
     if !again || c.runs.len() == 0 { c.count_run(if flat.there { 1 } else if j.kind == 1 && (d.mode & EDGES) == 0 { 2 } else { 0 }) }
-    write_prim(arena + c.prims.to_u64() * PRIM, j, c.states - 1, cover, turn)
+    let at = arena + c.prims.to_u64() * PRIM
+    write_prim(at, j, c.states - 1, cover, turn)
+    if card.scale > 1 { fine_rules(at, d, j, cover) }
     c.prims += 1
 }
 /// Adds the soft edge from `p` to `q` of a triangle that lies on the side of `r`.
@@ -485,7 +538,7 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
     write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1, from.2)
     c.states += 1
     c.again = false
-    c.key = key_of(d, from)
+    c.key = key_of(d, from) | ((card.scale - 1).to_u64() << 60)
 }
 /// Whether primitives with state `d` can go into the open pass: they draw into the same picture and
 /// don't read what was drawn in it.
@@ -596,7 +649,7 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
     write_layout(memory + at + 32, c.draw.zb)
     let w = c.draw.bw * 64
     let i: u64 = 64
-    for x in [c.draw.fb_base, c.draw.bw, c.draw.z_base, if c.deep { 1 } else { 0 }, w, c.height] {
+    for x in [c.draw.fb_base, c.draw.bw, c.draw.z_base, if c.deep { 1 } else { 0 }, w, c.height, card.scale] {
         poke32(memory + at + i, x)
         i += 4
     }
@@ -617,11 +670,12 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
 /// Pixels from one line of a finished picture to the next. The card wants them to begin at certain places.
 fn row_of(w: u32) -> u32 { (w + 63) & ~63u32 }
 /// Whether there is room for this picture.
-fn Screen.fits_page(s: Screen) -> bool { row_of(s.w).to_u64() * s.h.to_u64() * 4 <= PAGE }
+fn Screen.fits_page(s: Screen, scale: u32) -> bool { row_of(s.w * scale).to_u64() * (s.h * scale).to_u64() * 4 <= PAGE }
 
 /// Asks the card for picture `s` in page `page`, and lets the window show it if `now`.
 @overflow(wrap)
 fn GsPort.order_picture(mut g: GsPort, s: Screen, page: u32, now: bool) needs { std.Unsafe, Host } {
+    g.spread()
     g.room()
     let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
     poke32(at, SHOW)
@@ -643,19 +697,21 @@ fn GsPort.order_picture(mut g: GsPort, s: Screen, page: u32, now: bool) needs { 
     p.u(s.back)
     p.b(s.fixed)
     p.u(s.weight)
-    p.u(row_of(s.w))
+    p.u(row_of(s.w * g.scale))
     p.u(0)
     g.sent += 1
 }
 fn GsPort.picture_by_card(mut g: GsPort, s: Screen) -> Picture needs { std.Unsafe, Host } {
     g.order_picture(s, 0, false)
     g.catch_up()
-    let wide = s.w.to_u64() * 4
-    let rgba: Vec<u8> = Vec.filled(wide * s.h.to_u64(), 0u8)
-    for y in 0u64..s.h.to_u64() {
-        let _ = Host.copy_out(mut rgba.items.slice_mut(y * wide, (y + 1) * wide), g.pages + y * row_of(s.w).to_u64() * 4, wide)
+    let w = s.w * g.scale
+    let h = s.h * g.scale
+    let wide = w.to_u64() * 4
+    let rgba: Vec<u8> = Vec.filled(wide * h.to_u64(), 0u8)
+    for y in 0u64..h.to_u64() {
+        let _ = Host.copy_out(mut rgba.items.slice_mut(y * wide, (y + 1) * wide), g.pages + y * row_of(w).to_u64() * 4, wide)
     }
-    Picture { w: s.w, h: s.h, rgba: move rgba }
+    Picture { w, h, rgba: move rgba }
 }
 /// Lets the card put what is on the screen now into the window, without waiting. False when it can't.
 @overflow(wrap)
@@ -663,7 +719,7 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
     if !g.card { return false }
     let s = g.screen()
     if s.w == 0 || s.h == 0 { return true }
-    if !s.fits_page() { return false }
+    if !s.fits_page(g.scale) { return false }
     g.page = (g.page + 1) % 3
     g.order_picture(s, g.page, true)
     g.hand_out()
@@ -764,7 +820,64 @@ fn write_prim(at: u64, j: Order, state: u32, cover: u32, turn: u32) needs { std.
     p.u(s.y0.to_bits())
     p.u(cover)
     p.u(turn)
+    p.u(0)
 }
+
+/// For a higher resolution: which of a pixel's parts look where the whole pixel does, and which texels
+/// they may see at most (docs/resolution.md). `at` is where `write_prim` put the primitive.
+///
+/// Text, status bars and copied pictures have a texel for each pixel, and programs begin them in the
+/// middle of a texel as often as at its corner. Half a pixel further is then the next texel already. So
+/// each direction in which a pixel is a texel, exactly or almost, goes by whole pixels.
+@overflow(wrap)
+fn fine_rules(at: u64, d: Draw, j: Order, cover: u32) needs { std.Unsafe } {
+    // Lines, points: as large as on the console.
+    if cover != 0 || (j.kind == 2 && j.p.0 == j.p.1 && j.first == j.last) {
+        poke32(at + 28, peek32(at + 28) | 64)
+        return
+    }
+    let s = j.shape
+    if (d.mode & TEXTURED) == 0 || s.q.dx != 0.0 || s.q.dy != 0.0 || j.kind == EDGE { return }
+    let straight = (d.mode & STRAIGHT) != 0
+    // Texels per pixel, and texels at the corner that everything is measured from.
+    let wide = (1u32 << d.tex.tw).to_f64() / s.q.at.to_f64()
+    let high = (1u32 << d.tex.th).to_f64() / s.q.at.to_f64()
+    let unit = 268435456.0
+    let ux = if straight { s.u.dx.to_f64() / unit } else { s.s.dx.to_f64() * wide }
+    let uy = if straight { s.u.dy.to_f64() / unit } else { s.s.dy.to_f64() * wide }
+    let vx = if straight { s.v.dx.to_f64() / unit } else { s.t.dx.to_f64() * high }
+    let vy = if straight { s.v.dy.to_f64() / unit } else { s.t.dy.to_f64() * high }
+    // The console's own pixels: columns and rows.
+    let left = if j.kind == 2 { j.p.0 } else { up(least(j.p.0, j.q.0, j.r.0)) }
+    let right = if j.kind == 2 { j.p.1 } else { up(greatest(j.p.0, j.q.0, j.r.0)) - 1 }
+    let top = if j.kind == 2 { j.first } else { up(least(j.p.1, j.q.1, j.r.1)) }
+    let bottom = if j.kind == 2 { j.last } else { up(greatest(j.p.1, j.q.1, j.r.1)) - 1 }
+    if left > right || top > bottom { return }
+    let columns = (right - left + 1).to_f64()
+    let rows = (bottom - top + 1).to_f64()
+    // Turned ones are part of a scene. An eighth of a texel over the whole length is nothing.
+    if off(uy, 0.0) * rows > 0.125 || off(vx, 0.0) * columns > 0.125 { return }
+    let how: u32 = 128
+    if as_large(ux, columns, d.tex.near) { how |= 16 }
+    if as_large(vy, rows, d.tex.near) { how |= 32 }
+    poke32(at + 28, peek32(at + 28) | how)
+    let u0 = if straight { s.u.at.to_f64() / unit } else { (s.s.at - s.s.dx * s.x0 - s.s.dy * s.y0).to_f64() * wide + 0.000244140625 }
+    let v0 = if straight { s.v.at.to_f64() / unit } else { (s.t.at - s.t.dx * s.x0 - s.t.dy * s.y0).to_f64() * high + 0.000244140625 }
+    let u = ordered(u0 + ux * left.to_f64() + uy * top.to_f64(), u0 + ux * right.to_f64() + uy * top.to_f64())
+    let v = ordered(v0 + vx * left.to_f64() + vy * top.to_f64(), v0 + vx * left.to_f64() + vy * bottom.to_f64())
+    let p = Pen { at: at + 280 }
+    for x in [u.0, u.1, v.0, v.1] { p.u(texel_place(x).to_u32()) }
+}
+/// Whether a step is a texel, over `n` of them. Without a filter, almost one is enough: which texel is
+/// left out or drawn twice should then be up to whole pixels as well.
+fn as_large(step: f64, n: f64, filtered: bool) -> bool {
+    let much = off(if step < 0.0 { -step } else { step }, 1.0)
+    much * n <= 0.125 || (!filtered && much <= 0.125)
+}
+@inline fn off(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+@inline fn ordered(a: f64, b: f64) -> (f64, f64) { if a < b { (a, b) } else { (b, a) } }
+/// A place in a texture as the shader has it, with 16 bits behind the point.
+@inline fn texel_place(x: f64) -> i32 { if x > 32000.0 { 0x7d000000 } else if x < -32000.0 { -0x7d000000 } else { (x * 65536.0).floor().to_i32() } }
 
 /// What the card did so far, when everything is drawn: passes, command buffers, uploads, nanoseconds in
 /// which it was busy, and those in which its worker was, waits for the card included.

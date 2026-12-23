@@ -40,6 +40,11 @@ pub struct GsPort {
     /// Where the lists of the batch are.
     pub desk: u64 = 0
     pub fast: bool = false
+    /// With the card: how many pixels stand for one of the console's in each direction, and which pages
+    /// the processor changed since the other planes got a copy.
+    pub scale: u32 = 1
+    pub touched: [bool; 512] = [false; 512]
+    pub any_touched: bool = false
     pub simple: bool = false
     /// How the texture is read (`Texture.way`), and whose rows are listed, up to which.
     pub how_sampled: u32 = 2

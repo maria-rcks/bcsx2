@@ -39,6 +39,7 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
     if way == 2 {
         g.catch_up()
         g.copy_inside(t)
+        g.touch(t.pages())
         t.way = 3
     }
     g.move_ = t
@@ -69,6 +70,7 @@ fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe, Host } {
     if g.move_.way != 0 { return }
     let t = g.move_
     if g.in_use(t.pages(), true) { g.catch_up() }
+    if g.scale > 1 { g.touch(t.pages()) }
     let bits = t.l.bits
     let rest = x
     let have: u32 = 64
@@ -106,9 +108,10 @@ fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe, Host } {
     }
     let t = g.move_
     if t.way != 0 { return }
-    if g.in_use(t.pages(), true) {
+    if g.in_use(t.pages(), true) || g.scale > 1 {
         if g.send_upload(at, size) { return }
         g.catch_up()
+        g.touch(t.pages())
     }
     let left = size * 8 / t.l.bits.to_u64()
     let from = at

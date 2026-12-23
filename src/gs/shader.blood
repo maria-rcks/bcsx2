@@ -13,6 +13,7 @@ struct Prim {
   int x[3], y[3]; uint state, flags;
   Plane z, r, g, b, a, f, u, v;
   Slope s, t, q; float ox, oy; uint cover, turn, pad;
+  int low_u, high_u, low_v, high_v; // For a higher resolution (`fine_rules` in card.blood).
 };
 struct Place { uint table, flip, wide, high, units, bits, low, pad; };
 struct State {
@@ -24,7 +25,7 @@ struct State {
   uint data, row, rows; // Where the texture's data is, in words, and its size, while it isn't in graphics memory yet.
   uint pal[256];
 };
-struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, pad[2]; };
+struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, scale, pad; };
 
 // One shader can draw every state, and asks for each pixel what to do. For states in use there are
 // pipelines of their own, in which the answers are constants: `key_of` in card.blood packs them.
@@ -66,6 +67,11 @@ constant uint KEY_B [[function_constant(1)]];
 // Where the texture is: 0 in graphics memory, 1 partly in the data of its upload, 2 there as a whole.
 #define SOURCE ASK(KEY_B, 16, 2, d.data != 0)
 #define AEM ASK(KEY_B, 18, 1, d.aem)
+// How many pixels stand for one of the console's, across and down (docs/resolution.md). Every pipeline knows it.
+#define SCALE (1 + ((KEY_B >> 28) & 3))
+// Graphics memory as it is for pixel `k` of those. The first is the console's own.
+static device const uint *plane(device const uint *vram, device const uint *planes, uint k) { return SCALE == 1 || k == 0 ? vram : planes + (k - 1) * 0x100000; }
+static device uint *plane(device uint *vram, device uint *planes, uint k) { return SCALE == 1 || k == 0 ? vram : planes + (k - 1) * 0x100000; }
 
 struct V { float4 at [[position]]; uint prim [[flat]]; };
 struct Pixel { uint color [[color(0)]]; uint depth [[color(1)]]; };
@@ -86,18 +92,26 @@ static uint get(Place l, uint at, device const uint *vram) {
 static uint wide(uint x) { return ((x & 0x1f) << 3) | ((x & 0x3e0) << 6) | ((x & 0x7c00) << 9) | ((x & 0x8000) << 16); }
 static uint narrow(uint x) { return ((x >> 3) & 0x1f) | ((x >> 6) & 0x3e0) | ((x >> 9) & 0x7c00) | ((x >> 16) & 0x8000); }
 
-static long of(Plane p, int x, int y) { return p.at + p.dx * long(x) + p.dy * long(y); }
+// `i` of SCALE parts of a step. The third comes from adding up a quarter, a sixteenth and so on.
+static long part(long step, uint i) {
+  if (SCALE == 1 || i == 0) return 0;
+  long t = step * long(i); if (SCALE == 2) return t >> 1;
+  long q = (t >> 2) + (t >> 4); q += q >> 4; q += q >> 8; return q + (q >> 16);
+}
+// Where a pixel is: that of the console, and the parts of a pixel further right and down.
+struct Point { int x, y; uint i, j; };
+static long of(Plane p, Point a) { return p.at + p.dx * long(a.x) + p.dy * long(a.y) + part(p.dx, a.i) + part(p.dy, a.j); }
 // Just outside of a primitive, on a soft edge, values are held between 0 and `most`.
-static uint held(Plane p, int x, int y, long most, bool soft) {
-  long v = of(p, x, y);
+static uint held(Plane p, Point a, long most, bool soft) {
+  long v = of(p, a);
   if (!soft) return uint((v >> 24) & most);
   long n = long(ulong(v) << 4) >> 28;
   return uint(n < 0 ? 0 : n > most ? most : n);
 }
 // Eight bits from number 24 on. Outside of soft edges, nothing above them counts.
-static uint eight(Plane p, int x, int y, bool soft) {
-  if (soft) return held(p, x, y, 255, true);
-  return (uint(p.at) + uint(p.dx) * uint(x) + uint(p.dy) * uint(y)) >> 24;
+static uint eight(Plane p, Point a, bool soft) {
+  if (soft || (SCALE != 1 && (a.i | a.j))) return held(p, a, 255, true);
+  return (uint(p.at) + uint(p.dx) * uint(a.x) + uint(p.dy) * uint(a.y)) >> 24;
 }
 static float of(Slope p, float x, float y) { return p.at + p.dy * y + p.dx * x; }
 static int whole(float x) {
@@ -219,7 +233,8 @@ static V corner(device const Prim &p, uint n, uint k, constant Pass &pass) {
   // Beyond the buffer's width, a pixel lies a page further down.
   x -= int(p.turn * pass.w) * 16; y += int(p.turn << pass.fb.high) * 16;
   // A pixel counts by its corner, but the card looks at its middle.
-  V o; o.at = float4(float(x + 8) / (8 * float(pass.w)) - 1, 1 - float(y + 8) / (8 * float(pass.h)), 0, 1); o.prim = n; return o;
+  int n1 = int(pass.scale);
+  V o; o.at = float4(float(x * n1 + 8) / (8 * float(pass.w * pass.scale)) - 1, 1 - float(y * n1 + 8) / (8 * float(pass.h * pass.scale)), 0, 1); o.prim = n; return o;
 }
 // Six corners for each primitive: a triangle and an empty one, or the two halves of a rectangle.
 vertex V prim_v(uint i [[vertex_id]], device const Prim *prims [[buffer(1)]], constant Pass &pass [[buffer(3)]]) {
@@ -228,68 +243,82 @@ vertex V prim_v(uint i [[vertex_id]], device const Prim *prims [[buffer(1)]], co
 }
 // Three, where all are triangles.
 vertex V tri_v(uint i [[vertex_id]], device const Prim *prims [[buffer(1)]], constant Pass &pass [[buffer(3)]]) { return corner(prims[i / 3], i / 3, i % 3, pass); }
-fragment Pixel load_f(V in [[stage_in]], device const uint *vram [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]]) {
+fragment Pixel load_f(V in [[stage_in]], device const uint *memory [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *planes [[buffer(6)]]) {
   uint x = uint(in.at.x), y = uint(in.at.y); Pixel o;
+  device const uint *vram = plane(memory, planes, y % SCALE * SCALE + x % SCALE); x /= SCALE; y /= SCALE;
   uint c = get(pass.fb, place(pass.fb, pass.fb_base, pass.bw, x, y, where), vram);
   if (pass.fb.bits == 24) c = vram[place(pass.fb, pass.fb_base, pass.bw, x, y, where)];
   o.color = pass.fb.bits == 16 ? wide(c) : c;
   o.depth = pass.deep ? (pass.zb.units == 20 ? vram[place(pass.zb, pass.z_base, pass.bw, x, y, where)] : get(pass.zb, place(pass.zb, pass.z_base, pass.bw, x, y, where), vram)) : 0;
   return o;
 }
-fragment void store_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device uint *vram [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]]) {
-  uint x = uint(in.at.x), y = uint(in.at.y); device ushort *halves = (device ushort *)vram;
+fragment void store_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device uint *memory [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device uint *planes [[buffer(6)]]) {
+  uint x = uint(in.at.x), y = uint(in.at.y);
+  device uint *vram = plane(memory, planes, y % SCALE * SCALE + x % SCALE); x /= SCALE; y /= SCALE; device ushort *halves = (device ushort *)vram;
   uint c = place(pass.fb, pass.fb_base, pass.bw, x, y, where);
   if (pass.fb.units == 20) vram[c] = color; else halves[c] = ushort(narrow(color));
   if (!pass.deep) return;
   uint z = place(pass.zb, pass.z_base, pass.bw, x, y, where);
   if (pass.zb.units == 20) vram[z] = depth; else halves[z] = ushort(depth);
 }
-fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device const uint *vram [[buffer(0)]],
-    device const Prim *prims [[buffer(1)]], constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *sent [[buffer(5)]]) {
+fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device const uint *memory [[buffer(0)]],
+    device const Prim *prims [[buffer(1)]], constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *sent [[buffer(5)]], device const uint *planes [[buffer(6)]]) {
   Pixel o; o.color = color; o.depth = depth;
   device const Prim &p = prims[in.prim]; constant State &d = states[p.state];
-  int x = int(in.at.x) + int(p.turn * pass.w), y = int(in.at.y) - int(p.turn << pass.fb.high); uint cover = MAY_BE_SOFT ? p.cover : 0;
+  uint n = SCALE, i = uint(in.at.x) % n, j = uint(in.at.y) % n; device const uint *vram = plane(memory, planes, j * n + i);
+  int x = int(uint(in.at.x) / n) + int(p.turn * pass.w), y = int(uint(in.at.y) / n) - int(p.turn << pass.fb.high); uint cover = MAY_BE_SOFT ? p.cover : 0;
   if (MAY_BE_SOFT && (p.flags & 3) == 3) {
     // `soften` in draw.blood: a runs along the edge, b across.
-    int a = p.flags & 4 ? x : y, b = p.flags & 4 ? y : x;
-    if (a < (p.x[0] + 15) >> 4 || a >= (p.x[1] + 15) >> 4) return o;
+    // With a higher resolution, `along` and `at` are in parts of a pixel first.
+    int a = (p.flags & 4 ? x : y) * int(n) + int(p.flags & 4 ? i : j), b = p.flags & 4 ? y : x;
+    if (a * 16 < p.x[0] * int(n) || a * 16 >= p.x[1] * int(n)) return o;
     // Where the edge is, in 1/128 of a pixel, rounded down. A float comes within one of it, and what is
     // left over is so small that 32 bits of it are enough to tell.
-    int size = p.x[1] - p.x[0], rise = p.y[1] - p.y[0], along = a * 16 - p.x[0];
-    int at = p.y[0] * 8 + int(floor(float(along) * float(rise) / float(size) * 8));
-    int left = int((uint(along) * uint(rise) * 8) - uint(at - p.y[0] * 8) * uint(size));
+    int size = p.x[1] - p.x[0], rise = p.y[1] - p.y[0], along = a * 16 - p.x[0] * int(n), base = p.y[0] * 8 * int(n);
+    int at = base + int(floor(float(along) * float(rise) / float(size) * 8));
+    int left = int((uint(along) * uint(rise) * 8) - uint(at - base) * uint(size));
     if (left < 0) at--; else if (left >= size) at++;
-    int j = (at + 127) >> 7;
-    if (p.flags & 8) j--;
-    if (b != j) return o;
-    cover = uint(128 - (p.flags & 8 ? at - j * 128 : j * 128 - at));
+    if (n > 1) { at -= int(p.flags & 4 ? j : i) * 128; at = at >= 0 ? at / int(n) : -((-at + int(n) - 1) / int(n)); }
+    int first = (at + 127) >> 7;
+    if (p.flags & 8) first--;
+    if (b != first) return o;
+    cover = uint(128 - (p.flags & 8 ? at - first * 128 : first * 128 - at));
     if (cover == 0) return o;
   }
   bool soft = cover != 0;
   if (x < d.left || x > d.right || y < d.top || y > d.bottom) return o;
   if (SKIP >= 2 && ((y & 1) == 1) == (SKIP == 3)) return o;
+  // Lines and points stay as large as the console's pixels.
+  if (n > 1 && (p.flags & 64)) i = j = 0;
+  Point here; here.x = x; here.y = y; here.i = i; here.j = j;
   uint z = 0;
-  if (Z_TEST != 1 || Z_WRITE) { Plane pz = p.z; z = held(pz, x, y, 0xffffffffL, soft); if (z > d.z_max) z = d.z_max; }
+  if (Z_TEST != 1 || Z_WRITE) { Plane pz = p.z; z = held(pz, here, 0xffffffffL, soft || (n > 1 && (i | j))); if (z > d.z_max) z = d.z_max; }
   if (Z_TEST != 1) {
     uint old = depth & d.z_max, test = Z_TEST;
     if (test == 0 || (test == 2 && z < old) || (test == 3 && z <= old)) return o;
   }
   Plane pr = p.r, pg = p.g, pb = p.b, pa = p.a;
-  uint rgba = eight(pr, x, y, soft) | (eight(pg, x, y, soft) << 8) | (eight(pb, x, y, soft) << 16) | (eight(pa, x, y, soft) << 24);
+  uint rgba = eight(pr, here, soft) | (eight(pg, here, soft) << 8) | (eight(pb, here, soft) << 16) | (eight(pa, here, soft) << 24);
   if (TEXTURED) {
+    // Text and copied pictures take each texel for a whole pixel.
+    if (n > 1 && (p.flags & 16)) here.i = 0;
+    if (n > 1 && (p.flags & 32)) here.j = 0;
     float across = float(x) - p.ox, down = float(y) - p.oy; Slope ps = p.s, pt = p.t, pq = p.q;
+    if (n > 1) { across += float(here.i) / float(n); down += float(here.j) / float(n); }
     float q = of(pq, across, down); int u, v;
-    if (BY_UV) { Plane pu = p.u, pv = p.v; u = int(of(pu, x, y) >> 12); v = int(of(pv, x, y) >> 12); }
+    if (BY_UV) { Plane pu = p.u, pv = p.v; u = int(of(pu, here) >> 12); v = int(of(pv, here) >> 12); }
     else {
       u = whole(of(ps, across, down) / q * float(65536u << d.tw)) + 16;
       v = whole(of(pt, across, down) / q * float(65536u << d.th)) + 16;
     }
+    // And no part of a pixel sees texels that the console doesn't.
+    if (n > 1 && (i | j) && (p.flags & 128)) { u = u < p.low_u ? p.low_u : u > p.high_u ? p.high_u : u; v = v < p.low_v ? p.low_v : v > p.high_v ? p.high_v : v; }
     int lod = d.lod_add;
     if (!ONE_SIZE && !d.fixed) lod += int(((1065353216L - long(as_type<uint>(q) & 0x7fffffff)) << long(d.lod_shift)) >> 19);
     rgba = mixed(d, sample(d, u, v, lod, vram, where, sent), rgba);
   }
   if (FOGGED) {
-    Plane pf = p.f; uint f = eight(pf, x, y, soft), out = rgba & 0xff000000;
+    Plane pf = p.f; uint f = eight(pf, here, soft), out = rgba & 0xff000000;
     for (uint i = 0; i < 3; i++) out |= ((f * ((rgba >> (i * 8)) & 255) >> 8) + ((255 - f) * d.fog[i] >> 8)) << (i * 8);
     rgba = out;
   }
@@ -339,18 +368,27 @@ kernel void load_k(uint i [[thread_position_in_grid]], device uint *vram [[buffe
 struct Circuit { Place l; uint on, base, bw, from_x, from_y, x, y, w, h, mag_x, mag_y, pad; };
 struct Screen { Circuit c[2]; uint left, top, step, w, h, halved, bare, back, fixed, weight, row, pad; };
 static bool lit(constant Circuit &c, uint x, uint y) { return c.on && x >= c.x && y >= c.y && x < c.x + c.w && y < c.y + c.h; }
-static uint shown(constant Circuit &c, uint x, uint y, uint halved, device const uint *vram, constant uint *where) {
-  uint line = (y - c.y) / c.mag_y; if (halved) line >>= 1;
-  Place l = c.l; uint raw = get(l, place(l, c.base, c.bw, (c.from_x + (x - c.x) / c.mag_x) & 2047, (c.from_y + line) & 2047, where), vram);
+// `i` and `j` are parts of a step on the screen, which may be more or less than one pixel in memory.
+static uint shown(constant Circuit &c, constant Screen &s, uint x, uint y, uint i, uint j, device const uint *memory, constant uint *where, device const uint *planes) {
+  uint across = (x - c.x) * SCALE + i * s.step, down = (y - c.y) * SCALE + j, mag_x = c.mag_x, mag_y = c.mag_y << (s.halved ? 1 : 0);
+  uint column = across / (mag_x * SCALE), line = down / (mag_y * SCALE);
+  device const uint *vram = plane(memory, planes, down / mag_y % SCALE * SCALE + across / mag_x % SCALE);
+  Place l = c.l; uint raw = get(l, place(l, c.base, c.bw, (c.from_x + column) & 2047, (c.from_y + line) & 2047, where), vram);
   return l.bits == 32 ? raw : l.bits == 24 ? raw | 0x80000000 : wide(raw);
 }
-kernel void picture_k(uint i [[thread_position_in_grid]], device const uint *vram [[buffer(0)]], constant Screen &s [[buffer(1)]], device uint *to [[buffer(2)]], constant uint *where [[buffer(4)]]) {
-  uint h = i % s.w, v = i / s.w, x = s.left + h * s.step, y = s.top + v;
-  uint under = !s.bare && lit(s.c[1], x, y) ? shown(s.c[1], x, y, s.halved, vram, where) : s.back, out = under;
+kernel void picture_k(uint n [[thread_position_in_grid]], device const uint *vram [[buffer(0)]], constant Screen &s [[buffer(1)]], device uint *to [[buffer(2)]], constant uint *where [[buffer(4)]], device const uint *planes [[buffer(6)]]) {
+  uint h = n % (s.w * SCALE), v = n / (s.w * SCALE), i = h % SCALE, j = v % SCALE, x = s.left + h / SCALE * s.step, y = s.top + v / SCALE;
+  uint under = !s.bare && lit(s.c[1], x, y) ? shown(s.c[1], s, x, y, i, j, vram, where, planes) : s.back, out = under;
   if (lit(s.c[0], x, y)) {
-    uint over = shown(s.c[0], x, y, s.halved, vram, where), part = s.fixed ? s.weight : capped((over >> 24) * 2); out = 0;
+    uint over = shown(s.c[0], s, x, y, i, j, vram, where, planes), part = s.fixed ? s.weight : capped((over >> 24) * 2); out = 0;
     for (uint k = 0; k < 24; k += 8) out |= ((((over >> k) & 255) * part + ((under >> k) & 255) * (255 - part) + 127) / 255) << k;
   }
   to[v * s.row + h] = out | 0xff000000;
+}
+
+// Copies pages of the console's memory into all planes: what the processor drew or wrote.
+struct Spread { uint first, words, planes, pad; };
+kernel void spread_k(uint i [[thread_position_in_grid]], device const uint *vram [[buffer(0)]], constant Spread &s [[buffer(1)]], device uint *planes [[buffer(2)]]) {
+  uint at = s.first + i % s.words; planes[(i / s.words) * 0x100000 + at] = vram[at];
 }
 "#
