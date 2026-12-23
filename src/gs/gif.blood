@@ -1,0 +1,172 @@
+/// The graphics interface: takes packets on three paths and turns them into register writes.
+namespace bcsx2
+
+/// Where one path is in its packet.
+@derive(Copy) pub struct Path {
+    /// How often the registers of the tag still come, or how many quadwords of an image.
+    pub left: u32 = 0
+    /// The tag's registers, 4 bits each, how many, and which is next.
+    pub list: u64 = 0
+    pub count: u32 = 1
+    pub next: u32 = 0
+    /// 0 packed, 1 list of registers, 2 image.
+    pub kind: u32 = 0
+    /// This tag is the packet's last, and a packet has begun.
+    pub last: bool = true
+    pub open: bool = false
+}
+
+@derive(Copy) pub struct Gif {
+    pub paths: [Path; 3] = [Path {}; 3]
+    pub tag: [u32; 4] = [0; 4]
+    pub ctrl: u32 = 0
+    pub mode: u32 = 0
+    pub vif_mask: bool = false
+    /// The Q that goes with the next color.
+    pub q: f32 = 1.0
+    /// A second SIGNAL waits until the program has seen the first.
+    pub stalled: bool = false
+    /// Path 3 stands at the end of a packet because it is masked.
+    pub held: bool = false
+}
+
+/// Path 3 takes nothing: masked between two packets.
+pub fn Gif.holds_path3(f: Gif) -> bool { ((f.mode & 1) != 0 || f.vif_mask) && !f.paths[2].open }
+
+pub fn Gif.read(f: Gif, address: u32) -> u32 {
+    match address & 0xff {
+        0x20 => {
+            let out = (f.mode & 1) | (f.mode & 4) | (f.ctrl & 8)
+            if f.vif_mask { out |= 2 }
+            for i in 0u32..3u32 {
+                if f.paths[i.to_u64()].open { out |= 0x200 | ((i + 1) << 10) }
+            }
+            if f.stalled || f.held { out |= 0x10000000 }
+            out
+        }
+        0x40 => f.tag[0]
+        0x50 => f.tag[1]
+        0x60 => f.tag[2]
+        0x70 => f.tag[3]
+        0x80 => f.paths[0].left | (f.paths[0].next << 16)
+        0x90 => f.paths[2].left
+        _ => 0
+    }
+}
+pub fn Gif.write(mut f: Gif, address: u32, x: u32) {
+    match address & 0xff {
+        0x00 => {
+            if (x & 1) != 0 {
+                let mask = f.vif_mask
+                f = Gif { vif_mask: mask }
+            }
+            f.ctrl = x & 8
+        }
+        0x10 => f.mode = x & 5
+        _ => {}
+    }
+}
+
+@inline fn float_of(x: u32) -> f32 { std.f32.from_bits(x) }
+
+/// Takes up to `n` quadwords at host address `at` on `path` and says how many.
+@overflow(wrap)
+pub fn GsPort.feed(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let slot = ((path - 1) % 3).to_u64()
+    if g.gif.stalled || (g.gif.ctrl & 8) != 0 { return 0 }
+    let p = g.gif.paths[slot]
+    let i: u32 = 0
+    while i < n {
+        let here = at + i.to_u64() * 16
+        if p.left == 0 {
+            if slot == 2 && !p.open && ((g.gif.mode & 1) != 0 || g.gif.vif_mask) {
+                g.gif.held = true
+                break
+            }
+            let lo = peek64(here)
+            let hi = peek64(here + 8)
+            g.gif.tag = [lo.to_u32(), (lo >> 32).to_u32(), hi.to_u32(), (hi >> 32).to_u32()]
+            g.gif.q = 1.0
+            i += 1
+            p.left = (lo & 0x7fff).to_u32()
+            p.last = (lo & 0x8000) != 0
+            p.open = !p.last || p.left != 0
+            if p.left == 0 { continue }
+            p.kind = ((lo >> 58) & 3).to_u32()
+            p.count = ((lo >> 60) & 15).to_u32()
+            if p.count == 0 { p.count = 16 }
+            p.list = hi
+            p.next = 0
+            if p.kind == 0 && ((lo >> 46) & 1) != 0 { g.write(0, (lo >> 47) & 0x7ff) }
+            continue
+        }
+        if p.kind >= 2 {
+            let run = if n - i < p.left { n - i } else { p.left }
+            g.upload(here, run.to_u64() * 16)
+            p.left -= run
+            i += run
+        } else if p.kind == 0 {
+            let lo = peek64(here)
+            let hi = peek64(here + 8)
+            let reg = ((p.list >> (p.next * 4)) & 15).to_u32()
+            if reg == 14 && (hi & 0x7f) == 0x60 && (g.csr & CSR_SIGNAL) != 0 {
+                g.gif.stalled = true
+                break
+            }
+            g.packed(reg, lo, hi)
+            i += 1
+            p.next += 1
+            if p.next == p.count {
+                p.next = 0
+                p.left -= 1
+            }
+        } else {
+            for half in 0u64..2u64 {
+                // The last half of an odd list is only there to fill the quadword.
+                if p.left == 0 { break }
+                let reg = ((p.list >> (p.next * 4)) & 15).to_u32()
+                if reg < 14 { g.write(reg, peek64(here + half * 8)) }
+                p.next += 1
+                if p.next == p.count {
+                    p.next = 0
+                    p.left -= 1
+                }
+            }
+            i += 1
+        }
+        if p.left == 0 && p.last { p.open = false }
+    }
+    g.gif.paths[slot] = p
+    if g.tape.on && i > 0 { g.tape.packets(path, at, i) }
+    i
+}
+
+/// One quadword of a packed tag for register `reg`.
+@inline @overflow(wrap)
+fn GsPort.packed(mut g: GsPort, reg: u32, lo: u64, hi: u64) needs { std.Unsafe, Host } {
+    match reg {
+        0 => g.write(0, lo & 0x7ff)
+        1 => {
+            g.now.rgba = (lo & 0xff).to_u32() | ((lo >> 32) & 0xff).to_u32() << 8 | ((hi & 0xff).to_u32() << 16) | (((hi >> 32) & 0xff).to_u32() << 24)
+            g.now.q = g.gif.q
+        }
+        2 => {
+            g.now.s = float_of(lo.to_u32() & 0xffffff00)
+            g.now.t = float_of((lo >> 32).to_u32() & 0xffffff00)
+            g.gif.q = float_of(hi.to_u32())
+        }
+        3 => {
+            g.now.u = (lo & 0x3fff).to_u32()
+            g.now.v = ((lo >> 32) & 0x3fff).to_u32()
+        }
+        4 => {
+            g.now.f = ((hi >> 36) & 0xff).to_u32()
+            g.vertex((lo & 0xffff).to_u32(), ((lo >> 32) & 0xffff).to_u32(), ((hi >> 4) & 0xffffff).to_u32(), ((hi >> 47) & 1) == 0)
+        }
+        5 => g.vertex((lo & 0xffff).to_u32(), ((lo >> 32) & 0xffff).to_u32(), hi.to_u32(), ((hi >> 47) & 1) == 0)
+        10 => g.now.f = ((hi >> 36) & 0xff).to_u32()
+        14 => g.write((hi & 0x7f).to_u32(), lo)
+        15 => {}
+        _ => g.write(reg, lo)
+    }
+}

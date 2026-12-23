@@ -1,0 +1,80 @@
+/// Draws a recorded tape of graphics commands again, to look at it, to compare it and to time it.
+namespace bcsx2
+
+const PLAY_HELP: str = """
+    usage: bcsx2 play [--png DIR] [--field N] [--times N] [--sums] TAPE
+      --png DIR    write each field's picture, or only that of --field N
+      --sums       print a checksum of the graphics memory after each field
+      --times N    draw the whole tape N times and print the fastest
+    """
+
+pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.Fs } {
+    let png = ""
+    let only: u64 = 0
+    let times: u64 = 1
+    let sums = false
+    let path = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let more = i + 1 < args.len()
+        if args[i] == "--sums" { sums = true } else if args[i] == "--png" && more {
+            png = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--field" && more {
+            only = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 1
+        } else if args[i] == "--times" && more {
+            times = std.num.parse_u64(args[i + 1]) ?? 1
+            i += 1
+        } else { path = args[i].clone() }
+        i += 1
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln(PLAY_HELP)
+        return 2
+    }
+    let file: Vec<u8> = std.sys.Fs.read(path) ?? []
+    let quiet: i32 = if std.os.target() is .MacOs { 0x1002 } else { 0x22 }
+    let size = file.len() + 0x610000
+    let at = Host.map(0, size, 3, quiet, -1, 0)
+    if at == std.u64.MAX {
+        std.sys.Stdio.eprintln("bcsx2: the system gave no memory")
+        return 1
+    }
+    let begin = at + 0x610000
+    if file.len() > 0 { let _ = Host.copy_in(begin, file, file.len()) }
+    let best = std.u64.MAX
+    let shown = ""
+    for round in 0..times {
+        let g = GsPort.new(at)
+        let reel = Reel { at: begin, end: begin + file.len() }
+        if !g.load(mut reel) {
+            std.sys.Stdio.eprintln("bcsx2: $path isn't a tape")
+            return 1
+        }
+        let spent: u64 = 0
+        let fields: u64 = 0
+        let on = true
+        while on {
+            let start = std.perf.now_ns()
+            on = g.play(mut reel, at + 0x500000)
+            spent += std.perf.now_ns() - start
+            fields += 1
+            if round > 0 { continue }
+            if sums { std.sys.Stdio.write_out("$fields ${hex((g.sum() >> 32).to_u32())}${hex(g.sum().to_u32())}\n") ?? () }
+            if !png.is_empty() && (only == 0 || only == fields) {
+                let p = g.picture()
+                if p.w > 0 {
+                    std.sys.Fs.write("$png/$fields.png", p.png()) catch { e => {
+                        std.sys.Stdio.eprintln("bcsx2: can't write to $png")
+                        return 1
+                    } }
+                }
+            }
+        }
+        if spent < best { best = spent }
+        shown = "$fields fields, ${g.count.prims} primitives, ${g.count.pixels} pixels, ${g.count.uploaded} bytes uploaded"
+    }
+    std.sys.Stdio.eprintln("$shown in ${best / 1000} us")
+    0
+}

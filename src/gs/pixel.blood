@@ -1,0 +1,145 @@
+/// The work on each pixel, in the order of the chip: texture, fog, tests, blending, writing.
+namespace bcsx2
+
+@inline @overflow(wrap) fn Plane.of(p: Plane, x: i32, y: i32) -> i64 { p.at + p.dx * x.to_i64() + p.dy * y.to_i64() }
+@inline fn Slope.of(p: Slope, x: f32, y: f32) -> f32 { p.at + p.dy * y + p.dx * x }
+
+@inline @overflow(wrap) fn capped(x: u32) -> u32 { if x > 255 { 255 } else { x } }
+
+/// Puts the texture's color and the vertices' together.
+@overflow(wrap)
+fn Texture.mix(t: Texture, texel: u32, rgba: u32) -> u32 {
+    let at = texel >> 24
+    let af = rgba >> 24
+    let a = if !t.alpha { af } else {
+        match t.how { 0 => capped((at * af) >> 7), 1 => at, 2 => capped(at + af), _ => at }
+    }
+    if t.how == 1 { return (texel & 0xffffff) | (a << 24) }
+    let out = a << 24
+    let add = if t.how >= 2 { af } else { 0 }
+    for i in 0u32..3u32 {
+        let s = i * 8
+        out |= capped((((texel >> s) & 255) * ((rgba >> s) & 255) >> 7) + add) << s
+    }
+    out
+}
+
+/// The color of a frame buffer's pixel as 32 bits.
+@inline @overflow(wrap) fn from_frame(l: Layout, raw: u32) -> u32 {
+    if l.bits == 32 { raw } else if l.bits == 24 { raw | 0x80000000 } else {
+        ((raw & 0x1f) << 3) | ((raw & 0x3e0) << 6) | ((raw & 0x7c00) << 9) | ((raw & 0x8000) << 16)
+    }
+}
+@inline @overflow(wrap) fn to_frame(l: Layout, x: u32) -> u32 {
+    if l.bits != 16 { x } else { ((x >> 3) & 0x1f) | ((x >> 6) & 0x3e0) | ((x >> 9) & 0x7c00) | ((x >> 16) & 0x8000) }
+}
+
+/// Level of detail with 4 bits behind the point, from the pixel's Q.
+@inline @overflow(wrap) fn Texture.lod(t: Texture, q: f32) -> i32 {
+    if t.fixed { return t.lod_add }
+    // The logarithm is taken from the float's own exponent, and even in between.
+    let log = 1065353216i64 - (q.to_bits() & 0x7fffffff).to_i64()
+    ((log << t.lod_shift.to_i64()) >> 19).to_i32() + t.lod_add
+}
+
+/// Draws pixels `from` to `to` of row `y`.
+@overflow(wrap)
+fn GsPort.row(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.Unsafe } {
+    let d = g.draw
+    if d.skip >= 2 && ((y & 1) == 1) == (d.skip == 3) { return }
+    let vram = g.vram
+    let line = d.fb.row(d.fb_base, d.bw, y.to_u32())
+    let deep = d.zb.row(d.z_base, d.bw, y.to_u32())
+    g.count.pixels += (to - from + 1).to_u64()
+    let down = y.to_f32() - s.y0
+    for x in from..=to {
+        // Depth first: it doesn't depend on the color.
+        let z = (s.z.of(x, y) >> 24).to_u32()
+        if z > d.z_max { z = d.z_max }
+        let z_at: u32 = 0
+        if d.z_test != 1 || d.z_write {
+            z_at = d.zb.at(deep, x.to_u32())
+            if d.z_test != 1 {
+                let old = d.zb.get(vram, z_at)
+                if d.z_test == 0 || (d.z_test == 2 && z < old) || (d.z_test == 3 && z <= old) { continue }
+            }
+        }
+        let rgba = ((s.r.of(x, y) >> 24) & 255).to_u32() | (((s.g.of(x, y) >> 24) & 255).to_u32() << 8) |
+            (((s.b.of(x, y) >> 24) & 255).to_u32() << 16) | (((s.a.of(x, y) >> 24) & 255).to_u32() << 24)
+        if (d.mode & TEXTURED) != 0 {
+            let u: i32 = 0
+            let v: i32 = 0
+            let across = x.to_f32() - s.x0
+            let q = s.q.of(across, down)
+            if (d.mode & STRAIGHT) != 0 {
+                u = (s.u.of(x, y) >> 12).to_i32()
+                v = (s.v.of(x, y) >> 12).to_i32()
+            } else {
+                // A little more than nothing, so that rounding doesn't miss a texel's edge.
+                u = (s.s.of(across, down) / q * ((65536u32 << d.tex.tw).to_f32())).to_i32() + 16
+                v = (s.t.of(across, down) / q * ((65536u32 << d.tex.th).to_f32())).to_i32() + 16
+            }
+            rgba = d.tex.mix(g.sample(d.tex, u, v, d.tex.lod(q)), rgba)
+        }
+        if (d.mode & FOGGED) != 0 {
+            let f = ((s.f.of(x, y) >> 24) & 255).to_u32()
+            let out = rgba & 0xff000000
+            for i in 0u32..3u32 {
+                out |= ((f * ((rgba >> (i * 8)) & 255) >> 8) + ((255 - f) * d.fog[i.to_u64()] >> 8)) << (i * 8)
+            }
+            rgba = out
+        }
+        let a = rgba >> 24
+        let keep = d.keep
+        let write_z = d.z_write
+        let write_c = true
+        let pass = match d.alpha_test {
+            0 => false, 1 => true, 2 => a < d.alpha_ref, 3 => a <= d.alpha_ref
+            4 => a == d.alpha_ref, 5 => a >= d.alpha_ref, 6 => a > d.alpha_ref, _ => a != d.alpha_ref
+        }
+        if !pass {
+            match d.alpha_fail {
+                0 => continue
+                1 => write_z = false
+                2 => write_c = false
+                _ => {
+                    write_z = false
+                    if d.fb.bits == 32 { keep |= 0xff000000 }
+                }
+            }
+        }
+        let at = d.fb.at(line, x.to_u32())
+        let old = from_frame(d.fb, d.fb.get(vram, at))
+        if d.there != 0 && d.fb.bits != 24 && ((old >> 31) + 1) != d.there { continue }
+        if write_c {
+            let out = d.finish(rgba, old, x, y)
+            d.fb.put(vram, at, to_frame(d.fb, (out & ~keep) | (old & keep)))
+        }
+        if write_z { d.zb.put(vram, z_at, z) }
+    }
+}
+
+/// Blending, dithering and the forced alpha bit.
+@overflow(wrap)
+fn Draw.finish(d: Draw, new: u32, old: u32, x: i32, y: i32) -> u32 {
+    let blend = (d.mode & BLENDED) != 0 && (!d.only_high || (new >> 31) != 0)
+    let out = (new & 0xff000000) | d.force
+    if !blend && !d.dither { return (new & 0xffffff) | out }
+    let c = match d.c { 0 => (new >> 24).to_i32(), 1 => (old >> 24).to_i32(), _ => d.fix }
+    let more = if d.dither { d.dither_by[(((y & 3) * 4) + (x & 3)).to_u64()] } else { 0 }
+    for i in 0u32..3u32 {
+        let s = ((new >> (i * 8)) & 255).to_i32()
+        let t = ((old >> (i * 8)) & 255).to_i32()
+        let n = s
+        if blend {
+            let pa = match d.a { 0 => s, 1 => t, _ => 0 }
+            let pb = match d.b { 0 => s, 1 => t, _ => 0 }
+            let pd = match d.d { 0 => s, 1 => t, _ => 0 }
+            n = (((pa - pb) * c) >> 7) + pd
+        }
+        n += more
+        if d.clamp { n = if n < 0 { 0 } else if n > 255 { 255 } else { n } }
+        out |= (n & 255).to_u32() << (i * 8)
+    }
+    out
+}

@@ -1,0 +1,129 @@
+/// Writes to the graphics chip's own registers, and the queue of vertices.
+namespace bcsx2
+
+@derive(Copy) pub struct Vertex {
+    /// In sixteenths of a pixel, before the offset.
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub z: u32 = 0
+    pub rgba: u32 = 0
+    pub f: u32 = 0
+    pub u: u32 = 0
+    pub v: u32 = 0
+    pub s: f32 = 0.0
+    pub t: f32 = 0.0
+    pub q: f32 = 1.0
+}
+
+@overflow(wrap)
+pub fn GsPort.write(mut g: GsPort, reg: u32, x: u64) needs { std.Unsafe, Host } {
+    match reg {
+        0x00 => {
+            g.queued = 0
+            g.set(0, x & 0x7ff)
+        }
+        0x01 => {
+            g.now.rgba = x.to_u32()
+            g.now.q = float_of((x >> 32).to_u32())
+        }
+        0x02 => {
+            g.now.s = float_of(x.to_u32() & 0xffffff00)
+            g.now.t = float_of((x >> 32).to_u32() & 0xffffff00)
+        }
+        0x03 => {
+            g.now.u = (x & 0x3fff).to_u32()
+            g.now.v = ((x >> 16) & 0x3fff).to_u32()
+        }
+        0x04 | 0x0c => {
+            g.now.f = (x >> 56).to_u32()
+            g.vertex((x & 0xffff).to_u32(), ((x >> 16) & 0xffff).to_u32(), ((x >> 32) & 0xffffff).to_u32(), reg == 4)
+        }
+        0x05 | 0x0d => g.vertex((x & 0xffff).to_u32(), ((x >> 16) & 0xffff).to_u32(), (x >> 32).to_u32(), reg == 5)
+        0x06 | 0x07 => {
+            g.set(reg, x)
+            g.palette(x)
+        }
+        0x0a => g.now.f = (x >> 56).to_u32()
+        0x16 | 0x17 => {
+            // TEX2 is the part of TEX0 that has to do with the format and the palette.
+            let part: u64 = 0xffffffe003f00000
+            let whole = (g.r[(reg - 0x10).to_u64()] & ~part) | (x & part)
+            g.set(reg - 0x10, whole)
+            g.palette(whole)
+        }
+        0x3f => {}
+        0x53 => {
+            g.r[0x53] = x
+            g.start_transfer()
+        }
+        0x54 => g.upload_word(x)
+        0x60 => {
+            let mask = x >> 32
+            g.siglblid = (g.siglblid & ~mask) | (x & mask)
+            g.csr |= CSR_SIGNAL
+            g.news |= CSR_SIGNAL
+        }
+        0x61 => {
+            g.csr |= CSR_FINISH
+            g.news |= CSR_FINISH
+        }
+        0x62 => {
+            let mask = x & 0xffffffff00000000
+            g.siglblid = (g.siglblid & ~mask) | ((x << 32) & mask)
+        }
+        _ => if reg < 0x60 { g.set(reg, x) }
+    }
+}
+
+@inline fn GsPort.set(mut g: GsPort, reg: u32, x: u64) {
+    let i = (reg & 127).to_u64()
+    if g.r[i] != x {
+        g.r[i] = x
+        g.stale = true
+    }
+}
+
+/// The bits of PRIM that count now: its own, or those of PRMODE.
+pub fn GsPort.mode(g: GsPort) -> u32 {
+    let prim = g.r[0].to_u32()
+    if (g.r[0x1a] & 1) != 0 { prim } else { (prim & 7) | (g.r[0x1b].to_u32() & 0x7f8) }
+}
+
+/// A vertex arrives. When it completes a primitive and `drawn` is set, that is drawn.
+@overflow(wrap)
+fn GsPort.vertex(mut g: GsPort, x: u32, y: u32, z: u32, drawn: bool) needs { std.Unsafe, Host } {
+    let v = Vertex { x, y, z, ..g.now }
+    let kind = (g.r[0] & 7).to_u32()
+    let need: u32 = match kind { 0 => 1, 1 | 2 | 6 => 2, 3 | 4 | 5 => 3, _ => return }
+    g.queue[(g.queued % 3).to_u64()] = v
+    g.queued += 1
+    if g.queued < need { return }
+    if drawn {
+        if g.stale { g.settle() }
+        g.count.prims += 1
+        let a = g.queue[0]
+        let b = g.queue[1]
+        match kind {
+            0 => g.point(a)
+            1 | 2 => g.line(a, b)
+            6 => g.sprite(a, b)
+            _ => g.triangle(a, b, v)
+        }
+    }
+    match kind {
+        2 => {
+            g.queue[0] = v
+            g.queued = 1
+        }
+        4 => {
+            g.queue[0] = g.queue[1]
+            g.queue[1] = v
+            g.queued = 2
+        }
+        5 => {
+            g.queue[1] = v
+            g.queued = 2
+        }
+        _ => g.queued = 0
+    }
+}
