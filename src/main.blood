@@ -26,6 +26,7 @@ const HELP: str = """
       --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac
       --hands N    how many more cores draw. 3 without it
+      --cache DIR  keep what the graphics card needs in DIR, so that the next run has it at once
     """
 
 /// What a run was asked to do.
@@ -48,6 +49,7 @@ pub struct Options {
     times: str = ""
     hands: u32 = USUAL_HANDS
     metal: bool = false
+    cache: str = ""
     mute: bool = false
     cards: Vec<str> = []
     /// From this picture on, these buttons.
@@ -68,7 +70,7 @@ fn options(args: Vec<str>) -> Options {
         let more = i + 1 < args.len()
         let next = if more { args[i + 1].clone() } else { "" }
         let took = more
-        if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more { o.hands = (std.num.parse_u64(next) ?? 0).to_u32() } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--tape-from" && more { o.tape_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--ask" && more { o.ask = std.num.parse_u64(next) ?? 0 } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--press" && more {
+        if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more { o.hands = (std.num.parse_u64(next) ?? 0).to_u32() } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--tape-from" && more { o.tape_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--ask" && more { o.ask = std.num.parse_u64(next) ?? 0 } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--cache" && more { o.cache = next } else if args[i] == "--press" && more {
             // From picture N on, these buttons: a number with a bit for each, as a controller sends them.
             let parts = next.split(":")
             if parts.len() == 2 { o.presses.push((std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)) }
@@ -103,6 +105,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             o.cards.push("$folder/card-1.ps2")
         }
     }
+    if o.window && !o.background && o.cache.is_empty() && std.os.target() is .MacOs {
+        // What can be made again any time.
+        let home = std.os.env("HOME") ?? ""
+        if !home.is_empty() { o.cache = "$home/Library/Caches/bcsx2" }
+    }
+    if !o.cache.is_empty() { std.sys.Fs.make_dir_all(o.cache) ?? () }
     if o.path.is_empty() && o.disc.is_empty() && !o.window {
         std.sys.Stdio.eprintln(HELP)
         return 2
@@ -222,11 +230,11 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     // In a window the menu decides, at any time. So the card has a team of its own there, which sleeps until then.
     let can = o.metal || (o.window && std.os.target() is .MacOs)
     if o.window {
-        // The window has a thread of its own, so there is one less, and the card's worker needs one. Every
+        // The window has a thread of its own, so there is one less, and the card's worker and its builder need one each. Every
         // worker has to get a thread: the drawing waits for all of them. And three more fast cores are what
         // an M2 has.
         let free = std.tasks.Tasks.width().to_u32()
-        let own: u32 = if can { 3 } else { 2 }
+        let own: u32 = if can { 4 } else { 2 }
         let most = if free <= own { 0 } else if free - own > 3 { 3 } else { free - own }
         if hands > most { hands = most }
     }
@@ -244,7 +252,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let d = fork { team_work(team, vram, 3, hands) }
         let e = fork { team_work(team, vram, 4, hands) }
         let f = fork { team_work(team, vram, 5, hands) }
-        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory) }
+        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory, o.cache) }
         if o.metal && memory != 0 && card_there(desk) { m.gs.hire_card(desk, memory) } else { m.gs.hire(team, hands) }
         if o.metal && o.window { Window.set_card(if m.gs.card { 1 } else { -1 }) }
         if o.metal && !m.gs.card {
@@ -303,6 +311,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let _ = std.sys.Stdio.write_out("${show.pictures} pictures in ${(std.perf.now_ns() - begun) / 1000000} ms: ${show.late} not ready in time, ${Window.missed()} not taken by the display, ${Window.silent() * 1000 / 48} us of missing sound\n") ?? ()
     }
     if o.log {
+        if memory != 0 { std.sys.Stdio.eprintln(card_built(memory)) }
         std.sys.Stdio.eprintln("${m.gs.count.prims} primitives, ${m.gs.pixels()} pixels, ${m.gs.count.uploaded} bytes uploaded, ${m.frames} fields")
         let took = std.perf.now_ns() - begun
         std.sys.Stdio.eprintln("${m.cpu.cycles / 1000} thousand instructions and waits in ${took / 1000000} ms, at ${hex(m.cpu.pc)}")
