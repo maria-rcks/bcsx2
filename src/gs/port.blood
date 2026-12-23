@@ -16,6 +16,8 @@ pub struct GsPort {
     pub news: u64 = 0
 
     pub gif: Gif = Gif {}
+    /// What path 1 sent while another path was inside a packet.
+    pub kicked: Vec<u64> = []
     /// The registers for drawing, by number.
     pub r: [u64; 128] = [0; 128]
     pub queue: [Vertex; 3] = [Vertex {}; 3]
@@ -56,6 +58,7 @@ pub fn GsPort.field(mut g: GsPort, n: u64) {
 
 pub fn GsPort.reset(mut g: GsPort) {
     g.gif = Gif {}
+    g.kicked = []
     g.move_ = Transfer {}
     g.queued = 0
     g.r = [0; 128]
@@ -92,28 +95,33 @@ pub fn Machine.gs_read(mut m: Machine, address: u32) -> u64 {
     if (address & 0x1000) == 0 { return m.gs.regs[((address >> 4) & 15).to_u64()] }
     m.gs.read(address)
 }
-pub fn Machine.gs_write(mut m: Machine, address: u32, x: u64) {
-    let waited = m.gs.gif.stalled
+pub fn Machine.gs_write(mut m: Machine, address: u32, x: u64) needs { std.Unsafe, Host } {
     m.gs.write_display(address, x)
-    if waited && (m.gs.csr & CSR_SIGNAL) == 0 {
+    if m.gs.gif.stalled && (m.gs.csr & CSR_SIGNAL) == 0 {
         // The second SIGNAL was only waiting for the first to be seen.
         m.gs.gif.stalled = false
-        m.dma_go(GIF, 8)
-        m.dma_go(VIF1, 8)
+        m.gs.let_go()
+        m.gs_news()
     }
 }
 
-/// Raises the interrupt when something new happened that isn't masked.
+/// Raises the interrupt when something new happened that isn't masked, and wakes the channels that
+/// had to wait.
 pub fn Machine.gs_news(mut m: Machine) {
     if (m.gs.news & ~(m.gs.imr >> 8) & 0x1f) != 0 { m.raise(0) }
     m.gs.news = 0
+    if m.gs.gif.come_again {
+        m.gs.gif.come_again = false
+        m.dma_go(GIF, 8)
+        m.dma_go(VIF1, 8)
+    }
 }
 
 /// `n` times 16 bytes at host address `at` for the graphics chip, on path 1, 2 or 3. Says how many
 /// were taken. The rest comes again after `dma_go`.
 pub fn Machine.gif_feed(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
     let took = m.gs.feed(path, at, n)
-    if m.gs.news != 0 { m.gs_news() }
+    if m.gs.news != 0 || m.gs.gif.come_again { m.gs_news() }
     took
 }
 /// `n` times 16 bytes from the graphics chip's memory to `at`.
@@ -124,17 +132,18 @@ pub fn Machine.gs_download(mut m: Machine, at: u64, n: u32) -> u32 needs { std.U
 }
 /// The interface's own registers, 0x10003000 to 0x100030a0.
 pub fn Machine.gif_read(mut m: Machine, address: u32) -> u32 { m.gs.gif.read(address) }
-pub fn Machine.gif_write(mut m: Machine, address: u32, x: u32) {
-    let held = m.gs.gif.holds_path3()
+pub fn Machine.gif_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe, Host } {
     m.gs.gif.write(address, x)
+    if (address & 0xff) == 0 && (x & 1) != 0 { m.gs.kicked = [] }
     if m.gs.tape.on { m.gs.tape.interface(address, x) }
-    if held && !m.gs.gif.holds_path3() { m.dma_go(GIF, 8) }
+    m.gs.let_go()
+    m.gs_news()
 }
 /// Masks path 3 for the vector interface (MSKPATH3), or lets it go on.
-pub fn Machine.gif_mask(mut m: Machine, on: bool) {
-    let held = m.gs.gif.holds_path3()
+pub fn Machine.gif_mask(mut m: Machine, on: bool) needs { std.Unsafe, Host } {
     m.gs.gif.vif_mask = on
-    if held && !m.gs.gif.holds_path3() { m.dma_go(GIF, 8) }
+    m.gs.let_go()
+    m.gs_news()
 }
 
 /// The time that was planned with `Event.Gs` has come.

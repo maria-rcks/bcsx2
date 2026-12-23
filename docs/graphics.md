@@ -15,6 +15,8 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 |---|---|
 | SIGNAL and LABEL change only the masked bits of SIGLBLID, SIGNAL sets CSR bit 0 | tested: `gs/signal`, `gs/label` |
 | Packed, list and image packets, and Q being 1 after each tag | documented |
+| A masked path 3 puts up to 16 quadwords into its FIFO, and a transfer that fits ends | documented. The status bits meanwhile are assumed (6) |
+| A path waits while another is inside a packet. Only images of path 3 can be cut, in intermittent mode | documented |
 | A second SIGNAL waits until the first is cleared | assumed |
 | Writing PRIM empties the vertex queue | assumed |
 | XYZ3 and XYZF3 move the queue on and draw nothing | documented |

@@ -1,6 +1,6 @@
 # Programs that draw, read their picture back and print it. Needs ps2dev (PS2SDK set).
 # On a console: ps2client execee host:pixels.elf > pixels.txt
-NAMES = pixels values textures colors depth
+NAMES = pixels values textures colors depth paths
 CC = mips64r5900el-ps2-elf-gcc
 
 all: $(NAMES:=.elf)
