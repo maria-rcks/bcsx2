@@ -3,7 +3,7 @@ namespace bcsx2
 
 const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace]
-                 [--png FILE] [--tape FILE] FILE.elf
+                 [--png FILE] [--tape FILE] FILE.elf | FILE.irx
            bcsx2 play [--png DIR] [--field N] [--sums] [--times N] TAPE
       --png FILE   write the last picture
       --tape FILE  record everything that the graphics chip gets, for `play`
@@ -47,18 +47,27 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         let m = Machine.new(mem)
         m.trace = trace
-        let .Some(entry) = m.load_elf(file) else {
-            std.sys.Stdio.eprintln("bcsx2: $path isn't a program for this console")
-            return 1
+        m.iop_boot()
+        if is_module(file) {
+            if !m.iop_start_alone(file, path) {
+                std.sys.Stdio.eprintln("bcsx2: $path can't be loaded by the second processor")
+                return 1
+            }
+        } else {
+            let .Some(entry) = m.load_elf(file) else {
+                std.sys.Stdio.eprintln("bcsx2: $path isn't a program for this console")
+                return 1
+            }
+            m.start(entry)
         }
-        m.start(entry)
         if !interpret && !m.jit_open() { std.sys.Stdio.eprintln("bcsx2: no executable memory, so this will be slow") }
         m.jit.single = single
         if compare {
             let .Some(second) = Mem.open() else { return 1 }
             let check = Machine.new(second)
-            let _ = check.load_elf(file)
-            check.start(entry)
+            check.iop_boot()
+            let .Some(again) = check.load_elf(file) else { return 1 }
+            check.start(again)
             let done: u64 = 0
             while !m.stopped && done < seconds * 60 {
                 let why = m.run_compared(mut check, 4920038)

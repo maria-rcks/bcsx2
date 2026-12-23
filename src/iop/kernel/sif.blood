@@ -1,0 +1,329 @@
+/// The libraries `sifman` and `sifcmd`: transfers, messages and calls between the processors. The
+/// structures of a call lie in the memory of the modules, where these read them.
+namespace bcsx2
+
+@overflow(wrap)
+fn Machine.sif_set_list(mut m: Machine, list: u32, count: u32) -> u32 needs { std.Unsafe } {
+    let id: u32 = 0
+    if count > 64 { return 0 }
+    for i in 0u32..count {
+        let at = list + i * 16
+        let attributes = m.iop_word(at + 12)
+        let data = m.iop_take(m.iop_word(at), m.iop_word(at + 8))
+        id = m.sif_send(m.iop_word(at + 4), move data, (attributes & 4) != 0)
+    }
+    id
+}
+
+@overflow(wrap)
+fn Machine.lib_sifman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let c = m.iop.cpu
+    match n {
+        4 | 5 | 10 | 13 | 16 | 19 | 28 | 30 | 31 => m.iop_ret(0)
+        // The buffer may be filled again.
+        6 => {
+            m.sif.full = false
+            m.sif_next_from_ee()
+            m.iop_ret(0)
+        }
+        7 => m.iop_ret(m.sif_set_list(c.r[4], c.r[5]))
+        // Below 0 when it is done.
+        8 => {
+            m.iop_ret(if m.sif.waits(c.r[4]) { 1 } else { err(1) })
+        }
+        9 => {
+            let at = SCRATCH + 0x80
+            for i in 0u32..4u32 { m.iop_set_word(at + i * 4, m.iop.cpu.arg(i)) }
+            m.iop_ret(m.sif_set_list(at, 1))
+        }
+        11 | 14 | 17 | 20 => m.iop_ret(0)
+        21 => m.iop_ret(m.sif.regs[2])
+        22 => {
+            m.sif.regs[2] &= ~c.r[4]
+            m.iop_ret(m.sif.regs[2])
+        }
+        23 => m.iop_ret(m.sif.smflag)
+        24 => {
+            m.sif.smflag |= c.r[4]
+            m.iop_ret(m.sif.smflag)
+        }
+        25 => m.iop_ret(m.sif.regs[0])
+        26 => m.iop_ret(m.sif.regs[1])
+        27 => {
+            m.sif.regs[1] = c.r[4]
+            m.iop_ret(c.r[4])
+        }
+        29 => m.iop_ret(1)
+        // The same, and a function that is called when it is done.
+        32 => {
+            let id = m.sif_set_list(c.r[4], c.r[5])
+            m.irq_later(c.r[6], c.r[7], 0)
+            m.iop_ret(id)
+        }
+        _ => m.iop_unknown(20, n)
+    }
+}
+
+/// `sceSifSendCmd`: completes the head of the packet and sends it behind its data.
+@overflow(wrap)
+fn Machine.command_send(mut m: Machine, id: u32, packet: u32, size: u32, from: u32, to: u32, more: u32) -> u32 needs { std.Unsafe } {
+    if size < 16 || size > 112 { return 0 }
+    let extra = if more.to_i32() > 0 { more } else { 0 }
+    m.iop_set_word(packet, (size & 0xff) | (extra << 8))
+    m.iop_set_word(packet + 4, if extra > 0 { to } else { 0 })
+    m.iop_set_word(packet + 8, id)
+    if extra > 0 {
+        let data = m.iop_take(from, extra)
+        let _ = m.sif_send(to, move data, false)
+    }
+    let data = m.iop_take(packet, size)
+    m.sif_send(m.sif.inbox, move data, true)
+}
+
+@overflow(wrap)
+fn Machine.lib_sifcmd(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let c = m.iop.cpu
+    let a0 = c.r[4]
+    let a1 = c.r[5]
+    let a2 = c.r[6]
+    let a3 = c.r[7]
+    let sp = c.r[29]
+    match n {
+        4 | 5 | 14 | 26 | 27 => m.iop_ret(0)
+        6 => m.iop_ret(m.sif.sregs[(a0 & 31).to_u64()])
+        7 => m.sif.sregs[(a0 & 31).to_u64()] = a1
+        8 => {
+            m.sif.user_table = a0
+            m.sif.user_count = a1
+        }
+        9 => m.iop_ret(0)
+        10 => if (a0 >> 31) != 0 { m.sif.handlers.insert(a0, (a1, a2)) } else if m.sif.user_table != 0 && a0 < m.sif.user_count {
+            m.iop_set_word(m.sif.user_table + a0 * 8, a1)
+            m.iop_set_word(m.sif.user_table + a0 * 8 + 4, a2)
+        }
+        11 => {
+            let _ = m.sif.handlers.remove(a0)
+            if (a0 >> 31) == 0 && m.sif.user_table != 0 && a0 < m.sif.user_count { m.iop_set_word(m.sif.user_table + a0 * 8, 0) }
+        }
+        12 | 13 | 28 | 29 => {
+            let id = m.command_send(a0, a1, a2, a3, m.iop_word(sp + 16), m.iop_word(sp + 20))
+            if n >= 28 { m.irq_later(m.iop_word(sp + 24), m.iop_word(sp + 28), 0) }
+            m.iop_ret(id)
+        }
+        // Calls from here to the main processor.
+        15 => m.rpc_request(a0, 0x80000009, [a0, a1, 0, 0, 0, 0, 0], (a2 & 1) != 0, 0, 0)
+        16 => {
+            let ending = m.iop_word(sp + 28)
+            m.iop_set_word(a0 + 28, ending)
+            m.iop_set_word(a0 + 32, m.iop_word(sp + 32))
+            let sender = m.iop_word(a0 + 36)
+            m.rpc_request(a0, 0x8000000a, [a0, a1, m.iop_word(sp + 16), m.iop_word(sp + 20), m.iop_word(sp + 24), 1, sender], (a2 & 1) != 0, a3, m.iop_word(sp + 16))
+        }
+        17 => {
+            // A server: number, function, buffer, and a second pair for cancelling. It hangs from its queue.
+            let queue = m.iop_word(sp + 24)
+            m.rpc_register(a0, a1, a2, a3, m.iop_word(sp + 16), m.iop_word(sp + 20), queue)
+        }
+        18 => m.iop_ret(if m.iop.k.services.open_calls.contains(a0) { 1 } else { 0 })
+        19 => m.rpc_queue(a0, a1)
+        20 => m.iop_ret(m.rpc_next(a0))
+        21 => m.rpc_serve(a0, 0, false)
+        22 => m.rpc_loop(a0)
+        // Fetches data of the main processor into this one.
+        23 => m.rpc_request(a0, 0x8000000c, [a0, a1, a2, a3, 0, 0, 0], (m.iop_word(sp + 16) & 1) != 0, 0, 0)
+        24 => {
+            let before = a1 + 8
+            m.iop_ret(0)
+            for _i in 0u32..200u32 {
+                let at = m.iop_word(before)
+                if at == 0 { return }
+                if at == a0 {
+                    m.iop_set_word(before, m.iop_word(at + 56))
+                    return m.iop_ret(a0)
+                }
+                before = at + 56
+            }
+        }
+        25 => {
+            m.iop.k.services.queue_drop(a0)
+            m.iop_ret(a0)
+        }
+        _ => m.iop_unknown(21, n)
+    }
+}
+
+fn Services.queue_drop(mut s: Services, queue: u32) { s.queues.retain({ q => q != queue }) }
+fn Services.call_over(mut s: Services, client: u32) { s.open_calls.retain({ x => x != client }) }
+
+// ---- The side that is called
+
+@overflow(wrap)
+fn Machine.rpc_queue(mut m: Machine, queue: u32, thread: u32) needs { std.Unsafe } {
+    let w = [thread, 0u32, 0u32, 0u32, 0u32, 0u32]
+    for i in 0u32..6u32 { m.iop_set_word(queue + i * 4, w[i.to_u64()]) }
+    if !m.iop.k.services.queues.contains(queue) { m.iop.k.services.queues.push(queue) }
+}
+@overflow(wrap)
+fn Machine.rpc_register(mut m: Machine, server: u32, id: u32, entry: u32, buffer: u32, other: u32, other_buffer: u32, queue: u32) needs { std.Unsafe } {
+    for i in 0u32..17u32 { m.iop_set_word(server + i * 4, 0) }
+    m.iop_set_word(server, id)
+    m.iop_set_word(server + 4, entry)
+    m.iop_set_word(server + 8, buffer)
+    m.iop_set_word(server + 16, other)
+    m.iop_set_word(server + 20, other_buffer)
+    m.iop_set_word(server + 64, queue)
+    let before = queue + 8
+    for _i in 0u32..200u32 {
+        let at = m.iop_word(before)
+        if at == 0 { break }
+        before = at + 56
+    }
+    m.iop_set_word(before, server)
+}
+
+/// The main processor looks for a server. 0 tells it to ask again.
+@overflow(wrap)
+fn Machine.rpc_bind(mut m: Machine, w: [u32; 16]) needs { std.Unsafe } {
+    let r = rpc_reply(w, 0x80000009)
+    for q in m.iop.k.services.queues {
+        let at = m.iop_word(q + 8)
+        for _i in 0u32..200u32 {
+            if at == 0 { break }
+            if m.iop_word(at) == w[8] {
+                r[9] = at
+                r[10] = m.iop_word(at + 8)
+                r[11] = m.iop_word(at + 20)
+            }
+            at = m.iop_word(at + 56)
+        }
+    }
+    m.sif_message(r, 0, [])
+}
+/// The end of a call: the same names that the call came with.
+fn rpc_reply(w: [u32; 16], of: u32) -> [u32; 16] {
+    let r: [u32; 16] = [0; 16]
+    r[0] = 64
+    r[2] = 0x80000008
+    r[4] = w[4]
+    r[5] = w[5]
+    r[6] = w[6]
+    r[7] = w[7]
+    r[8] = of
+    r
+}
+
+/// The main processor calls a server: the call goes to the end of the queue, and its thread wakes up.
+@overflow(wrap)
+fn Machine.rpc_call(mut m: Machine, w: [u32; 16]) needs { std.Unsafe } {
+    let server = w[13]
+    let queue = m.iop_word(server + 64)
+    if server == 0 || queue == 0 { return m.miss("sif.call.server") }
+    m.iop_set_word(server + 12, w[9])
+    m.iop_set_word(server + 28, w[7])
+    m.iop_set_word(server + 32, w[5])
+    m.iop_set_word(server + 36, w[8])
+    m.iop_set_word(server + 40, w[10])
+    m.iop_set_word(server + 44, w[11])
+    m.iop_set_word(server + 48, w[12])
+    m.iop_set_word(server + 52, w[4])
+    m.iop_set_word(server + 60, 0)
+    // The name of the call goes back with its end, and has no place in the structure.
+    m.iop.k.services.call_ids.insert(server, w[6])
+    if m.iop_word(queue + 12) == 0 { m.iop_set_word(queue + 12, server) } else { m.iop_set_word(m.iop_word(queue + 16) + 60, server) }
+    m.iop_set_word(queue + 16, server)
+    let thread = m.iop_word(queue)
+    if thread.to_i32() > 0 && m.iop_word(queue + 4) == 0 {
+        let i = m.iop.k.thread(thread)
+        if i != 0 { m.thread_wakeup(i) }
+    }
+}
+/// Data of this side that the main processor wants.
+fn Machine.rpc_fetch(mut m: Machine, w: [u32; 16]) needs { std.Unsafe } {
+    let r = rpc_reply(w, 0x8000000c)
+    let data = m.iop_take(w[8], w[10])
+    m.sif_message(r, w[9], move data)
+}
+
+/// The next call in a queue, or 0.
+@overflow(wrap)
+fn Machine.rpc_next(mut m: Machine, queue: u32) -> u32 needs { std.Unsafe } {
+    let server = m.iop_word(queue + 12)
+    m.iop_set_word(queue + 4, if server == 0 { 0 } else { 1 })
+    if server != 0 { m.iop_set_word(queue + 12, m.iop_word(server + 60)) }
+    server
+}
+@overflow(wrap)
+fn Machine.rpc_serve(mut m: Machine, server: u32, queue: u32, again: bool) needs { std.Unsafe } {
+    let a = [m.iop_word(server + 36), m.iop_word(server + 8), m.iop_word(server + 12), 0u32]
+    m.iop_run(m.iop_word(server + 4), a, Frame { after: .Serve, a: server, b: queue, c: if again { 1 } else { 0 } })
+}
+/// `sceSifRpcLoop`: never returns. Without a call the thread sleeps in front of this same function.
+fn Machine.rpc_loop(mut m: Machine, queue: u32) needs { std.Unsafe } {
+    let server = m.rpc_next(queue)
+    if server != 0 { return m.rpc_serve(server, queue, true) }
+    m.iop.cpu.r[31] = m.iop.cpu.pc
+    m.iop.cpu.r[4] = queue
+    m.iop.cpu.jump(m.iop_stub(21, 22))
+    let now = m.iop.k.current
+    if m.iop.k.threads[now].wakeups > 0 { m.iop.k.threads[now].wakeups -= 1 } else { m.block_iop(ON_WAKEUP, 0) }
+}
+/// A server's function is back. Its answer is where the data for the caller lies.
+@overflow(wrap)
+fn Machine.rpc_served(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe } {
+    let server = f.a
+    let size = if x == 0 { 0 } else { m.iop_word(server + 44) }
+    let r: [u32; 16] = [0; 16]
+    r[0] = 64 | (size << 8)
+    r[2] = 0x80000008
+    r[7] = m.iop_word(server + 28)
+    r[8] = 0x8000000a
+    let data = m.iop_take(x, size)
+    if m.iop_word(server + 48) != 0 {
+        r[4] = m.iop_word(server + 52)
+        r[5] = m.iop_word(server + 32)
+        r[6] = m.iop.k.services.call_ids.lookup(server) ?? 0
+        m.sif_message(r, m.iop_word(server + 40), move data)
+    } else {
+        // Nobody waits for the end: the packet itself is overwritten to say so.
+        if data.len() > 0 { let _ = m.sif_send(m.iop_word(server + 40), move data, false) }
+        let _ = m.sif_send(m.iop_word(server + 32), words_to_bytes(r), false)
+    }
+    if f.c != 0 { m.rpc_loop(f.b) }
+}
+
+// ---- The side that calls
+
+/// Sends a request to the main processor and waits for its end, unless `on` says to go on.
+@overflow(wrap)
+fn Machine.rpc_request(mut m: Machine, client: u32, id: u32, a: [u32; 7], on: bool, from: u32, size: u32) needs { std.Unsafe } {
+    m.iop.k.services.call_id += 1
+    let w: [u32; 16] = [0; 16]
+    w[0] = 64
+    w[2] = id
+    w[4] = 6
+    w[5] = client
+    w[6] = m.iop.k.services.call_id
+    for i in 0u64..7u64 { w[7 + i] = a[i] }
+    let data = m.iop_take(from, if from == 0 { 0 } else { size })
+    if id == 0x80000009 { m.iop_set_word(client + 36, 0) }
+    m.iop.k.services.open_calls.push(client)
+    if data.len() > 0 {
+        w[0] = 64 | (size << 8)
+        w[1] = m.iop_word(client + 20)
+    }
+    m.sif_message(w, m.iop_word(client + 20), move data)
+    m.iop_ret(0)
+    if !on { m.block_iop(ON_CALL, client) }
+}
+@overflow(wrap)
+fn Machine.rpc_ended(mut m: Machine, w: [u32; 16]) needs { std.Unsafe } {
+    let client = w[7]
+    if w[8] == 0x80000009 {
+        m.iop_set_word(client + 36, w[9])
+        m.iop_set_word(client + 20, w[10])
+        m.iop_set_word(client + 24, w[11])
+    }
+    m.iop.k.services.call_over(client)
+    if w[8] == 0x8000000a { m.irq_later(m.iop_word(client + 28), m.iop_word(client + 32), 0) }
+    m.threads_wake(ON_CALL, client)
+}

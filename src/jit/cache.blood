@@ -26,7 +26,7 @@ pub extern service CacheMac {
     fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
 }
 
-@derive(Copy) struct Block { pc: u32, words: u32, source: u32, code: u64 }
+@derive(Copy) struct Translation { pc: u32, words: u32, source: u32, code: u64 }
 @derive(Copy) struct Far { at: u64, pc: u32 }
 
 pub struct Jit {
@@ -41,7 +41,7 @@ pub struct Jit {
     first: u64 = 0
     table: u64 = 0
     faults: u64 = 0
-    blocks: Vec<Block>
+    blocks: Vec<Translation>
     source: Vec<u32>
     /// Block number plus one by address, or 0 where the first instruction has to be interpreted.
     by_pc: Map<u32, u32>
@@ -246,7 +246,7 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     let n = m.jit.blocks.len().to_u32()
     let source = m.jit.source.len().to_u32()
     for i in 0u32..t.words { m.jit.source.push(words[i.to_u64()]) }
-    m.jit.blocks.push(Block { pc, words: t.words, source, code: at })
+    m.jit.blocks.push(Translation { pc, words: t.words, source, code: at })
     m.jit.by_pc.insert(pc, n + 1)
     m.jit.translated += 1
     at

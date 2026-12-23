@@ -1,0 +1,292 @@
+/// Files for the modules (`ioman`): our own devices, and those that modules add.
+namespace bcsx2
+
+/// Our own devices, or `Module` for one that a module added.
+@derive(Copy, Eq) pub enum DeviceKind { Terminal, Rom, Disc, Card, Module }
+pub struct Device { name: str, kind: DeviceKind, at: u32 = 0 }
+pub struct Listed { pub name: str, pub size: u32, pub folder: bool, pub date: [u8; 8] = [0; 8] }
+pub struct OpenFile {
+    kind: DeviceKind = DeviceKind.Terminal
+    used: bool = false
+    /// The structure that a module's functions get.
+    guest: u32 = 0
+    /// First sector on the disc, or the number that the card's file system gave.
+    first: u32 = 0
+    size: u32 = 0
+    at: u32 = 0
+    mode: u32 = 0
+    list: Vec<Listed>
+}
+
+fn Machine.devices_start(mut m: Machine) {
+    m.iop.k.devices.push(Device { name: "tty", kind: .Terminal })
+    m.iop.k.devices.push(Device { name: "rom", kind: .Rom })
+    m.iop.k.devices.push(Device { name: "cdrom", kind: .Disc })
+    for _i in 0..32 { m.iop.k.files.push(OpenFile { list: [] }) }
+    m.iop.k.files[0].used = true
+    m.iop.k.files[1].used = true
+}
+
+/// "cdrom0:\A;1" as the device, its number, and the rest.
+fn path_parts(path: str) -> Option<(str, u32, str)> {
+    let colon = path.find(":") ?? return .None
+    let end = colon
+    while end > 0 && path.byte(end - 1) >= 0x30 && path.byte(end - 1) <= 0x39 { end -= 1 }
+    let unit = std.num.parse_u64(path[end..colon]) ?? 0
+    let name = path[..end].clone()
+    .Some((name.trim(), (unit & 0xff).to_u32(), path[colon + 1..].clone()))
+}
+
+fn IopKernel.device_at(k: IopKernel, name: str) -> Option<u64> { k.devices.find_index({ x => x.name == name }) }
+fn IopKernel.device_drop(mut k: IopKernel, name: str, at: u32) { k.devices.retain({ d => d.name != name && d.at != at }) }
+
+/// A whole file from one of our devices, and the time that reading it takes.
+fn Machine.file_whole(mut m: Machine, path: str) -> Option<(Vec<u8>, u64)> needs { std.Unsafe, Host } {
+    let .Some((device, unit, rest)) = path_parts(path) else { return .None }
+    let .Some(d) = m.iop.k.device_at(device) else {
+        m.miss("iop.device.$device")
+        return .None
+    }
+    match m.iop.k.devices[d].kind {
+        .Disc => {
+            let .Some(f) = m.disc_find(rest) else { return .None }
+            let time = m.disc_cost(f.0, (f.1 + 2047) / 2048)
+            .Some((m.disc_bytes(f.0, 0, f.1), time))
+        }
+        .Card => m.card_whole(unit, rest)
+        _ => {
+            m.miss("iop.load.$device")
+            .None
+        }
+    }
+}
+
+/// Functions of a driver by their place in its table.
+const D_INIT: u32 = 0
+const D_FORMAT: u32 = 2
+const D_OPEN: u32 = 3
+const D_CLOSE: u32 = 4
+const D_READ: u32 = 5
+const D_WRITE: u32 = 6
+const D_LSEEK: u32 = 7
+const D_IOCTL: u32 = 8
+const D_REMOVE: u32 = 9
+const D_MKDIR: u32 = 10
+const D_RMDIR: u32 = 11
+const D_DOPEN: u32 = 12
+const D_DCLOSE: u32 = 13
+const D_DREAD: u32 = 14
+const D_GETSTAT: u32 = 15
+const D_CHSTAT: u32 = 16
+
+fn IopKernel.free_file(k: IopKernel) -> u64 { k.files.find_index({ f => !f.used }) ?? 0 }
+
+@overflow(wrap)
+fn Machine.lib_ioman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let c = m.iop.cpu
+    let a = [c.r[4], c.r[5], c.r[6], c.r[7]]
+    match n {
+        4 => m.io_by_name(D_OPEN, a, false)
+        5 => m.io_by_number(D_CLOSE, a, false)
+        6 => m.io_by_number(D_READ, a, false)
+        7 => m.io_by_number(D_WRITE, a, false)
+        8 => m.io_by_number(D_LSEEK, a, false)
+        9 => m.io_by_number(D_IOCTL, a, false)
+        10 => m.io_by_name(D_REMOVE, a, false)
+        11 => m.io_by_name(D_MKDIR, a, false)
+        12 => m.io_by_name(D_RMDIR, a, false)
+        13 => m.io_by_name(D_DOPEN, a, false)
+        14 => m.io_by_number(D_DCLOSE, a, false)
+        15 => m.io_by_number(D_DREAD, a, false)
+        16 => m.io_by_name(D_GETSTAT, a, false)
+        17 => m.io_by_name(D_CHSTAT, a, false)
+        18 => m.io_by_name(D_FORMAT, a, false)
+        20 => {
+            let name = m.iop_text(m.iop_word(a[0]), 32)
+            m.iop.k.device_drop(name, 0xffffffff)
+            m.iop.k.devices.push(Device { name: move name, kind: .Module, at: a[0] })
+            m.iop_run(m.iop_word(m.iop_word(a[0] + 16)), [a[0], 0, 0, 0], Frame { after: .Driver, a: D_INIT, b: a[0] })
+        }
+        21 => {
+            let name = m.iop_text(a[0], 32)
+            let .Some(d) = m.iop.k.device_at(name) else { return m.iop_ret(err(1)) }
+            let at = m.iop.k.devices[d].at
+            m.iop.k.device_drop(name, 0xffffffff)
+            m.iop_ret(0)
+            if at != 0 { m.iop_run(m.iop_word(m.iop_word(at + 16) + 4), [at, 0, 0, 0], Frame { after: .Answer }) }
+        }
+        _ => m.iop_unknown(17, n)
+    }
+}
+
+/// What a driver of a module answered to operation `f.a` on file `f.b`.
+@overflow(wrap)
+fn Machine.driver_answered(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe } {
+    let bad = x.to_i32() < 0
+    if f.a == D_INIT {
+        if bad { m.iop.k.device_drop("", f.b) }
+        return m.iop_ret(if bad { err(1) } else { 0 })
+    }
+    let i = f.b.to_u64()
+    if f.a == D_OPEN || f.a == D_DOPEN {
+        if bad { m.file_free(i) } else { m.iop_ret(f.b) }
+        return
+    }
+    if f.c != 0 || f.a == D_CLOSE || f.a == D_DCLOSE { m.file_free(i) }
+}
+fn Machine.file_free(mut m: Machine, i: u64) {
+    if m.iop.k.files[i].guest != 0 { let _ = m.memory_give(m.iop.k.files[i].guest) }
+    m.iop.k.files[i] = OpenFile { list: [] }
+}
+
+/// Operations that name a file. With `ee`, results go to an address of the main processor.
+@overflow(wrap)
+fn Machine.io_by_name(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { std.Unsafe, Host } {
+    let path = m.iop_text(a[0], 255)
+    if m.trace { m.note("iop file $op $path") }
+    let .Some((device, unit, rest)) = path_parts(path) else { return m.iop_ret(err(19)) }
+    let .Some(d) = m.iop.k.device_at(device) else {
+        m.miss("iop.device.$device")
+        return m.iop_ret(err(19))
+    }
+    let i = m.iop.k.free_file()
+    if i == 0 { return m.iop_ret(err(24)) }
+    let kind = m.iop.k.devices[d].kind
+    if kind == .Module {
+        // The rest of the name lies in the caller's text, behind the colon.
+        let name = a[0] + (path.find(":") ?? 0).to_u32() + 1
+        let at = m.iop.k.devices[d].at
+        let guest = m.memory_take(1, 16, 0)
+        m.iop_set_word(guest, if op == D_DOPEN { 8 } else { a[1] })
+        m.iop_set_word(guest + 4, unit)
+        m.iop_set_word(guest + 8, at)
+        m.iop_set_word(guest + 12, 0)
+        m.iop.k.files[i] = OpenFile { kind, used: true, guest, list: [] }
+        let entry = m.iop_word(m.iop_word(at + 16) + op * 4)
+        return m.iop_run(entry, [guest, name, a[1], a[2]], Frame { after: .Driver, a: op, b: i.to_u32(), c: 1 })
+    }
+    match kind {
+        .Disc => match op {
+            D_OPEN | D_DOPEN => {
+                let .Some(f) = m.disc_find(rest) else {
+                    let time = m.disc_cost(16, 1)
+                    m.iop_ret(err(2))
+                    return m.iop_pause(time, Frame { after: .Answer })
+                }
+                if f.2 != (op == D_DOPEN) { return m.iop_ret(err(2)) }
+                let list = if f.2 { m.disc_list(f.0, f.1) } else { [] }
+                let time = m.disc_cost(f.0, 1)
+                m.iop.k.files[i] = OpenFile { kind, used: true, first: f.0, size: f.1, mode: a[1], list: move list }
+                m.iop_ret(i.to_u32())
+                m.iop_pause(time, Frame { after: .Answer })
+            }
+            D_GETSTAT => {
+                let .Some(f) = m.disc_find(rest) else { return m.iop_ret(err(2)) }
+                m.stat_write(a[1], ee, f.2, f.1, [0; 8])
+                m.iop_ret(0)
+            }
+            _ => m.iop_ret(err(30))
+        }
+        .Card => m.card_io(op, unit, rest, a, i, ee)
+        .Terminal => {
+            m.iop.k.files[i] = OpenFile { kind, used: true, list: [] }
+            m.iop_ret(i.to_u32())
+        }
+        _ => {
+            if op == D_OPEN || op == D_DOPEN { m.miss("iop.rom.$rest") }
+            m.iop_ret(err(2))
+        }
+    }
+}
+
+/// Where `n` bytes at `at` lie in the host, or 0 when they don't fit into the memory of that side.
+fn Machine.room(m: Machine, at: u32, n: u32, ee: bool) -> u64 {
+    if ee {
+        let from = (at & 0x1ffffff).to_u64()
+        return if from + n.to_u64() <= RAM_SIZE { m.mem.ram + from } else { 0 }
+    }
+    let from = (at & 0x1fffff).to_u64()
+    if from + n.to_u64() <= IOP_RAM_SIZE { m.mem.iop + from } else { 0 }
+}
+
+@overflow(wrap)
+fn Machine.stat_write(mut m: Machine, to: u32, ee: bool, folder: bool, size: u32, date: [u8; 8]) needs { std.Unsafe } {
+    let at = m.room(to, 40, ee)
+    if at == 0 { return }
+    for i in 0u64..10u64 { poke32(at + i * 4, 0) }
+    poke32(at, if folder { 0x25 } else { 0x15 })
+    poke32(at + 8, size)
+    for i in 0u64..8u64 { for k in 0u64..3u64 { poke8(at + 12 + k * 8 + i, date[i]) } }
+}
+
+@overflow(wrap)
+fn Machine.io_by_number(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { std.Unsafe, Host } {
+    let i = a[0].to_u64()
+    if i >= m.iop.k.files.len() || !m.iop.k.files[i].used { return m.iop_ret(err(9)) }
+    let kind = m.iop.k.files[i].kind
+    if kind == .Module {
+        let guest = m.iop.k.files[i].guest
+        let entry = m.iop_word(m.iop_word(m.iop_word(guest + 8) + 16) + op * 4)
+        return m.iop_run(entry, [guest, a[1], a[2], a[3]], Frame { after: .Driver, a: op, b: a[0] })
+    }
+    if op == D_CLOSE || op == D_DCLOSE {
+        if kind == .Card { m.card_close(m.iop.k.files[i].first) }
+        if i > 1 { m.file_free(i) }
+        return m.iop_ret(0)
+    }
+    if op == D_DREAD {
+        let at = m.iop.k.files[i].at.to_u64()
+        if at >= m.iop.k.files[i].list.len() { return m.iop_ret(0) }
+        let to = m.room(a[1], 300, ee)
+        if to == 0 { return m.iop_ret(err(14)) }
+        let name = m.iop.k.files[i].list[at].name.clone()
+        let folder = m.iop.k.files[i].list[at].folder
+        let size = m.iop.k.files[i].list[at].size
+        m.stat_write(a[1], ee, folder, size, m.iop.k.files[i].list[at].date)
+        let long = if name.len() > 255 { 255u64 } else { name.len() }
+        for k in 0u64..long { poke8(to + 40 + k, name.byte(k)) }
+        poke8(to + 40 + long, 0)
+        m.iop.k.files[i].at += 1
+        return m.iop_ret(if long == 0 { 1 } else { long.to_u32() })
+    }
+    if op == D_LSEEK {
+        let base = match a[2] { 0 => 0, 1 => m.iop.k.files[i].at, _ => m.iop.k.files[i].size }
+        let to = base + a[1]
+        if to.to_i32() < 0 { return m.iop_ret(err(22)) }
+        m.iop.k.files[i].at = to
+        return m.iop_ret(to)
+    }
+    if op != D_READ && op != D_WRITE { return m.iop_ret(err(22)) }
+    let host = m.room(a[1], a[2], ee)
+    if host == 0 { return m.iop_ret(err(14)) }
+    match kind {
+        .Terminal => {
+            if op == D_READ { return m.iop_ret(0) }
+            for k in 0u64..a[2].to_u64() { m.out.push_byte(peek8(host + k)) }
+            m.iop_ret(a[2])
+        }
+        .Disc => {
+            if op == D_WRITE { return m.iop_ret(err(30)) }
+            let at = m.iop.k.files[i].at
+            let left = if at < m.iop.k.files[i].size { m.iop.k.files[i].size - at } else { 0 }
+            let n = if a[2] < left { a[2] } else { left }
+            let first = m.iop.k.files[i].first
+            m.iop.k.files[i].at = at + n
+            m.iop_ret(n)
+            if n == 0 { return }
+            m.disc_copy(host, first, at, n)
+            let time = m.disc_cost(first + at / 2048, (at % 2048 + n + 2047) / 2048)
+            m.iop_pause(time, Frame { after: .Answer })
+        }
+        .Card => {
+            let handle = m.iop.k.files[i].first
+            let at = m.iop.k.files[i].at
+            let (n, time) = if op == D_READ { m.card_read(handle, at, host, a[2]) } else { m.card_write(handle, at, host, a[2]) }
+            if n.to_i32() > 0 { m.iop.k.files[i].at = at + n }
+            if m.iop.k.files[i].at > m.iop.k.files[i].size { m.iop.k.files[i].size = m.iop.k.files[i].at }
+            m.iop_ret(n)
+            m.iop_pause(time, Frame { after: .Answer })
+        }
+        _ => m.iop_ret(err(9))
+    }
+}

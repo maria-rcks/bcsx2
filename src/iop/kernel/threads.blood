@@ -1,0 +1,805 @@
+/// Threads of the second processor and what they wait for: semaphores, event flags, message boxes,
+/// pools and time. The answers and their errors are those that ps2autotests recorded on a console.
+namespace bcsx2
+
+const T_RUN: u32 = 1
+const T_READY: u32 = 2
+const T_WAIT: u32 = 4
+const T_SUSPEND: u32 = 8
+const T_DORMANT: u32 = 16
+pub const ON_WAKEUP: u32 = 1
+pub const ON_DELAY: u32 = 2
+const ON_SEMAPHORE: u32 = 3
+const ON_FLAG: u32 = 4
+const ON_BOX: u32 = 5
+const ON_VPOOL: u32 = 6
+const ON_FPOOL: u32 = 7
+/// Two that a program never sees.
+pub const ON_VBLANK: u32 = 8
+pub const ON_DISC: u32 = 9
+pub const ON_CALL: u32 = 10
+
+pub struct IopThread {
+    id: u32 = 0
+    status: u32 = 0
+    attr: u32 = 0
+    option: u32 = 0
+    entry: u32 = 0
+    stack: u32 = 0
+    stack_size: u32 = 0
+    first_priority: u32 = 0
+    priority: u32 = 0
+    waits_on: u32 = 0
+    wait_id: u32 = 0
+    /// Bits and mode of an event flag, the size from a pool, or where a message goes.
+    want: u32 = 0
+    mode: u32 = 0
+    result: u32 = 0
+    until: u64 = NEVER
+    wakeups: u32 = 0
+    turn: i64 = 0
+    saved: IopCpu = IopCpu {}
+    frames: Vec<Frame>
+}
+@derive(Copy) pub struct IopSema { id: u32, attr: u32, option: u32, count: i32, most: i32, first: i32 }
+@derive(Copy) pub struct IopFlag { id: u32, attr: u32, option: u32, bits: u32, first: u32 }
+@derive(Copy) pub struct IopBox { id: u32, attr: u32, option: u32, count: u32 = 0, newest: u32 = 0 }
+/// Blocks of one size (`size` not 0) or of any, out of a heap.
+pub struct IopPool { id: u32, attr: u32, option: u32, size: u32, total: u32, at: u32, heap: u32, free: Vec<u32>, fixed: bool }
+@derive(Copy) pub struct IopAlarm { id: u32, at: u64, entry: u32, arg: u32 }
+
+/// A number that was never given out before, so that an old one is never taken for a new thing.
+@overflow(wrap)
+fn IopKernel.new_id(mut k: IopKernel) -> u32 {
+    k.next_id += 1
+    k.next_id
+}
+
+fn IopKernel.alarm_over(mut k: IopKernel, id: u32) { k.alarms.retain({ a => a.id != id || a.at != NEVER }) }
+fn IopKernel.alarm_drop(mut k: IopKernel, entry: u32, arg: u32) { k.alarms.retain({ a => !(a.entry == entry && a.arg == arg) }) }
+fn IopKernel.flag_at(k: IopKernel, id: u32) -> Option<u64> { k.flags.find_index({ x => x.id == id }) }
+fn IopKernel.flag_drop(mut k: IopKernel, id: u32) { k.flags.retain({ x => x.id != id }) }
+fn IopKernel.box_at(k: IopKernel, id: u32) -> Option<u64> { k.boxes.find_index({ x => x.id == id }) }
+fn IopKernel.box_drop(mut k: IopKernel, id: u32) { k.boxes.retain({ x => x.id != id }) }
+fn IopKernel.pool_at(k: IopKernel, id: u32, fixed: bool) -> Option<u64> { k.pools.find_index({ x => x.id == id && x.fixed == fixed }) }
+fn IopKernel.pool_drop(mut k: IopKernel, id: u32) { k.pools.retain({ x => x.id != id }) }
+
+// ---- Who runs
+
+/// The first of all ready threads, or 0.
+fn IopKernel.best(k: IopKernel) -> u64 {
+    let best: u64 = 0
+    for i in 1..k.threads.len() {
+        if k.threads[i].status != T_READY { continue }
+        if best == 0 || k.threads[i].priority < k.threads[best].priority
+            || (k.threads[i].priority == k.threads[best].priority && k.threads[i].turn < k.threads[best].turn) { best = i }
+    }
+    best
+}
+
+/// Gives the processor to the first ready thread if it comes before the running one.
+pub fn Machine.schedule_iop(mut m: Machine) {
+    if m.iop.k.in_irq { return }
+    let best = m.iop.k.best()
+    let now = m.iop.k.current
+    if now != 0 && m.iop.k.threads[now].status == T_RUN {
+        if best == 0 || m.iop.k.threads[best].priority >= m.iop.k.threads[now].priority { return }
+        m.iop.k.threads[now].status = T_READY
+        m.iop.k.turns += 1
+        m.iop.k.threads[now].turn = -m.iop.k.turns
+    }
+    if now != 0 { m.iop.k.threads[now].saved = m.iop.cpu }
+    m.iop.k.current = best
+    m.iop.limit = 0
+    if best == 0 { return }
+    m.iop.k.threads[best].status = T_RUN
+    let saved = m.iop.k.threads[best].saved
+    m.iop.cpu = saved
+}
+
+fn IopKernel.ready(mut k: IopKernel, i: u64) {
+    k.turns += 1
+    k.threads[i].turn = k.turns
+    k.threads[i].status = if (k.threads[i].status & T_SUSPEND) != 0 { T_SUSPEND } else { T_READY }
+    k.threads[i].waits_on = 0
+    k.threads[i].wait_id = 0
+    k.threads[i].until = NEVER
+}
+
+/// The running thread waits. Its answer is what was set with `iop_ret`, unless whoever wakes it says otherwise.
+pub fn Machine.block_iop(mut m: Machine, on: u32, id: u32) {
+    let now = m.iop.k.current
+    if now == 0 || m.iop.k.in_irq { return }
+    m.iop.k.turns += 1
+    m.iop.k.threads[now].turn = m.iop.k.turns
+    m.iop.k.threads[now].status = T_WAIT
+    m.iop.k.threads[now].waits_on = on
+    m.iop.k.threads[now].wait_id = id
+    m.schedule_iop()
+}
+
+/// Ends the wait of thread `i` with `answer`. Whoever calls this lets the threads be scheduled again.
+fn IopKernel.release(mut k: IopKernel, i: u64, answer: u32) {
+    k.threads[i].saved.r[2] = answer
+    k.ready(i)
+}
+/// Wakes everyone who waits on exactly this.
+pub fn Machine.threads_wake(mut m: Machine, on: u32, id: u32) {
+    for i in 1..m.iop.k.threads.len() {
+        if m.iop.k.threads[i].waits_on == on && m.iop.k.threads[i].wait_id == id { m.iop.k.ready(i) }
+    }
+}
+
+/// The first thread that waits on this, by time or by priority, or 0.
+fn IopKernel.waiter(k: IopKernel, on: u32, id: u32, by_priority: bool) -> u64 {
+    let best: u64 = 0
+    for i in 1..k.threads.len() {
+        if k.threads[i].waits_on != on || k.threads[i].wait_id != id { continue }
+        if best == 0 || (by_priority && k.threads[i].priority < k.threads[best].priority)
+            || ((!by_priority || k.threads[i].priority == k.threads[best].priority) && k.threads[i].turn < k.threads[best].turn) { best = i }
+    }
+    best
+}
+fn IopKernel.waiters(k: IopKernel, on: u32, id: u32) -> u32 {
+    let n: u32 = 0
+    for t in k.threads { if t.waits_on == on && t.wait_id == id { n += 1 } }
+    n
+}
+
+/// Number of a thread to its place. 0 when there is none. 0 itself is the running one.
+fn IopKernel.thread(k: IopKernel, id: u32) -> u64 {
+    if id == 0 { return k.current }
+    for i in 1..k.threads.len() { if k.threads[i].id == id && k.threads[i].status != 0 { return i } }
+    0
+}
+
+@overflow(wrap)
+pub fn Machine.thread_create(mut m: Machine, attr: u32, option: u32, entry: u32, size: u32, priority: u32) -> u32 needs { std.Unsafe, Host } {
+    if (attr & ~0xf3000008u32) != 0 { return err(401) }
+    if priority < 1 || priority > 126 { return err(403) }
+    if (entry & 3) != 0 { return err(402) }
+    if size < 0x130 { return err(404) }
+    if size > 0x200000 { return err(400) }
+    let whole = (size + 0xff) & 0xffffff00
+    let stack = m.memory_take(0, whole, 0)
+    if stack == 0 { return err(400) }
+    let _ = Host.fill(m.mem.iop + stack.to_u64(), 0xff, whole.to_u64())
+    let id = m.iop.k.new_id()
+    let t = IopThread { id, status: T_DORMANT, attr, option, entry, stack, stack_size: whole, first_priority: priority, frames: [] }
+    for i in 1..m.iop.k.threads.len() {
+        if m.iop.k.threads[i].status == 0 {
+            m.iop.k.threads[i] = move t
+            return id
+        }
+    }
+    m.iop.k.threads.push(move t)
+    id
+}
+
+/// Makes a dormant thread ready, with `a0` and `a1` as its arguments and `room` bytes of its stack left alone.
+@overflow(wrap)
+pub fn Machine.thread_begin(mut m: Machine, i: u64, a0: u32, a1: u32, room: u32) needs { std.Unsafe } {
+    let c = IopCpu {}
+    c.jump(m.iop.k.threads[i].entry)
+    c.r[4] = a0
+    c.r[5] = a1
+    c.r[29] = (m.iop.k.threads[i].stack + m.iop.k.threads[i].stack_size - room - 0x28) & 0xfffffff8
+    c.r[30] = c.r[29]
+    c.r[31] = m.iop_stub(0, CALL_THREAD_END)
+    m.iop.k.threads[i].saved = c
+    m.iop.k.threads[i].priority = m.iop.k.threads[i].first_priority
+    m.iop.k.threads[i].wakeups = 0
+    m.iop.k.threads[i].status = T_DORMANT
+    m.iop.k.threads[i].frames.clear()
+    m.iop.k.ready(i)
+}
+
+fn Machine.thread_drop(mut m: Machine, i: u64) {
+    let stack = m.iop.k.threads[i].stack
+    let _ = m.memory_give(stack)
+    m.iop.k.threads[i] = IopThread { frames: [] }
+}
+
+fn Machine.thread_exit(mut m: Machine, delete: bool) {
+    let now = m.iop.k.current
+    if now == 0 { return }
+    if m.iop.k.threads[now].id == m.iop.k.alone {
+        m.stopped = true
+        m.iop.limit = 0
+    }
+    m.iop.k.threads[now].status = T_DORMANT
+    m.schedule_iop()
+    if delete { m.thread_drop(now) }
+}
+
+@overflow(wrap)
+pub fn Machine.thread_delay(mut m: Machine, cycles: u64) {
+    let now = m.iop.k.current
+    if now == 0 || m.iop.k.in_irq { return }
+    m.iop.k.threads[now].until = m.iop.now + cycles
+    m.plan_iop_alarms()
+    m.block_iop(ON_DELAY, 0)
+}
+
+@overflow(wrap)
+fn Machine.lib_thbase(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let a0 = m.iop.cpu.arg(0)
+    let a1 = m.iop.cpu.arg(1)
+    let now = m.iop.k.current
+    // Functions for interrupts, and the others that may not be called there.
+    match n {
+        11 | 15 | 17 | 19 | 23 | 26 | 28 | 30 | 32 | 36 | 38 => if !m.iop_context(true) { return }
+        4 | 5 | 6 | 7 | 8 | 9 | 10 | 14 | 16 | 18 | 22 | 24 | 25 | 27 | 29 | 31 | 33 | 35 | 37 => if !m.iop_context(false) { return }
+        _ => {}
+    }
+    let i = m.iop.k.thread(a0)
+    match n {
+        4 => {
+            let w = [m.iop_word(a0), m.iop_word(a0 + 4), m.iop_word(a0 + 8), m.iop_word(a0 + 12), m.iop_word(a0 + 16)]
+            m.iop_ret(m.thread_create(w[0], w[1], w[2], w[3], w[4]))
+        }
+        5 => {
+            if a0 == 0 { return m.iop_ret(err(406)) }
+            if i == 0 { return m.iop_ret(err(407)) }
+            if m.iop.k.threads[i].status != T_DORMANT { return m.iop_ret(err(414)) }
+            m.thread_drop(i)
+            m.iop_ret(0)
+        }
+        6 | 7 => {
+            if a0 == 0 { return m.iop_ret(err(406)) }
+            if i == 0 { return m.iop_ret(err(407)) }
+            if m.iop.k.threads[i].status != T_DORMANT { return m.iop_ret(err(414)) }
+            m.iop_ret(0)
+            if n == 6 { m.thread_begin(i, a1, 0, 0) } else {
+                let from = m.iop.cpu.arg(2)
+                let room = (a1 + 7) & 0xfffffff8
+                let at = (m.iop.k.threads[i].stack + m.iop.k.threads[i].stack_size - room) & 0x1fffff
+                if a1 < 0x1000 { let _ = Host.copy(m.mem.iop + at.to_u64(), m.mem.iop + (from & 0x1fffff).to_u64(), a1.to_u64()) }
+                m.thread_begin(i, a1, at, room)
+            }
+            m.schedule_iop()
+        }
+        8 => m.thread_exit(false)
+        9 => m.thread_exit(true)
+        10 | 11 => {
+            if a0 == 0 || (i == now && n == 10) { return m.iop_ret(err(406)) }
+            if i == 0 { return m.iop_ret(err(407)) }
+            if m.iop.k.threads[i].status == T_DORMANT { return m.iop_ret(err(413)) }
+            m.iop.k.threads[i].status = T_DORMANT
+            m.iop.k.threads[i].waits_on = 0
+            m.iop.k.threads[i].until = NEVER
+            m.iop_ret(0)
+        }
+        12 => {
+            m.iop.k.dispatch_off = true
+            m.iop_ret(0)
+        }
+        13 => {
+            m.iop.k.dispatch_off = false
+            m.iop_ret(0)
+        }
+        14 | 15 => {
+            if a1 < 1 || a1 > 126 { return m.iop_ret(err(403)) }
+            if i == 0 { return m.iop_ret(err(407)) }
+            if m.iop.k.threads[i].status == T_DORMANT { return m.iop_ret(err(413)) }
+            m.iop_ret(0)
+            m.iop.k.threads[i].priority = a1
+            if m.iop.k.threads[i].status == T_READY {
+                m.iop.k.turns += 1
+                m.iop.k.threads[i].turn = m.iop.k.turns
+            }
+            m.schedule_iop()
+        }
+        16 | 17 => {
+            let priority = if a0 == 0 && now != 0 { m.iop.k.threads[now].priority } else { a0 }
+            if priority > 126 { return m.iop_ret(err(403)) }
+            m.iop_ret(0)
+            if n == 16 && now != 0 && m.iop.k.threads[now].priority == priority {
+                let others = false
+                for t in m.iop.k.threads { if t.status == T_READY && t.priority == priority { others = true } }
+                if !others { return }
+                m.iop.k.ready(now)
+                m.schedule_iop()
+                return
+            }
+            let first: u64 = 0
+            for k in 1..m.iop.k.threads.len() {
+                if m.iop.k.threads[k].status == T_READY && m.iop.k.threads[k].priority == priority
+                    && (first == 0 || m.iop.k.threads[k].turn < m.iop.k.threads[first].turn) { first = k }
+            }
+            if first != 0 { m.iop.k.ready(first) }
+        }
+        18 | 19 => {
+            if a0 == 0 || (i == now && i != 0) { return m.iop_ret(err(406)) }
+            if i == 0 { return m.iop_ret(err(407)) }
+            if (m.iop.k.threads[i].status & T_WAIT) == 0 { return m.iop_ret(err(416)) }
+            m.iop_ret(0)
+            m.iop.k.release(i, err(418))
+            m.schedule_iop()
+        }
+        20 => m.iop_ret(if m.iop.k.in_irq { err(100) } else { m.iop.k.threads[now].id })
+        21 | 46 => {
+            let t = if n == 46 { i } else { now }
+            let sp = if t == now { m.iop.cpu.r[29] } else { m.iop.k.threads[t].saved.r[29] }
+            m.iop_ret(sp - m.iop.k.threads[t].stack)
+        }
+        22 | 23 => {
+            if i == 0 { return m.iop_ret(err(407)) }
+            let w: [u32; 13] = [
+                m.iop.k.threads[i].attr, m.iop.k.threads[i].option, m.iop.k.threads[i].status, m.iop.k.threads[i].entry
+                m.iop.k.threads[i].stack, m.iop.k.threads[i].stack_size, 0, m.iop.k.threads[i].first_priority
+                m.iop.k.threads[i].priority, m.iop.k.threads[i].waits_on, m.iop.k.threads[i].wait_id, m.iop.k.threads[i].wakeups, 0,
+            ]
+            for k in 0u32..13u32 { m.iop_set_word(a1 + k * 4, w[k.to_u64()]) }
+            m.iop_ret(0)
+        }
+        24 => {
+            m.iop_ret(0)
+            if m.iop.k.threads[now].wakeups > 0 { m.iop.k.threads[now].wakeups -= 1 } else { m.block_iop(ON_WAKEUP, 0) }
+        }
+        25 | 26 => {
+            if i == 0 { return m.iop_ret(err(407)) }
+            if m.iop.k.threads[i].status == T_DORMANT { return m.iop_ret(err(413)) }
+            m.iop_ret(0)
+            m.thread_wakeup(i)
+        }
+        27 | 28 => {
+            if i == 0 { return m.iop_ret(err(407)) }
+            m.iop_ret(m.iop.k.threads[i].wakeups)
+            m.iop.k.threads[i].wakeups = 0
+        }
+        29 | 30 => {
+            if i == 0 { return m.iop_ret(err(407)) }
+            let was = m.iop.k.threads[i].status
+            if was == T_DORMANT { return m.iop_ret(err(413)) }
+            if (was & T_SUSPEND) != 0 { return m.iop_ret(err(415)) }
+            m.iop_ret(0)
+            m.iop.k.threads[i].status = if was == T_WAIT { T_WAIT | T_SUSPEND } else { T_SUSPEND }
+            m.schedule_iop()
+        }
+        31 | 32 => {
+            if i == 0 { return m.iop_ret(err(407)) }
+            if (m.iop.k.threads[i].status & T_SUSPEND) == 0 { return m.iop_ret(err(415)) }
+            m.iop_ret(0)
+            if m.iop.k.threads[i].status == T_SUSPEND {
+                m.iop.k.threads[i].status = T_READY
+                m.iop.k.ready(i)
+            } else { m.iop.k.threads[i].status = T_WAIT }
+            m.schedule_iop()
+        }
+        33 => {
+            m.iop_ret(0)
+            m.thread_delay(clocks(a0))
+        }
+        34 => {
+            m.iop_set_word(a0, m.iop.now.to_u32())
+            m.iop_set_word(a0 + 4, (m.iop.now >> 32).to_u32())
+            m.iop_ret(0)
+        }
+        35 | 36 => {
+            let wait = m.iop_word(a0).to_u64() | (m.iop_word(a0 + 4).to_u64() << 32)
+            // Shorter than 100 microseconds isn't possible.
+            if wait < 3686 { wait = 3686 }
+            let c = m.iop.cpu
+            for a in m.iop.k.alarms { if a.entry == c.r[5] && a.arg == c.r[6] { return m.iop_ret(err(104)) } }
+            let id = m.iop.k.new_id()
+            m.iop.k.alarms.push(IopAlarm { id, at: m.iop.now + wait, entry: c.r[5], arg: c.r[6] })
+            m.plan_iop_alarms()
+            m.iop_ret(0)
+        }
+        37 | 38 => {
+            let was = m.iop.k.alarms.len()
+            m.iop.k.alarm_drop(a0, a1)
+            m.iop_ret(if m.iop.k.alarms.len() < was { 0 } else { err(105) })
+        }
+        39 => {
+            let t = clocks(a0)
+            m.iop_set_word(a1, t.to_u32())
+            m.iop_set_word(a1 + 4, (t >> 32).to_u32())
+        }
+        40 => {
+            let t = m.iop_word(a0).to_u64() | (m.iop_word(a0 + 4).to_u64() << 32)
+            let us = t / 4608 * 125 + t % 4608 * 125 / 4608
+            m.iop_set_word(a1, (us / 1000000).to_u32())
+            m.iop_set_word(m.iop.cpu.arg(2), (us % 1000000).to_u32())
+        }
+        41 => m.iop_ret(m.iop.k.system_flag)
+        42 => m.iop_ret(m.iop.k.threads[now].priority)
+        43 => m.iop_ret(m.iop.now.to_u32())
+        _ => m.iop_unknown(10, n)
+    }
+}
+
+/// Microseconds in cycles of this processor: 36.864 in each.
+@overflow(wrap)
+pub fn clocks(us: u32) -> u64 { us.to_u64() * 4608 / 125 }
+
+pub fn Machine.thread_wakeup(mut m: Machine, i: u64) {
+    if m.iop.k.threads[i].waits_on == ON_WAKEUP { m.iop.k.ready(i) } else { m.iop.k.threads[i].wakeups += 1 }
+    m.schedule_iop()
+}
+
+// ---- Time
+
+fn Machine.plan_iop_alarms(mut m: Machine) {
+    let first = NEVER
+    for a in m.iop.k.alarms { if a.at < first { first = a.at } }
+    for t in m.iop.k.threads { if t.until < first { first = t.until } }
+    m.iop_plan_at(.Alarm, first)
+}
+fn Machine.iop_alarms_due(mut m: Machine) { m.iop_soft(SOFT_ALARM) }
+
+fn Machine.alarms_ring(mut m: Machine) {
+    let now = m.iop.now
+    for i in 1..m.iop.k.threads.len() { if m.iop.k.threads[i].until <= now { m.iop.k.ready(i) } }
+    for a in mut m.iop.k.alarms {
+        if a.at <= now {
+            a.at = NEVER
+            m.iop.k.calls.push_back(IrqCall { entry: a.entry, a0: a.arg, kind: .Alarm, x: a.id })
+        }
+    }
+    m.plan_iop_alarms()
+}
+/// An alarm's function answers with the time until it wants to be called again, or 0.
+@overflow(wrap)
+fn Machine.alarm_answered(mut m: Machine, id: u32, again: u32) {
+    if again == 0 { m.iop.k.alarm_over(id) } else {
+        let wait = if again < 3686 { 3686u64 } else { again.to_u64() }
+        let at = m.iop.now + wait
+        for a in mut m.iop.k.alarms { if a.id == id { a.at = at } }
+    }
+    m.plan_iop_alarms()
+}
+
+// ---- Semaphores
+
+fn IopKernel.sema(k: IopKernel, id: u32) -> Option<u64> { k.semas.find_index({ s => s.id == id }) }
+
+pub fn Machine.sema_create(mut m: Machine, attr: u32, option: u32, first: i32, most: i32) -> u32 {
+    let id = m.iop.k.new_id()
+    m.iop.k.semas.push(IopSema { id, attr, option, count: first, most, first })
+    id
+}
+pub fn Machine.sema_signal(mut m: Machine, id: u32) -> u32 {
+    let .Some(s) = m.iop.k.sema(id) else { return err(408) }
+    let w = m.iop.k.waiter(ON_SEMAPHORE, id, (m.iop.k.semas[s].attr & 1) != 0)
+    if w != 0 {
+        m.iop.k.release(w, 0)
+        return 0
+    }
+    if m.iop.k.semas[s].count >= m.iop.k.semas[s].most { return err(420) }
+    m.iop.k.semas[s].count += 1
+    0
+}
+
+@overflow(wrap)
+fn Machine.lib_thsemap(mut m: Machine, n: u32) needs { std.Unsafe } {
+    let a0 = m.iop.cpu.arg(0)
+    if n >= 4 && !m.iop_context(n == 7 || n == 12) { return }
+    if n == 4 {
+        let attr = m.iop_word(a0)
+        if (attr & ~1u32) != 0 { return m.iop_ret(err(401)) }
+        return m.iop_ret(m.sema_create(attr, m.iop_word(a0 + 4), m.iop_word(a0 + 8).to_i32(), m.iop_word(a0 + 12).to_i32()))
+    }
+    let .Some(s) = m.iop.k.sema(a0) else { return m.iop_ret(err(408)) }
+    match n {
+        5 => {
+            let _ = m.iop.k.semas.swap_remove(s) ?? IopSema { id: 0, attr: 0, option: 0, count: 0, most: 0, first: 0 }
+            m.waiters_gone(ON_SEMAPHORE, a0)
+        }
+        6 | 7 => {
+            m.iop_ret(m.sema_signal(a0))
+            m.schedule_iop()
+        }
+        8 | 9 => {
+            m.iop_ret(0)
+            if m.iop.k.semas[s].count > 0 { m.iop.k.semas[s].count -= 1 } else if n == 9 { m.iop_ret(err(419)) } else { m.block_iop(ON_SEMAPHORE, a0) }
+        }
+        11 | 12 => {
+            let x = m.iop.k.semas[s]
+            let to = m.iop.cpu.arg(1)
+            let w = [x.attr, x.option, x.first.to_u32(), x.most.to_u32(), x.count.to_u32(), m.iop.k.waiters(ON_SEMAPHORE, a0)]
+            for k in 0u32..6u32 { m.iop_set_word(to + k * 4, w[k.to_u64()]) }
+            m.iop_ret(0)
+        }
+        _ => m.iop_unknown(12, n)
+    }
+}
+
+/// What they waited for was deleted.
+fn Machine.waiters_gone(mut m: Machine, on: u32, id: u32) {
+    m.iop_ret(0)
+    for i in 1..m.iop.k.threads.len() {
+        if m.iop.k.threads[i].waits_on == on && m.iop.k.threads[i].wait_id == id { m.iop.k.release(i, err(425)) }
+    }
+    m.schedule_iop()
+}
+
+// ---- Event flags
+
+pub fn Machine.flag_create(mut m: Machine, attr: u32, option: u32, bits: u32) -> u32 {
+    let id = m.iop.k.new_id()
+    m.iop.k.flags.push(IopFlag { id, attr, option, bits, first: bits })
+    id
+}
+fn flag_fits(bits: u32, want: u32, mode: u32) -> bool { if (mode & 1) != 0 { (bits & want) != 0 } else { (bits & want) == want } }
+
+pub fn Machine.flag_set(mut m: Machine, id: u32, bits: u32) -> u32 needs { std.Unsafe } {
+    let .Some(f) = m.iop.k.flag_at(id) else { return err(409) }
+    m.iop.k.flags[f].bits |= bits
+    loop (going: bool = true) {
+        if !going { break }
+        let first: u64 = 0
+        let now = m.iop.k.flags[f].bits
+        for i in 1..m.iop.k.threads.len() {
+            if m.iop.k.threads[i].waits_on == ON_FLAG && m.iop.k.threads[i].wait_id == id && flag_fits(now, m.iop.k.threads[i].want, m.iop.k.threads[i].mode)
+                && (first == 0 || m.iop.k.threads[i].turn < m.iop.k.threads[first].turn) { first = i }
+        }
+        if first == 0 { continue(false) }
+        if m.iop.k.threads[first].result != 0 { m.iop_set_word(m.iop.k.threads[first].result, now) }
+        if (m.iop.k.threads[first].mode & 0x10) != 0 { m.iop.k.flags[f].bits = 0 }
+        m.iop.k.release(first, 0)
+        continue(true)
+    }
+    0
+}
+
+@overflow(wrap)
+fn Machine.lib_thevent(mut m: Machine, n: u32) needs { std.Unsafe } {
+    let c = m.iop.cpu
+    let a0 = c.r[4]
+    if n >= 4 && !m.iop_context(n == 7 || n == 9 || n == 14) { return }
+    if n == 4 {
+        let attr = m.iop_word(a0)
+        if (attr & ~2u32) != 0 { return m.iop_ret(err(401)) }
+        return m.iop_ret(m.flag_create(attr, m.iop_word(a0 + 4), m.iop_word(a0 + 8)))
+    }
+    if n == 10 || n == 11 {
+        if (c.r[6] & ~0x11u32) != 0 { return m.iop_ret(err(405)) }
+        if c.r[5] == 0 { return m.iop_ret(err(423)) }
+    }
+    let .Some(f) = m.iop.k.flag_at(a0) else { return m.iop_ret(err(409)) }
+    match n {
+        5 => {
+            m.iop.k.flag_drop(a0)
+            m.waiters_gone(ON_FLAG, a0)
+        }
+        6 | 7 => {
+            m.iop_ret(m.flag_set(a0, c.r[5]))
+            m.schedule_iop()
+        }
+        8 | 9 => {
+            m.iop.k.flags[f].bits &= c.r[5]
+            m.iop_ret(0)
+        }
+        10 | 11 => {
+            let x = m.iop.k.flags[f]
+            if (x.attr & 2) == 0 && m.iop.k.waiters(ON_FLAG, a0) > 0 { return m.iop_ret(err(422)) }
+            m.iop_ret(0)
+            if flag_fits(x.bits, c.r[5], c.r[6]) {
+                if c.r[7] != 0 { m.iop_set_word(c.r[7], x.bits) }
+                if (c.r[6] & 0x10) != 0 { m.iop.k.flags[f].bits = 0 }
+                return
+            }
+            if n == 11 { return m.iop_ret(err(421)) }
+            let now = m.iop.k.current
+            m.iop.k.threads[now].want = c.r[5]
+            m.iop.k.threads[now].mode = c.r[6]
+            m.iop.k.threads[now].result = c.r[7]
+            m.block_iop(ON_FLAG, a0)
+        }
+        13 | 14 => {
+            let x = m.iop.k.flags[f]
+            let w = [x.attr, x.option, x.first, x.bits, m.iop.k.waiters(ON_FLAG, a0)]
+            for k in 0u32..5u32 { m.iop_set_word(c.r[5] + k * 4, w[k.to_u64()]) }
+            m.iop_ret(0)
+        }
+        _ => m.iop_unknown(11, n)
+    }
+}
+
+// ---- Message boxes: a ring of messages in the memory of the programs, that begins behind the newest
+
+/// Takes the first message out of box `b`.
+fn Machine.box_take(mut m: Machine, b: u64) -> u32 needs { std.Unsafe } {
+    let newest = m.iop.k.boxes[b].newest
+    let first = m.iop_word(newest)
+    m.iop.k.boxes[b].count -= 1
+    if first == newest { m.iop.k.boxes[b].newest = 0 } else { m.iop_set_word(newest, m.iop_word(first)) }
+    first
+}
+
+@overflow(wrap)
+fn Machine.box_send(mut m: Machine, b: u64, message: u32) needs { std.Unsafe } {
+    let x = m.iop.k.boxes[b]
+    let w = m.iop.k.waiter(ON_BOX, x.id, (x.attr & 1) != 0)
+    if w != 0 {
+        if m.iop.k.threads[w].result != 0 { m.iop_set_word(m.iop.k.threads[w].result, message) }
+        return m.iop.k.release(w, 0)
+    }
+    m.iop.k.boxes[b].count = x.count + 1
+    if x.newest == 0 {
+        m.iop_set_word(message, message)
+        m.iop.k.boxes[b].newest = message
+        return
+    }
+    let before = x.newest
+    let last = true
+    if (x.attr & 4) != 0 {
+        let mine = m.iop_word(message + 4) & 0xff
+        for _i in 0u32..x.count {
+            let at = m.iop_word(before)
+            if mine < (m.iop_word(at + 4) & 0xff) {
+                last = false
+                break
+            }
+            before = at
+        }
+    }
+    m.iop_set_word(message, m.iop_word(before))
+    m.iop_set_word(before, message)
+    if last { m.iop.k.boxes[b].newest = message }
+}
+
+@overflow(wrap)
+fn Machine.lib_thmsgbx(mut m: Machine, n: u32) needs { std.Unsafe } {
+    let c = m.iop.cpu
+    if n >= 4 && !m.iop_context(n == 7 || n == 12) { return }
+    if n == 4 {
+        let attr = m.iop_word(c.r[4])
+        if (attr & ~5u32) != 0 { return m.iop_ret(err(401)) }
+        let id = m.iop.k.new_id()
+        m.iop.k.boxes.push(IopBox { id, attr, option: m.iop_word(c.r[4] + 4) })
+        return m.iop_ret(id)
+    }
+    let id = if n == 8 || n == 9 { c.r[5] } else { c.r[4] }
+    let .Some(b) = m.iop.k.box_at(id) else { return m.iop_ret(err(410)) }
+    match n {
+        5 => {
+            m.iop.k.box_drop(id)
+            m.waiters_gone(ON_BOX, id)
+        }
+        6 | 7 => {
+            m.iop_ret(0)
+            m.box_send(b, c.r[5])
+            m.schedule_iop()
+        }
+        8 | 9 => {
+            m.iop_ret(0)
+            if m.iop.k.boxes[b].count > 0 {
+                let x = m.box_take(b)
+                if c.r[4] != 0 { m.iop_set_word(c.r[4], x) }
+            } else if n == 9 { m.iop_ret(err(424)) } else {
+                m.iop.k.threads[m.iop.k.current].result = c.r[4]
+                m.block_iop(ON_BOX, id)
+            }
+        }
+        11 | 12 => {
+            let x = m.iop.k.boxes[b]
+            let w = [x.attr, x.option, m.iop.k.waiters(ON_BOX, id), x.count, if x.newest == 0 { 0u32 } else { m.iop_word(x.newest) }]
+            for k in 0u32..5u32 { m.iop_set_word(c.r[5] + k * 4, w[k.to_u64()]) }
+            m.iop_ret(0)
+        }
+        _ => m.iop_unknown(13, n)
+    }
+}
+
+// ---- Pools
+
+fn Machine.pool_waiters(mut m: Machine, p: u64) needs { std.Unsafe } {
+    let id = m.iop.k.pools[p].id
+    let on = if m.iop.k.pools[p].fixed { ON_FPOOL } else { ON_VPOOL }
+    let w = m.iop.k.waiter(on, id, (m.iop.k.pools[p].attr & 1) != 0)
+    if w == 0 { return }
+    let size = m.iop.k.threads[w].want
+    let at = m.pool_take(p, size)
+    if at != 0 { m.iop.k.release(w, at) }
+}
+fn Machine.pool_take(mut m: Machine, p: u64, size: u32) -> u32 needs { std.Unsafe } {
+    if m.iop.k.pools[p].fixed { return m.iop.k.pools[p].free.pop() ?? 0 }
+    m.heap_take(m.iop.k.pools[p].heap, size)
+}
+
+@overflow(wrap)
+fn Machine.lib_thfpool(mut m: Machine, n: u32) needs { std.Unsafe } {
+    let c = m.iop.cpu
+    let a0 = c.r[4]
+    if n >= 4 && !m.iop_context(n == 8 || n == 12) { return }
+    if n == 4 {
+        let attr = m.iop_word(a0)
+        let size = m.iop_word(a0 + 8)
+        let blocks = m.iop_word(a0 + 12)
+        if (attr & ~0x201u32) != 0 { return m.iop_ret(err(401)) }
+        if size == 0 || blocks == 0 { return m.iop_ret(err(427)) }
+        let whole = (size + 3) & 0xfffffffc
+        if whole > 0x200000 || blocks > 0x200000 / whole { return m.iop_ret(err(400)) }
+        let at = m.memory_take(if (attr & 0x200) != 0 { 1 } else { 0 }, whole * blocks, 0)
+        if at == 0 { return m.iop_ret(err(400)) }
+        let free: Vec<u32> = []
+        for i in 0u32..blocks { free.push(at + (blocks - 1 - i) * whole) }
+        let id = m.iop.k.new_id()
+        m.iop.k.pools.push(IopPool { id, attr, option: m.iop_word(a0 + 4), size, total: blocks, at, heap: 0, free: move free, fixed: true })
+        return m.iop_ret(id)
+    }
+    let .Some(p) = m.iop.k.pool_at(a0, true) else { return m.iop_ret(err(412)) }
+    match n {
+        5 => {
+            let _ = m.memory_give(m.iop.k.pools[p].at)
+            m.iop.k.pool_drop(a0)
+            m.waiters_gone(ON_FPOOL, a0)
+        }
+        6 | 7 | 8 => {
+            let at = m.pool_take(p, 0)
+            m.iop_ret(if at == 0 { err(400) } else { at })
+            if at == 0 && n == 6 { m.block_iop(ON_FPOOL, a0) }
+        }
+        9 => {
+            let first = m.iop.k.pools[p].at
+            let whole = (m.iop.k.pools[p].size + 3) & 0xfffffffc
+            let off = c.r[5] - first
+            if off >= whole * m.iop.k.pools[p].total || off % whole != 0 || m.iop.k.pools[p].free.contains(c.r[5]) { return m.iop_ret(err(426)) }
+            m.iop.k.pools[p].free.push(c.r[5])
+            m.iop_ret(0)
+            m.pool_waiters(p)
+            m.schedule_iop()
+        }
+        11 | 12 => {
+            let w = [
+                m.iop.k.pools[p].attr, m.iop.k.pools[p].option, m.iop.k.pools[p].size, m.iop.k.pools[p].total
+                m.iop.k.pools[p].free.len().to_u32(), m.iop.k.waiters(ON_FPOOL, a0),
+            ]
+            for k in 0u32..6u32 { m.iop_set_word(c.r[5] + k * 4, w[k.to_u64()]) }
+            m.iop_ret(0)
+        }
+        _ => m.iop_unknown(14, n)
+    }
+}
+
+@overflow(wrap)
+fn Machine.lib_thvpool(mut m: Machine, n: u32) needs { std.Unsafe } {
+    let c = m.iop.cpu
+    let a0 = c.r[4]
+    if n >= 4 && !m.iop_context(n == 8 || n == 12) { return }
+    if n == 4 {
+        let attr = m.iop_word(a0)
+        let size = m.iop_word(a0 + 8)
+        if (attr & ~0x201u32) != 0 { return m.iop_ret(err(401)) }
+        if size == 0 { return m.iop_ret(err(427)) }
+        // Without memory the pool is still made, and everything taken from it fails.
+        let heap = m.heap_create(size, if (attr & 0x200) != 0 { 2 } else { 0 })
+        let total = m.heap_free_size(heap)
+        let id = m.iop.k.new_id()
+        m.iop.k.pools.push(IopPool { id, attr, option: m.iop_word(a0 + 4), size: 0, total, at: 0, heap, free: [], fixed: false })
+        return m.iop_ret(id)
+    }
+    let .Some(p) = m.iop.k.pool_at(a0, false) else { return m.iop_ret(err(411)) }
+    match n {
+        5 => {
+            m.heap_delete(m.iop.k.pools[p].heap)
+            m.iop.k.pool_drop(a0)
+            m.waiters_gone(ON_VPOOL, a0)
+        }
+        6 | 7 | 8 => {
+            let size = c.r[5]
+            if n != 8 && (size == 0 || m.iop.k.pools[p].total.to_i32() < size.to_i32()) { return m.iop_ret(err(427)) }
+            let at = m.pool_take(p, size)
+            m.iop_ret(if at == 0 { err(400) } else { at })
+            if at == 0 && n == 6 {
+                m.iop.k.threads[m.iop.k.current].want = size
+                m.block_iop(ON_VPOOL, a0)
+            }
+        }
+        9 => {
+            if !m.heap_give(m.iop.k.pools[p].heap, c.r[5]) { return m.iop_ret(err(1)) }
+            m.iop_ret(0)
+            m.pool_waiters(p)
+            m.schedule_iop()
+        }
+        11 | 12 => {
+            let w = [m.iop.k.pools[p].attr, m.iop.k.pools[p].option, m.iop.k.pools[p].total, m.heap_free_size(m.iop.k.pools[p].heap), m.iop.k.waiters(ON_VPOOL, a0)]
+            for k in 0u32..5u32 { m.iop_set_word(c.r[5] + k * 4, w[k.to_u64()]) }
+            m.iop_ret(0)
+        }
+        _ => m.iop_unknown(15, n)
+    }
+}

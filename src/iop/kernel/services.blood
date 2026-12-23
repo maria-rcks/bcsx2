@@ -1,0 +1,289 @@
+/// The servers in the console's ROM that the main processor calls: files, modules and memory. Each is
+/// a real server in a real thread of the second processor, whose function is one of ours.
+namespace bcsx2
+
+pub struct Services {
+    timer_mode: [u32; 6] = [0; 6]
+    prints: Vec<Printing>
+    coming: Vec<Coming>
+    /// Queues of servers, and the name of the call that each server works on.
+    queues: Vec<u32>
+    call_ids: Map<u32, u32>
+    /// Calls from this side that the main processor hasn't answered.
+    call_id: u32 = 1
+    open_calls: Vec<u32>
+    /// Memory for answers, and for data on its way between a module's driver and the main processor.
+    reply: u32 = 0
+    bounce: u32 = 0
+    file: Moving = Moving {}
+    pub cd: CdLibrary
+    pub pads: PadLibrary
+    pub cards: CardLibrary
+}
+/// A read or write between a module's driver and the main processor, in pieces.
+@derive(Copy) pub struct Moving { op: u32 = 0, fd: u32 = 0, at: u32 = 0, left: u32 = 0, done: u32 = 0 }
+
+pub fn Services.new() -> Services {
+    Services { prints: [], coming: [], queues: [], call_ids: Map.new(), open_calls: [], cd: CdLibrary.new(), pads: PadLibrary.new(), cards: CardLibrary.new() }
+}
+
+const BOUNCE: u32 = 0x4000
+const S_THREAD: u32 = 4
+const S_FILES: u32 = 5
+const S_MODULES: u32 = 6
+const S_HEAP: u32 = 7
+const S_CD_INIT: u32 = 8
+const S_CD_S: u32 = 9
+const S_CD_N: u32 = 10
+const S_CD_SEARCH: u32 = 11
+const S_CD_READY: u32 = 12
+const S_PAD: u32 = 13
+const S_PAD_2: u32 = 14
+const S_CARD: u32 = 15
+
+fn Machine.services_start(mut m: Machine) needs { std.Unsafe, Host } {
+    m.classes_write()
+    m.devices_start()
+    m.sif.regs[1] = COMMANDS
+    m.iop.k.services.reply = m.memory_take(0, 0x1000, 0)
+    m.iop.k.services.bounce = m.memory_take(0, BOUNCE, 0)
+    m.service_add(0x60, 0x1000, [(0x80000001u32, S_FILES, 0x800u32)])
+    m.service_add(0x58, 0x2000, [(0x80000006u32, S_MODULES, 0x400u32)])
+    m.service_add(0x5a, 0x1000, [(0x80000003u32, S_HEAP, 0x200u32)])
+    m.service_add(0x51, 0x1000, [(0x80000592u32, S_CD_INIT, 0x40u32), (0x80000593u32, S_CD_S, 0x440u32), (0x8000059au32, S_CD_READY, 0x40u32), (0x8000059cu32, S_CD_READY, 0x40u32)])
+    m.service_add(0x51, 0x1000, [(0x80000595u32, S_CD_N, 0x440u32), (0x80000597u32, S_CD_SEARCH, 0x140u32)])
+}
+
+/// A thread with a queue, and servers in it: number, our function, and the size of its buffer.
+@overflow(wrap)
+fn Machine.service_add(mut m: Machine, priority: u32, stack: u32, servers: [(u32, u32, u32)]) needs { std.Unsafe, Host } {
+    let at = m.memory_take(0, 0x20 + servers.len().to_u32() * 0x50, 0)
+    let id = m.thread_create(0x02000000, 0, m.iop_stub(28, S_THREAD), stack, priority)
+    m.rpc_queue(at, id)
+    for i in 0..servers.len() {
+        let (number, f, size) = servers[i]
+        let buffer = m.memory_take(0, size, 0)
+        m.rpc_register(at + 0x20 + i.to_u32() * 0x50, number, m.iop_stub(28, f), buffer, 0, 0, at)
+    }
+    let i = m.iop.k.thread(id)
+    m.thread_begin(i, at, 0, 0)
+    m.schedule_iop()
+}
+
+/// A module of the ROM was loaded that isn't there from the start.
+fn Machine.rom_module(mut m: Machine, name: str) needs { std.Unsafe, Host } {
+    match name {
+        "SIO2MAN" | "XSIO2MAN" | "TSIO2MAN" => m.library_once(24)
+        "LIBSD" => m.library_once(25)
+        "PADMAN" | "TPADMAN" => m.pads_start(false)
+        "XPADMAN" => m.pads_start(true)
+        "MCMAN" | "XMCMAN" => m.cards_start()
+        "MCSERV" | "XMCSERV" => m.cards_serve(name == "XMCSERV")
+        _ => {}
+    }
+}
+@overflow(wrap)
+fn Machine.library_once(mut m: Machine, i: u64) needs { std.Unsafe } {
+    let at = m.iop.k.tables[i]
+    if m.library_find(at + 12, LIBRARY_VERSIONS[i] >> 8) == 0 { m.library_add(at) }
+}
+
+/// Function `n` of a server: the number of the call, its data and their size.
+fn Machine.service(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let c = m.iop.cpu
+    let number = c.r[4]
+    let buffer = c.r[5]
+    match n {
+        S_THREAD => m.rpc_loop(c.r[4])
+        S_FILES => m.serve_files(number, buffer)
+        S_MODULES => m.serve_modules(number, buffer)
+        S_HEAP => m.serve_heap(number, buffer)
+        S_CD_INIT => m.serve_cd_init(buffer)
+        S_CD_S => m.serve_cd_s(number, buffer)
+        S_CD_N => m.serve_cd_n(number, buffer)
+        S_CD_SEARCH => m.serve_cd_search(buffer, c.r[6])
+        S_CD_READY => m.serve_cd_ready(buffer)
+        S_PAD => m.serve_pads(buffer)
+        S_PAD_2 => m.iop_ret(buffer)
+        S_CARD => m.serve_cards(number, buffer)
+        _ => m.iop_unknown(28, n)
+    }
+}
+
+/// Answers a call with one word.
+pub fn Machine.reply_word(mut m: Machine, x: u32) needs { std.Unsafe } {
+    let at = m.iop.k.services.reply
+    m.iop_set_word(at, x)
+    m.iop_ret(at)
+}
+
+// ---- Files
+
+@overflow(wrap)
+fn Machine.serve_files(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, Host } {
+    let w = [m.iop_word(b), m.iop_word(b + 4), m.iop_word(b + 8), m.iop_word(b + 12)]
+    let guest = w[0] < 32 && m.iop.k.files[w[0].to_u64()].kind == .Module
+    m.iop_then(Frame { after: .FileDone })
+    match number {
+        0 => m.io_by_name(D_OPEN, [b + 4, w[0], 0, 0], true)
+        1 => m.io_by_number(D_CLOSE, w, true)
+        2 | 3 => {
+            // Data goes straight to its place, so nothing is left for the caller to put in order.
+            if number == 2 && w[3] != 0 {
+                m.mem.set_word(w[3] & 0x1ffffff, 0)
+                m.mem.set_word((w[3] & 0x1ffffff) + 4, 0)
+            }
+            if guest {
+                m.iop.k.services.file = Moving { op: if number == 2 { D_READ } else { D_WRITE }, fd: w[0], at: w[1], left: w[2] }
+                return m.move_piece()
+            }
+            m.io_by_number(if number == 2 { D_READ } else { D_WRITE }, [w[0], w[1], w[2], 0], true)
+        }
+        4 => m.io_by_number(D_LSEEK, w, true)
+        5 => m.io_by_number(D_IOCTL, [w[0], w[1], b + 8, 0], true)
+        6 => m.io_by_name(D_REMOVE, [b, 0, 0, 0], true)
+        7 => m.io_by_name(D_MKDIR, [b, 0x1ff, 0, 0], true)
+        8 => m.io_by_name(D_RMDIR, [b, 0, 0, 0], true)
+        9 => m.io_by_name(D_DOPEN, [b, 0, 0, 0], true)
+        10 => m.io_by_number(D_DCLOSE, w, true)
+        11 => if guest {
+            m.iop.k.services.file = Moving { op: D_DREAD, fd: w[0], at: w[1], left: 300 }
+            m.iop_then(Frame { after: .FileDone, a: 1 })
+            m.io_by_number(D_DREAD, [w[0], m.iop.k.services.bounce, 0, 0], false)
+        } else { m.io_by_number(D_DREAD, w, true) }
+        12 => {
+            m.iop.k.services.file = Moving { op: D_GETSTAT, at: w[0], left: 40 }
+            m.iop_then(Frame { after: .FileDone, a: 1 })
+            m.io_by_name(D_GETSTAT, [b + 4, m.iop.k.services.bounce, 0, 0], false)
+        }
+        13 => m.io_by_name(D_CHSTAT, [b + 44, b + 4, w[0], 0], false)
+        14 => m.io_by_name(D_FORMAT, [b, 0, 0, 0], true)
+        _ => {
+            m.miss("iop.files.$number")
+            m.iop_ret(err(1))
+        }
+    }
+}
+
+/// The next piece between a module's driver and the main processor.
+@overflow(wrap)
+fn Machine.move_piece(mut m: Machine) needs { std.Unsafe, Host } {
+    let f = m.iop.k.services.file
+    let n = if f.left < BOUNCE { f.left } else { BOUNCE }
+    let bounce = m.iop.k.services.bounce
+    if f.op == D_WRITE {
+        let from = m.room(f.at, n, true)
+        if from == 0 { return m.iop_ret(err(14)) }
+        let _ = Host.copy(m.mem.iop + bounce.to_u64(), from, n.to_u64())
+    }
+    m.iop_then(Frame { after: .FileDone, a: 1 })
+    m.io_by_number(f.op, [f.fd, bounce, n, 0], false)
+}
+
+/// A file operation of a server has its answer. `f.a` 0 sends it, 1 first moves the data on.
+@overflow(wrap)
+fn Machine.file_done(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe, Host } {
+    if f.a == 0 { return m.reply_word(x) }
+    let v = m.iop.k.services.file
+    let bounce = m.iop.k.services.bounce
+    if v.op == D_DREAD || v.op == D_GETSTAT {
+        let to = m.room(v.at, v.left, true)
+        if to != 0 && x.to_i32() >= 0 { let _ = Host.copy(to, m.mem.iop + bounce.to_u64(), v.left.to_u64()) }
+        return m.iop_ret(x)
+    }
+    if x.to_i32() < 0 { return m.iop_ret(if v.done > 0 { v.done } else { x }) }
+    let n = if x < v.left { x } else { v.left }
+    if v.op == D_READ {
+        let to = m.room(v.at, n, true)
+        if to == 0 { return m.iop_ret(err(14)) }
+        let _ = Host.copy(to, m.mem.iop + bounce.to_u64(), n.to_u64())
+    }
+    m.iop.k.services.file = Moving { op: v.op, fd: v.fd, at: v.at + n, left: v.left - n, done: v.done + n }
+    if n == BOUNCE && v.left > n { return m.move_piece() }
+    m.iop_ret(v.done + n)
+}
+
+// ---- Modules and programs
+
+@overflow(wrap)
+fn Machine.serve_modules(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, Host } {
+    let reply = m.iop.k.services.reply
+    let first = m.iop_word(b)
+    m.iop_set_word(reply + 4, 0)
+    match number {
+        0 | 4 => {
+            let size = if first > 252 { 252 } else { first }
+            m.iop_then(Frame { after: .FileDone })
+            m.module_by_name(m.iop_text(b + 8, 252), m.iop_bytes(b + 260, size), reply + 4, true)
+        }
+        1 | 5 => {
+            let path = m.iop_text(b + 8, 252)
+            for i in 0u32..4u32 { m.iop_set_word(reply + i * 4, 0) }
+            let .Some((data, cycles)) = m.file_whole(path) else { return m.iop_ret(reply) }
+            m.iop.k.services.coming.push(Coming { data: move data, path: move path, args: [], result: 0, start: false, live: true })
+            m.iop_pause(cycles, Frame { after: .ElfLoaded, a: m.iop.k.services.coming.len().to_u32() - 1 })
+        }
+        2 => {
+            let to = first
+            let x = m.iop_word(b + 8)
+            match m.iop_word(b + 4) { 0 => m.iop_write8(to, x.to_u8()), 1 => m.iop_write16(to, x.to_u16()), _ => m.iop_write32(to, x) }
+            m.reply_word(0)
+        }
+        3 => {
+            let x = match m.iop_word(b + 4) { 0 => m.iop_read8(first).to_u32(), 1 => m.iop_read16(first).to_u32(), _ => m.iop_read32(first) }
+            m.reply_word(x)
+        }
+        6 => {
+            let at = first & 0x1fffff
+            let data = m.iop_bytes(at, IOP_RAM_SIZE.to_u32() - at)
+            let id = m.module_load(data, 0)
+            if id.to_i32() < 0 { return m.reply_word(id) }
+            let size = m.iop_word(b + 4)
+            m.iop_then(Frame { after: .FileDone })
+            m.module_start(id, "", m.iop_bytes(b + 260, if size > 252 { 252 } else { size }), reply + 4)
+        }
+        7 => m.reply_word(m.module_stop(first))
+        8 => {
+            m.module_drop(first)
+            m.reply_word(first)
+        }
+        9 => m.reply_word(m.module_named(m.iop_text(b + 8, 252)))
+        10 => m.reply_word(m.module_at(first))
+        255 => m.reply_word(0x104)
+        _ => {
+            m.miss("iop.modules.$number")
+            m.reply_word(err(1))
+        }
+    }
+}
+
+/// A program for the main processor has been read: puts it into that one's memory.
+@overflow(wrap)
+fn Machine.elf_loaded(mut m: Machine, f: Frame) needs { std.Unsafe, Host } {
+    let reply = m.iop.k.services.reply
+    let i = f.a.to_u64()
+    m.iop_ret(reply)
+    if i >= m.iop.k.services.coming.len() { return }
+    let data = std.mem.take(mut m.iop.k.services.coming[i].data)
+    m.iop.k.services.coming.truncate(i)
+    if m.load_elf(data) is .Some(entry) { m.iop_set_word(reply, entry) }
+}
+
+@overflow(wrap)
+fn Machine.serve_heap(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, Host } {
+    match number {
+        1 => m.reply_word(m.memory_take(0, m.iop_word(b), 0))
+        2 => m.reply_word(if m.memory_give(m.iop_word(b)) { 0 } else { err(1) })
+        3 => {
+            let to = m.iop_word(b)
+            let .Some((data, cycles)) = m.file_whole(m.iop_text(b + 4, 252)) else { return m.reply_word(err(1)) }
+            m.iop_put(to, data)
+            m.reply_word(0)
+            m.iop_pause(cycles, Frame { after: .Answer })
+        }
+        _ => {
+            m.miss("iop.heap.$number")
+            m.reply_word(err(1))
+        }
+    }
+}

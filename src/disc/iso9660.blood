@@ -1,0 +1,132 @@
+/// The file system of a disc (ISO 9660): finding a file by its name, and listing folders.
+namespace bcsx2
+
+/// Reads `size` bytes that begin `off` bytes behind sector `lsn`. What can't be read is 0.
+@overflow(wrap)
+pub fn Machine.disc_bytes(mut m: Machine, lsn: u32, off: u32, size: u32) -> Vec<u8> needs { std.Unsafe, Host } {
+    let out: Vec<u8> = []
+    let room: Vec<u8> = []
+    for _i in 0..2048 { room.push(0) }
+    let at = off
+    let end = off.to_u64() + size.to_u64()
+    if size > 0x4000000 { return out }
+    while at.to_u64() < end {
+        let ok = m.disc_sector(lsn + at / 2048, mut room)
+        let from = (at % 2048).to_u64()
+        let n = 2048 - from
+        if n > end - at.to_u64() { n = end - at.to_u64() }
+        if ok { out.push_bytes(room[from..from + n]) } else { for _i in 0..n { out.push(0) } }
+        at += n.to_u32()
+    }
+    out
+}
+/// The same to an address of the host, whose room the caller has checked.
+@overflow(wrap)
+fn Machine.disc_copy(mut m: Machine, to: u64, lsn: u32, off: u32, size: u32) needs { std.Unsafe, Host } {
+    let done: u32 = 0
+    while done < size {
+        let n = size - done
+        if n > 0x10000 { n = 0x10000 }
+        let part = m.disc_bytes(lsn, off + done, n)
+        if part.len() > 0 { let _ = Host.copy_in(to + done.to_u64(), part, part.len()) }
+        done += n
+    }
+}
+pub fn Machine.disc_sector(mut m: Machine, lsn: u32, mut to: Vec<u8>) -> bool needs { std.Unsafe, Host } {
+    if m.iop.disc.empty() { return false }
+    m.iop.disc.image[0].sector(lsn, mut to)
+}
+
+struct Entry { name: str, lsn: u32, size: u32, folder: bool, date: [u8; 8] }
+
+/// The entries of the folder that begins at `lsn`.
+@overflow(wrap)
+fn Machine.disc_folder(mut m: Machine, lsn: u32, size: u32) -> Vec<Entry> needs { std.Unsafe, Host } {
+    let out: Vec<Entry> = []
+    if size > 0x400000 { return out }
+    let d = m.disc_bytes(lsn, 0, size)
+    let at: u64 = 0
+    while at + 33 < d.len() {
+        let long = d[at].to_u64()
+        if long == 0 {
+            // An entry never crosses the end of a sector.
+            at = (at / 2048 + 1) * 2048
+            continue
+        }
+        let letters = d[at + 32].to_u64()
+        if long < 33 + letters || at + long > d.len() { break }
+        if !(letters == 1 && d[at + 33] < 2) {
+            let name = std.bytes.Bytes.new()
+            name.push_bytes(d[at + 33..at + 33 + letters])
+            // Year from 1900, month, day, hour, minute, second, in the order of the console's own files.
+            let year = d[at + 18].to_u32() + 1900
+            let date: [u8; 8] = [0, d[at + 23], d[at + 22], d[at + 21], d[at + 20], d[at + 19], (year & 0xff).to_u8(), (year >> 8).to_u8()]
+            out.push(Entry { name: std.text.from_utf8_lossy(name), lsn: u32_at(d, at + 2), size: u32_at(d, at + 10), folder: (d[at + 25] & 2) != 0, date })
+        }
+        at += long
+    }
+    out
+}
+
+fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 0x61 && c <= 0x7a { c - 0x20 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// A name without the version behind the semicolon.
+fn bare(s: str) -> str {
+    let end = s.find(";") ?? s.len()
+    let out: str = s[..end]
+    out
+}
+
+fn Machine.disc_root(mut m: Machine) -> Option<(u32, u32)> needs { std.Unsafe, Host } {
+    if m.iop.disc.empty() { return .None }
+    let d = m.disc_bytes(16, 0, 2048)
+    if d.len() < 2048 || d[1] != 'C' || d[2] != 'D' || d[3] != '0' || d[4] != '0' || d[5] != '1' { return .None }
+    .Some((u32_at(d, 158), u32_at(d, 166)))
+}
+
+/// Finds a file or folder: its first sector, its size, and whether it is a folder.
+pub fn Machine.disc_find(mut m: Machine, path: str) -> Option<(u32, u32, bool)> needs { std.Unsafe, Host } {
+    let .Some(e) = m.disc_look(path) else { return .None }
+    .Some((e.lsn, e.size, e.folder))
+}
+fn Machine.disc_look(mut m: Machine, path: str) -> Option<Entry> needs { std.Unsafe, Host } {
+    let .Some((lsn, size)) = m.disc_root() else { return .None }
+    let here = Entry { name: "", lsn, size, folder: true, date: [0; 8] }
+    for part in path.replace("\\", "/").split("/") {
+        let want = upper(bare(part))
+        if want.is_empty() || want == "." { continue }
+        if !here.folder { return .None }
+        let found = false
+        for e in m.disc_folder(here.lsn, here.size) {
+            if upper(bare(e.name)) == want {
+                here = Entry { name: e.name.clone(), lsn: e.lsn, size: e.size, folder: e.folder, date: e.date }
+                found = true
+                break
+            }
+        }
+        if !found { return .None }
+    }
+    .Some(move here)
+}
+pub fn Machine.disc_list(mut m: Machine, lsn: u32, size: u32) -> Vec<Listed> needs { std.Unsafe, Host } {
+    let out: Vec<Listed> = []
+    for e in m.disc_folder(lsn, size) { out.push(Listed { name: e.name.clone(), size: e.size, folder: e.folder, date: e.date }) }
+    out
+}
+
+/// The program that a disc starts: what `BOOT2` in its SYSTEM.CNF names.
+pub fn Machine.disc_program(mut m: Machine) -> Option<str> needs { std.Unsafe, Host } {
+    let .Some(f) = m.disc_find("SYSTEM.CNF") else { return .None }
+    let text = std.text.from_utf8_lossy(m.disc_bytes(f.0, 0, if f.1 > 4096 { 4096 } else { f.1 }))
+    for line in text.lines() {
+        let at = line.find("=") ?? continue
+        if line[..at].trim() == "BOOT2" { return .Some(line[at + 1..].trim()) }
+    }
+    .None
+}
