@@ -60,6 +60,9 @@ pub struct Show {
     /// The numbers of the first ones, counted from 1 in the window, and of the last.
     late_ones: Vec<u64> = []
     late_last: u64 = 0
+    /// How often the sharpness changed, and the first changes in words.
+    steps: u64 = 0
+    steps_named: str = ""
     /// When this picture's work began, and how long the card had been waited for until then.
     begun: u64 = 0
     waited: u64 = 0
@@ -74,6 +77,12 @@ pub struct Show {
 }
 /// So many late pictures are named one by one.
 const LATE_NAMED: u64 = 12
+/// So many changes of the sharpness are named.
+const STEPS_NAMED: u64 = 12
+/// Each change of the sharpness and the first picture drawn that way. Empty when there was none.
+pub fn Show.steps_line(s: Show) -> str {
+    if s.steps > STEPS_NAMED { "${s.steps_named} and ${s.steps - STEPS_NAMED} changes more" } else { s.steps_named.clone() }
+}
 /// How many pictures weren't ready in time, and which: all of a few, or the first ones and the last.
 pub fn Show.late_line(s: Show) -> str {
     if s.late == 0 { return "0 not ready in time" }
@@ -204,7 +213,11 @@ pub fn Machine.follow_sharpness(mut m: Machine, mut s: Show, memory: u64) needs 
     }
     // It is built on the side, and the game goes on until then.
     let state = card_kit(memory, fine)
-    if state == 2 { m.gs.rescale(memory, fine) } else if state == 3 {
+    if state == 2 {
+        s.steps += 1
+        if s.steps <= STEPS_NAMED { s.steps_named = "${s.steps_named}, ${m.gs.scale}x to ${fine}x at ${s.pictures + 1}" }
+        m.gs.rescale(memory, fine)
+    } else if state == 3 {
         // It can't be had at all.
         s.pace = Pace { chosen, fine: m.gs.scale }
         s.pace.chosen = m.gs.scale
