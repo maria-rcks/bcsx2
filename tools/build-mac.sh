@@ -46,8 +46,8 @@ cat > "$out/build.sh" <<'END'
 # Links bcsx2 and makes the apps. About ten seconds.
 set -e
 cd "$(dirname "$0")"
-clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m parts/*.o -o bcsx2 \
-  -lobjc -framework Foundation -framework AppKit -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers
+clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m parts/*.o -lobjc -o bcsx2 \
+  -framework Foundation -framework AppKit -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers
 app() {
   rm -rf "$1.app"; mkdir -p "$1.app/Contents/MacOS" "$1.app/Contents/Resources"
   cp bcsx2 "$1.app/Contents/MacOS/"

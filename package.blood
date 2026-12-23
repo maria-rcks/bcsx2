@@ -11,7 +11,7 @@ Package {
         macos: Link {
             c_sources: ["src/app/mac.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["Foundation", "AppKit", "AudioToolbox", "CoreAudio", "GameController", "Metal", "QuartzCore", "UniformTypeIdentifiers"]
+            frameworks: ["AppKit", "AudioToolbox", "CoreAudio", "Foundation", "GameController", "Metal", "QuartzCore", "UniformTypeIdentifiers"]
         }
     }
 }
