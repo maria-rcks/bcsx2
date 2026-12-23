@@ -134,6 +134,20 @@ fn Machine.step(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
 fn Machine.memory(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
     let rt = (op >> 16) & 31
     let a = m.cpu.w((op >> 21) & 31) + sx16(op.to_u16())
+    let odd: u32 = match op >> 26 {
+        0x21 | 0x25 | 0x29 => a & 1
+        0x23 | 0x27 | 0x2b | 0x31 | 0x39 => a & 3
+        0x37 | 0x3f => a & 7
+        _ => 0
+    }
+    if odd != 0 {
+        // The console raises an address error, and its kernel stops the program. Translated code
+        // doesn't notice and goes on.
+        m.miss("ee.address error")
+        m.stopped = true
+        m.look()
+        return
+    }
     match op >> 26 {
         0x20 => m.cpu.set(rt, m.read8(a).to_i8().to_i64().to_u64())
         0x24 => m.cpu.set(rt, m.read8(a).to_u64())
