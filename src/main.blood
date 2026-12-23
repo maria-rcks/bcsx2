@@ -223,7 +223,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let since = std.perf.now_ns()
         // In short pieces, so that the limit is kept.
         while !m.stopped && done < o.seconds * 600 && !out_of_time(since, o.within) {
-            let why = m.run_compared(mut check, 492004)
+            let why = m.run_compared(mut check, (m.video.field + 5) / 10)
             if why.is_empty() { why = check.vu.native.wrong.clone() }
             if !why.is_empty() {
                 std.sys.Stdio.eprintln("DIFFERENT $why")
@@ -243,6 +243,8 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     if !o.tape.is_empty() && o.tape_from == 0 { m.gs.record() }
     let begun = std.perf.now_ns()
     let fields: u64 = 0
+    // A second has 60 fields here, as with NTSC.
+    let until = m.cpu.cycles + o.seconds * 60 * Video {}.field
     let rows: Vec<SpentRow> = []
     let show = Show { on: o.window && o.window_from == 0, rest_at: o.rest_at }
     let shown_since = begun
@@ -291,7 +293,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         }
         if !o.times.is_empty() || !o.parts.is_empty() { m.spent_begin() }
         // A window that somebody plays in stays as long as they like.
-        while !m.stopped && (fields < o.seconds * 60 || o.window && !o.background) && !out_of_time(begun, o.within) {
+        while !m.stopped && (m.cpu.cycles < until || o.window && !o.background) && !out_of_time(begun, o.within) {
             if o.window && !show.on {
                 // Nobody hears what is before.
                 m.iop.spu.out.clear()
@@ -307,7 +309,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
                 m.await_picture(mut show, o.background, memory)
             }
             if show.on { Window.work_begins() }
-            m.run(4920038)
+            m.run_field()
             fields += 1
             if !o.tape.is_empty() && fields == o.tape_from { m.gs.record() }
             if show.on {

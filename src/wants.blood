@@ -3,38 +3,41 @@
 /// of its files. So `Machine.miss` never gets any of these either.
 namespace bcsx2
 
-/// How often something was asked for that isn't there, and in which field first and last.
+/// How often something was asked for that isn't there, and when first and last, in cycles.
 @derive(Copy) pub struct Missed { count: u64, first: u64, last: u64 }
 
 /// How far a program came, for the same page.
 @derive(Copy) pub struct Progress {
-    /// The field in which there was something on the screen for the first time, or 0.
+    /// When there was something on the screen for the first time, or 0.
     picture: u64 = 0
     /// Primitives until the last whole second, and in it.
     mark: u64 = 0
     second: u64 = 0
+    seconds: u64 = 0
     /// What the video output was asked for: interlaced, mode, and whether each field has every line.
     video: [u32; 3] = [0; 3]
 }
 
 /// Notes that the program used something that isn't there yet.
 pub fn Machine.miss(mut m: Machine, what: str) {
-    let before = m.missing.get(what) ?? Missed { count: 0, first: m.frames, last: 0 }
-    m.missing.insert(what.clone(), Missed { count: before.count + 1, first: before.first, last: m.frames })
+    let before = m.missing.get(what) ?? Missed { count: 0, first: m.cpu.cycles, last: 0 }
+    m.missing.insert(what.clone(), Missed { count: before.count + 1, first: before.first, last: m.cpu.cycles })
 }
 /// Once per field.
 @overflow(wrap)
 fn Machine.note_progress(mut m: Machine) {
-    if m.progress.picture == 0 && m.gs.count.prims > 0 && m.gs.screen().w > 0 { m.progress.picture = m.frames }
-    if m.frames % 60 == 0 {
+    if m.progress.picture == 0 && m.gs.count.prims > 0 && m.gs.screen().w > 0 { m.progress.picture = m.cpu.cycles }
+    if m.cpu.cycles / CLOCK != m.progress.seconds {
+        m.progress.seconds = m.cpu.cycles / CLOCK
         m.progress.second = m.gs.count.prims - m.progress.mark
         m.progress.mark = m.gs.count.prims
     }
 }
 
-/// Seconds with one digit behind the point, from fields.
-fn seconds(fields: u64) -> str {
-    let tenths = fields * 1001 / 6000
+/// Seconds with one digit behind the point, from cycles.
+@overflow(wrap)
+fn seconds(cycles: u64) -> str {
+    let tenths = cycles / (CLOCK / 10)
     "${tenths / 10}.${tenths % 10} s"
 }
 
@@ -114,7 +117,7 @@ fn Machine.threads_line(m: Machine) -> str {
         all += 1
         if (t.status & WAIT) != 0 { if t.waits_on == ON_SEMA { waiting[1] += 1 } else { waiting[2] += 1 } } else { waiting[0] += 1 }
     }
-    "$all threads: ${waiting[0]} can run, ${waiting[1]} wait for a semaphore, ${waiting[2]} sleep. It is at address ${hex(m.cpu.pc)}"
+    "$all ${if all == 1 { "thread" } else { "threads" }}: ${waiting[0]} can run, ${waiting[1]} wait for a semaphore, ${waiting[2]} sleep. It is at address ${hex(m.cpu.pc)}"
 }
 
 /// The same for the second processor. Its kernel counts states with the same numbers.
@@ -126,12 +129,12 @@ fn Machine.iop_threads_line(m: Machine) -> str {
         all += 1
         if (t.status & (WAIT | SUSPEND)) != 0 { wait += 1 }
     }
-    "$all threads: ${all - wait} can run, $wait wait"
+    "$all ${if all == 1 { "thread" } else { "threads" }}: ${all - wait} can run, $wait wait"
 }
 
 /// The whole page.
 pub fn Machine.wants_page(m: Machine) -> str {
-    let out = "What this game asked for and didn't get\n\nWritten after ${seconds(m.frames)} of the console's time. This page has only names of functions, libraries, modules and devices, and numbers.\nNothing of the game itself is on it.\n\n"
+    let out = "What this game asked for and didn't get\n\nWritten after ${seconds(m.cpu.cycles)} of the console's time. This page has only names of functions, libraries, modules and devices, and numbers.\nNothing of the game itself is on it.\n\n"
     if !m.fault.is_empty() { out = "${out}It stopped: ${m.fault}.\n\n" }
     out = "${out}How far it came\n"
     out = "$out  Picture: ${if m.progress.picture == 0 { "none yet" } else { "the first after ${seconds(m.progress.picture)}, and ${m.progress.second} shapes drawn in the last second" }}\n"

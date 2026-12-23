@@ -39,6 +39,7 @@ pub struct Machine {
     pub sif: Sif
     pub iop: Iop
     pub frames: u64 = 0
+    pub video: Video = Video {}
     pub spent: Spent = Spent {}
     /// How many events and interrupts there were.
     pub events: u64 = 0
@@ -85,23 +86,19 @@ pub fn Machine.planned(m: Machine, e: Event) -> bool { m.queue.due[e.slot()] != 
 /// Returns to the main loop after this instruction, to look at interrupts and events.
 @inline pub fn Machine.look(mut m: Machine) { m.limit = 0 }
 
-/// EE cycles in one line of the picture and in a field of 262.5 lines (NTSC).
-pub const LINE: u64 = 18743
-const FIELD: u64 = 4920038
-const SHOWN: u64 = LINE * 240
-
 fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
     match e {
         .VblankOn => {
             m.frames += 1
+            m.follow_video()
             m.gs.field(m.frames)
             m.note_progress()
             // Programs can wait for this with the graphics chip's own interrupt.
             m.gs_news()
             m.kernel_vblank()
             m.raise(2)
-            m.plan(.VblankOff, FIELD - SHOWN)
-            m.plan(.VblankOn, FIELD)
+            m.plan(.VblankOff, m.video.blank())
+            m.plan(.VblankOn, m.video.field)
         }
         .VblankOff => m.raise(3)
         .Timer => m.timers_due()
@@ -143,7 +140,7 @@ fn Machine.prepare(mut m: Machine, end: u64) -> u64 needs { std.Unsafe, Host } {
 @overflow(wrap)
 pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
     let end = m.cpu.cycles + cycles
-    if !m.planned(.VblankOn) { m.plan(.VblankOn, SHOWN) }
+    if !m.planned(.VblankOn) { m.plan(.VblankOn, m.video.shown) }
     while !m.stopped && m.cpu.cycles < end {
         let until = m.prepare(end)
         m.vu_translate_all()
@@ -166,7 +163,7 @@ pub fn Machine.raise(mut m: Machine, cause: u32) {
 pub fn Machine.run_compared(mut m: Machine, mut check: Machine, cycles: u64) -> str needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
     let end = m.cpu.cycles + cycles
     for one in [0u32, 1u32] {
-        if one == 0 { if !m.planned(.VblankOn) { m.plan(.VblankOn, SHOWN) } } else if !check.planned(.VblankOn) { check.plan(.VblankOn, SHOWN) }
+        if one == 0 { if !m.planned(.VblankOn) { m.plan(.VblankOn, m.video.shown) } } else if !check.planned(.VblankOn) { check.plan(.VblankOn, check.video.shown) }
     }
     while !m.stopped && m.cpu.cycles < end {
         let until = m.prepare(end)

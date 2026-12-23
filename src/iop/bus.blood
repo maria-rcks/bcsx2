@@ -144,17 +144,12 @@ fn Machine.iop_catch_up_work(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop_plan_turn()
 }
 
-/// EE cycles of a line and a field, in cycles of this processor.
-const IOP_FIELD: u64 = 615005
-const IOP_SHOWN: u64 = 562290
-const IOP_LINE: u64 = 2343
-
 fn Machine.iop_happen(mut m: Machine, e: IopEvent) needs { std.Unsafe, Host } {
     match e {
         .VblankOn => {
             m.iop_raise(IRQ_VBLANK)
-            m.iop_plan(.VblankOff, IOP_FIELD - IOP_SHOWN)
-            m.iop_plan(.VblankOn, IOP_FIELD)
+            m.iop_plan(.VblankOff, (m.video.blank() + 4) / 8)
+            m.iop_plan(.VblankOn, (m.video.field + 4) / 8)
             m.pads_field()
         }
         .VblankOff => m.iop_raise(IRQ_VBLANK_END)
@@ -199,9 +194,9 @@ pub fn Machine.iop_dma_flag(mut m: Machine, c: u32) {
 
 // ---- Timers
 
-fn IopTimer.step(t: IopTimer, i: u64) -> u64 {
+fn IopTimer.step(t: IopTimer, i: u64, line: u64) -> u64 {
     if (t.mode & 0x100) != 0 {
-        if i == 1 || i == 3 { return IOP_LINE }
+        if i == 1 || i == 3 { return line }
         if i == 0 { return 3 }
     }
     if i == 2 { return if (t.mode & 0x200) != 0 { 8 } else { 1 } }
@@ -213,7 +208,7 @@ fn timer_top(i: u64) -> u64 { if i < 3 { 0x10000 } else { 0x100000000 } }
 /// Brings timer `i` up to now, and raises what it passed on the way.
 @overflow(wrap)
 fn Machine.iop_timer_settle(mut m: Machine, i: u64) {
-    let step = m.iop.timers[i].step(i)
+    let step = m.iop.timers[i].step(i, (m.video.line + 4) / 8)
     let ticks = (m.iop.now - m.iop.timers[i].since) / step
     if ticks == 0 { return }
     m.iop.timers[i].since = m.iop.timers[i].since + ticks * step
@@ -254,13 +249,14 @@ fn Machine.iop_plan_timers(mut m: Machine) {
             let to = if target > count { target - count } else { top + target - count }
             if to < left || (mode & 0x20) == 0 { left = to }
         }
-        let at = m.iop.timers[i].since + left * m.iop.timers[i].step(i)
+        let at = m.iop.timers[i].since + left * m.iop.timers[i].step(i, (m.video.line + 4) / 8)
         if at < first { first = at }
     }
     m.iop_plan_at(.Timer, first)
 }
+fn Machine.iop_timers_settle(mut m: Machine) { for i in 0u64..6u64 { m.iop_timer_settle(i) } }
 fn Machine.iop_timers_due(mut m: Machine) {
-    for i in 0u64..6u64 { m.iop_timer_settle(i) }
+    m.iop_timers_settle()
     m.iop_plan_timers()
 }
 

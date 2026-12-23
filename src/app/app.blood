@@ -45,8 +45,6 @@ pub shareable extern service Window {
     fn sleep(ns: u64) = "bcsx2_app_sleep"
 }
 
-/// A picture lasts this long: 59.94 in a second.
-const PICTURE_NS: u64 = 16683350
 /// Samples that should be waiting to be played: enough for a late picture, and not more.
 const SOUND_LOW: u64 = 1900
 const SOUND_HIGH: u64 = 3400
@@ -57,6 +55,8 @@ pub struct Show {
     pub on: bool = false
     /// When the next picture may begin.
     due: u64 = 0
+    /// Nanoseconds of a picture.
+    period: u64 = 0
     pub pictures: u64 = 0
     /// Pictures that weren't ready when the next one was due.
     pub late: u64 = 0
@@ -151,7 +151,7 @@ pub fn Machine.show(mut m: Machine, mut s: Show) needs { std.Unsafe, Host, Windo
     }
     s.pictures += 1
     // The sound card's clock isn't ours. A picture is a little longer or shorter to stay beside it.
-    s.due += if waiting > SOUND_HIGH { PICTURE_NS + PICTURE_NS / 400 } else if waiting < SOUND_LOW { PICTURE_NS - PICTURE_NS / 400 } else { PICTURE_NS }
+    s.due += if waiting > SOUND_HIGH { s.period + s.period / 400 } else if waiting < SOUND_LOW { s.period - s.period / 400 } else { s.period }
     let _ = m.spend(was)
 }
 
@@ -229,8 +229,8 @@ pub fn Machine.follow_sharpness(mut m: Machine, mut s: Show, memory: u64) needs 
     }
 }
 
-fn begin_playing() needs { Window, std.sys.Stdio } {
-    if Window.punctual(PICTURE_NS) != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late") }
+fn begin_playing(period: u64) needs { Window, std.sys.Stdio } {
+    if Window.punctual(period) != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late") }
 }
 /// Whether the thread was on fast cores, for the line at the end. Empty where nobody can say.
 fn slow_line() -> str needs { Window } {
@@ -242,10 +242,11 @@ fn slow_line() -> str needs { Window } {
 @overflow(wrap)
 pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory: u64) needs { std.Unsafe, Window, std.sys.Stdio } {
     let general = if m.gs.card { card_general(memory) } else { 0 }
-    if s.due == 0 {
-        begin_playing()
-        s.due = std.perf.now_ns()
-    }
+    // A picture lasts as long as the console's field, and the program can change that.
+    let changed = s.period != m.video.period()
+    s.period = m.video.period()
+    if s.due == 0 || changed { begin_playing(s.period) }
+    if s.due == 0 { s.due = std.perf.now_ns() }
     let pretend = s.rest_at != 0 && s.pictures == s.rest_at
     if pretend || Window.away() != 0 {
         Window.rest()
@@ -254,8 +255,8 @@ pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory
             Window.sleep(1000000000)
         }
         while Window.away() != 0 && Window.closing() == 0 { Window.sleep(20000000) }
-        begin_playing()
-        s.due = std.perf.now_ns() + PICTURE_NS
+        begin_playing(s.period)
+        s.due = std.perf.now_ns() + s.period
     }
     let now = std.perf.now_ns()
     if m.gs.left_out != s.left_out {
@@ -269,10 +270,10 @@ pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory
             s.late_last = s.pictures
             // Without waiting for the card, would this one have been in time?
             let waited = m.gs.waited - s.waited
-            if waited > 0 && now - s.begun - waited <= PICTURE_NS { s.behind = true }
+            if waited > 0 && now - s.begun - waited <= s.period { s.behind = true }
         }
         // After a long stop, such as a sleeping computer, there is nothing to catch up with.
-        if now - s.due > PICTURE_NS * 4 { s.due = now }
+        if now - s.due > s.period * 4 { s.due = now }
     } else {
         // The last half millisecond awake: no system wakes a thread that exactly.
         if s.due - now > 500000 { Window.sleep(s.due - now - 500000) }

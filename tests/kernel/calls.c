@@ -1,5 +1,5 @@
 // Kernel functions that commercial programs use and ps2sdk's own don't: alarms after the library's repair, the address
-// translation, the settings and a reset. Every line says ok or WRONG. No console has printed them yet: what is right comes from
+// translation, the settings, video modes and a reset. Every line says ok or WRONG. No console has printed them yet: what is right comes from
 // ps2sdk's headers and ps2tek.
 #include <kernel.h>
 #include <stdio.h>
@@ -61,6 +61,29 @@ static void maps(void) {
 	call(0x0d, 2, 0, 0, 0, 0); call(0x0d, 3, 0, 0, 0, 0);
 }
 
+// How long a field is and how many lines pass in it, in every mode. The graphics chip says when one begins.
+static unsigned count(void) { unsigned c; __asm__ volatile("mfc0 %0, $9" : "=r"(c)); return c; }
+static void field(void) { *(volatile unsigned long *)0x12001000 = 8; while (!(*(volatile unsigned long *)0x12001000 & 8)); }
+static int near(unsigned a, unsigned b, unsigned by) { return a - b + by <= 2 * by; }
+static void videos(void) {
+	// A field in thousandths of a hertz and twice its lines: from the standards of television and VESA.
+	static const struct { short mode, both; unsigned rate, halves; const char *name; } all[] = {
+		{ 3, 1, 50000, 625, "PAL" }, { 0x50, 0, 59940, 1050, "480p" }, { 0x51, 1, 59940, 1125, "1080i" }, { 0x52, 0, 59940, 1500, "720p" },
+		{ 0x53, 0, 50000, 1250, "576p" }, { 0x1a, 0, 59940, 1050, "VGA" }, { 0x1c, 0, 75000, 1000, "VGA with 75 fields" }, { 2, 1, 59940, 525, "NTSC" } };
+	for (int i = 0; i < 8; i++) {
+		SetGsCrt(all[i].both, all[i].mode, 0);
+		field(); field();
+		*(volatile unsigned *)0x10000810 = 0x83; *(volatile unsigned *)0x10000800 = 0;
+		unsigned from = count(); field(); field(); unsigned took = count() - from, lines = *(volatile unsigned *)0x10000800;
+		unsigned right = (unsigned)(294912000ull * 2000 / all[i].rate);
+		char what[80]; sprintf(what, "%s: as long as it should be, with its lines", all[i].name);
+		SAY(what, near(took, right, right / 1000) && near(lines, all[i].halves, 1));
+	}
+	rang = 0; SetGsCrt(1, 3, 0); field(); field(); unsigned from = count(); call(0xfc, 100, (int)ring, 81, 0, 0); while (!rang && count() - from < 9000000); from = count() - from;
+	SAY("an alarm counts PAL's lines", rang == 81 && near(from, 1887437, 6000));
+	SetGsCrt(1, 2, 0); field(); field();
+}
+
 int main(void) {
 	for (int n = 0xfc; n <= 0xff; n++) call(0x74, n, (int)never, 0, 0, 0);
 	call(0x74, 0x12c, (int)never, 0, 0, 0);
@@ -81,6 +104,7 @@ int main(void) {
 	SAY("the kernel's corner is also at the end of the addresses", corner == 0x12345678);
 
 	maps();
+	videos();
 	ConfigParam c; memset(&c, 0, sizeof c); GetOsdConfigParam(&c);
 	SAY("the owner speaks English", c.japLanguage == 1 && c.version == 1 && c.language == LANGUAGE_ENGLISH && c.screenType == TV_SCREEN_43);
 	unsigned char in[4] = { 0, 0x90, 2, 9 }, out[4] = { 1, 1, 1, 1 };

@@ -576,7 +576,7 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         0x02 => {
             // Interlaced or not, and whether a field shows every line of the buffer.
             m.progress.video = [a0, a1, a2]
-            if a1 != 2 { m.miss("video.mode $a1") }
+            if !m.ask_video(a1) { m.miss("video.mode $a1") }
             m.gs_write(0x12000020, ((a0 & 1) | ((a2 & 1) << 1)).to_u64())
             m.answer(0)
         }
@@ -619,7 +619,7 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         0x18 | 0x1e | 0xfc | 0xfd => {
             let id = m.kernel.next_id
             m.kernel.next_id += 1
-            m.kernel.alarms.push(Alarm { id, at: m.cpu.cycles + (a0 & 0xffff).to_u64() * LINE, time: a0 & 0xffff, entry: a1, arg: a2, gp: m.cpu.w(28) })
+            m.kernel.alarms.push(Alarm { id, at: m.cpu.cycles + (a0 & 0xffff).to_u64() * m.video.line, time: a0 & 0xffff, entry: a1, arg: a2, gp: m.cpu.w(28) })
             m.plan_alarms()
             m.answer(id.to_u64())
         }
