@@ -73,26 +73,31 @@ cat > "$out/run.sh" <<'END'
 # Measures and compares, one thing at a time, at low priority. The last line is the result.
 cd "$(dirname "$0")"
 [ -x bcsx2 ] || ./build.sh || { echo "RESULT: it could not be built"; exit 2; }
-SECONDS=0
+SECONDS=0; : > windows
 if [ -f game.iso ]; then
   echo "== the game as fast as it goes, from its start into the first level"
   nice -n 10 ./bcsx2 --press 1500:64 --press 1506:0 --press 1600:16384 --press 1606:0 --press 1680:16384 --press 1686:0 \
     --press 4900:64 --press 4920:0 --press 5000:16384 --press 5006:0 --seconds 90 --within 14000 --log \
     --part title:901:1490 --part map:4301:4890 --part level:5061:9999 --disc game.iso 2>&1 | grep -E "^(ms,|title|map|level)|thousand instr|^bcsx2:" || echo "FAIL the game didn't run"
+  set -o pipefail
   echo "== the same at its own speed, in a window without focus or sound, for 5 s"
   # Without sound. The first five seconds are as somebody sees them who starts it, with the graphics card.
-  ./bcsx2 --background --mute --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in|^bcsx2:" || echo "FAIL the window didn't run"
-  echo "== and at twice the resolution"
-  ./bcsx2 --background --mute --scale 2 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+  ./bcsx2 --background --mute --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in|^bcsx2:" | tee -a windows || echo "FAIL the window didn't run"
+  echo "== and at twice the resolution, with a rest of a second after 60 pictures, as if it had been minimised"
+  ./bcsx2 --background --mute --scale 2 --rest-at 60 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" | tee -a windows || echo "FAIL the window didn't run"
   echo "== and with the processor's cores"
-  ./bcsx2 --background --mute --hands 3 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+  ./bcsx2 --background --mute --hands 3 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" | tee -a windows || echo "FAIL the window didn't run"
   # Another game may show its first picture at once, before a slow window would be there.
   for g in games/*.iso; do
     [ "$g" -ef game.iso ] && continue
     echo "== the first three seconds of $(basename "$g" .iso)"
-    ./bcsx2 --background --mute --seconds 3 --disc "$g" 2>&1 | grep -E "pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+    ./bcsx2 --background --mute --seconds 3 --disc "$g" 2>&1 | grep -E "pictures in|^bcsx2:" | tee -a windows || echo "FAIL the window didn't run"
   done
+  set +o pipefail
 fi
+# Without its activity, or asked for in the wrong order, macOS puts the thread on slow cores in more
+# than half of them. In the right order it was 0 to 19.
+sed -n 's/.*, \([0-9]*\) of the first [0-9]* partly on slow cores.*/\1/p' windows | while read -r n; do [ "$n" -le 40 ] || echo "FAIL on slow cores in $n pictures at the beginning"; done
 for p in int long mem float; do
   [ -f programs/bench-ee-$p.elf ] && nice -n 10 ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p: /"
 done

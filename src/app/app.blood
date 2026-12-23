@@ -31,7 +31,13 @@ pub shareable extern service Window {
     fn buttons() -> u64 = "bcsx2_app_buttons"
     /// Whether nobody can see the window, so that the game should wait.
     fn away() -> i32 = "bcsx2_app_away"
-    /// The game begins, and has to be ready every `period` nanoseconds.
+    /// The game waits or has ended. For the thread that called `punctual`.
+    fn rest() = "bcsx2_app_rest"
+    /// Around the work for a picture, and on how many of the first ones it was partly done on slow cores.
+    fn work_begins() = "bcsx2_app_work_begins"
+    fn work_ends() = "bcsx2_app_work_ends"
+    fn slow() -> u64 = "bcsx2_app_slow"
+    /// The game begins or goes on, and has to be ready every `period` nanoseconds. For its own thread.
     fn punctual(period: u64) -> i32 = "bcsx2_app_punctual"
     fn sleep(ns: u64) = "bcsx2_app_sleep"
 }
@@ -43,6 +49,8 @@ const SOUND_LOW: u64 = 1900
 const SOUND_HIGH: u64 = 3400
 
 pub struct Show {
+    /// Pretend at this picture that nobody sees the window for a second. 0 for never.
+    pub rest_at: u64 = 0
     pub on: bool = false
     /// When the next picture may begin.
     due: u64 = 0
@@ -174,15 +182,31 @@ pub fn Machine.follow_sharpness(mut m: Machine, mut s: Show, memory: u64) needs 
     }
 }
 
+fn begin_playing() needs { Window, std.sys.Stdio } {
+    if Window.punctual(PICTURE_NS) != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late") }
+}
+/// Whether the thread was on fast cores, for the line at the end. Empty where nobody can say.
+fn slow_line() -> str needs { Window } {
+    let x = Window.slow()
+    if (x >> 32) == 0 { "" } else { ", ${x & 0xffffffff} of the first ${x >> 32} partly on slow cores" }
+}
+
 /// Waits for the time of the next picture, then takes the buttons as they are now.
 @overflow(wrap)
 pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool) needs { Window, std.sys.Stdio } {
     if s.due == 0 {
-        if Window.punctual(PICTURE_NS) != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late") }
+        begin_playing()
         s.due = std.perf.now_ns()
     }
-    if Window.away() != 0 {
+    let pretend = s.rest_at != 0 && s.pictures == s.rest_at
+    if pretend || Window.away() != 0 {
+        Window.rest()
+        if pretend {
+            s.rest_at = 0
+            Window.sleep(1000000000)
+        }
         while Window.away() != 0 && Window.closing() == 0 { Window.sleep(20000000) }
+        begin_playing()
         s.due = std.perf.now_ns() + PICTURE_NS
     }
     let now = std.perf.now_ns()
