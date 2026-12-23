@@ -131,6 +131,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 std.sys.Stdio.eprintln("bcsx2: $path isn't a program for this console")
                 return 1
             }
+            m.kernel.args = [program_name(path)]
             m.start(entry)
         }
         if !interpret && !m.jit_open() { std.sys.Stdio.eprintln("bcsx2: no executable memory, so this will be slow") }
@@ -141,6 +142,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let _ = equip(mut check, disc, host_path)
             check.iop_boot()
             let .Some(again) = check.load_elf(file) else { return 1 }
+            check.kernel.args = [program_name(path)]
             check.start(again)
             // Both, so that they stop at the same places.
             m.vu.checks = true
@@ -277,4 +279,11 @@ fn wave_file(samples: [u8]) -> Vec<u8> {
     out.push_u32_le(size)
     out.push_bytes(samples)
     out
+}
+
+/// The name under which a program knows itself: its place on the disc, or next to its files.
+fn program_name(path: str) -> str {
+    if path.starts_with("cdrom0:") { return path.clone() }
+    let parts = path.split("/")
+    "host:${parts[parts.len() - 1]}"
 }
