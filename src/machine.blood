@@ -36,6 +36,7 @@ pub struct Machine {
     pub kernel: Kernel
     pub jit: Jit
     pub sif: Sif
+    pub iop: Iop
     pub frames: u64 = 0
     /// How many events and interrupts there were.
     pub events: u64 = 0
@@ -56,7 +57,7 @@ pub fn Machine.new(mem: Mem) -> Machine needs { std.Unsafe } {
     let io: Vec<u32> = []
     for _i in 0..16384 { io.push(0) }
     Machine {
-        gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif { waiting: [], open: [] },
+        gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif.new(), iop: Iop.new(),
         missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
     }
 }

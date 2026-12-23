@@ -16,8 +16,8 @@ namespace bcsx2
 @inline fn us(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
 @inline fn fs(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
 @inline fn pick(m: simd<bool, 8>, a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.select(m, a, b) }
-@inline fn low(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { pick(a < b, a, b) }
-@inline fn high(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { pick(a > b, a, b) }
+@inline fn lesser(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { pick(a < b, a, b) }
+@inline fn greater(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { pick(a > b, a, b) }
 
 /// The batch lies behind the graphics memory: one list after the other, each with room for 256
 /// numbers and the rest of the last vector.
@@ -403,7 +403,7 @@ fn GsPort.divide(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
     let last = vs((1i32 << size.to_i32()) - 1)
     match how {
         0 => at & last
-        1 => low(high(at, vs(0)), last)
+        1 => lesser(greater(at, vs(0)), last)
         // The upper end counts where the two ends are the wrong way round.
         2 => pick(at < vs(lo), vs(lo), pick(at > vs(hi), vs(hi), at))
         _ => (at & vs(lo)) | vs(hi)
@@ -573,14 +573,14 @@ fn Texture.mix_all(t: Texture, at: u64, end: u64) needs { std.Unsafe } {
                 g_ = g_ + af
                 b = b + af
             }
-            r = low(r, top)
-            g_ = low(g_, top)
-            b = low(b, top)
+            r = lesser(r, top)
+            g_ = lesser(g_, top)
+            b = lesser(b, top)
         }
         vput(p + RED, r)
         vput(p + GREEN, g_)
         vput(p + BLUE, b)
-        if t.alpha { vput(p + ALPHA, match how { 0 => low((ta * af) >> vs(7), top), 2 => low(ta + af, top), _ => ta }) }
+        if t.alpha { vput(p + ALPHA, match how { 0 => lesser((ta * af) >> vs(7), top), 2 => lesser(ta + af, top), _ => ta }) }
         p += 32
     }
 }
@@ -635,7 +635,7 @@ fn Draw.blend_all(d: Draw, at: u64, end: u64) needs { std.Unsafe } {
                 if d.only_high { n = pick(a > vs(127), n, s) }
             }
             if d.dither { n = n + vget(p + MORE) }
-            if d.clamp { n = low(high(n, none), top) }
+            if d.clamp { n = lesser(greater(n, none), top) }
             out = out | ((n & top) << shift)
         }
         let stay = if by_test { keep | vget(p + TEXEL) } else { keep }

@@ -1,0 +1,17 @@
+namespace bcsx2
+pub struct CardLibrary { x: u32 = 0 }
+pub fn CardLibrary.new() -> CardLibrary { CardLibrary {} }
+fn Machine.card_done(mut m: Machine, f: Frame) {}
+fn Machine.cards_start(mut m: Machine) {}
+fn Machine.cards_serve(mut m: Machine, new: bool) {}
+fn Machine.serve_cards(mut m: Machine, n: u32, b: u32) {}
+fn Machine.card_whole(mut m: Machine, unit: u32, path: str) -> Option<(Vec<u8>, u64)> { .None }
+fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i: u64, ee: bool) {}
+fn Machine.card_close(mut m: Machine, h: u32) {}
+fn Machine.card_read(mut m: Machine, h: u32, at: u32, host: u64, n: u32) -> (u32, u64) { (0, 0) }
+fn Machine.card_write(mut m: Machine, h: u32, at: u32, host: u64, n: u32) -> (u32, u64) { (0, 0) }
+pub struct Chd { unit: u64 = 2048 }
+pub fn Chd.open(at: u64, size: u64) -> Option<Chd> { .None }
+pub fn Chd.sectors(c: Chd) -> u32 { 0 }
+pub fn Chd.sector(mut c: Chd, lsn: u32, mut to: Vec<u8>) -> bool { false }
+fn inflate_raw(d: [u8], most: u64) -> Option<Vec<u8>> { .None }

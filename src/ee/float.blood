@@ -1,4 +1,4 @@
-/// The console's floats, computed with whole numbers. There is no infinity and no NaN, numbers too
+/// The console's floats, computed with whole numbers, for the main processor and the vector units. There is no infinity and no NaN, numbers too
 /// small for a normal exponent are zero, and results are cut off instead of rounded.
 namespace bcsx2
 
@@ -54,13 +54,49 @@ pub fn f_add(a: u32, b: u32) -> F {
 
 @inline pub fn f_sub(a: u32, b: u32) -> F { f_add(a, b ^ 0x80000000) }
 
+/// One row of adders without carry chains: three numbers become a sum and its carries, here only
+/// their low 16 bits.
+@inline fn rows(a: u32, b: u32, c: u32) -> (u32, u32) { (a ^ b ^ c, (((a & b) | (a & c) | (b & c)) << 1) & 0xffff) }
+
+/// The carry out of the low 16 bits that the console's multiplier loses: 0 or 1. The second number
+/// is recoded into digits from -2 to 2, each digit gives a row, and a tree of adders brings the rows
+/// down to two numbers. The last adder leaves out the low 16 bits of both, and with them their
+/// carry. docs/floats.md says how this was found.
+@overflow(wrap)
+fn lost_carry(a: u32, b: u32) -> u32 {
+    let row: [u32; 8] = [0; 8]
+    let ones: u32 = 0
+    let digits = b << 1
+    for i in 0u32..8u32 {
+        let d = (digits >> (i * 2)) & 7
+        let size = if d == 0 || d == 7 { 0 } else if d == 3 || d == 4 { a << 1 } else { a }
+        let minus = d >= 4 && d != 7
+        row[i.to_u64()] = ((if minus { ~size } else { size }) << (i * 2)) & 0xffff
+        if minus { ones |= 1u32 << (i * 2) }
+    }
+    let (s1, c1) = rows(row[1], row[2], row[3])
+    let (s2, c2) = rows(row[4], row[5], row[6])
+    let (s3, c3) = rows(row[0], s1, c1)
+    let (s4, c4) = rows(s2, c2, row[7])
+    let (s5, c5) = rows(s3, c3, s4)
+    let (s6, c6) = rows(c5, c4, 0)
+    let (s7, c7) = rows(s6, c6, ones)
+    let (s, c) = rows(s5, s7, c7)
+    (s + c) >> 16
+}
+
+/// `a` times `b`. The order matters: 1.0 × 0x3fffffff loses the last bit, and 0x3fffffff × 1.0 doesn't.
 @overflow(wrap)
 pub fn f_mul(a: u32, b: u32) -> F {
     let sign = (a ^ b) & 0x80000000
     let ea = exponent(a)
     let eb = exponent(b)
     if ea == 0 || eb == 0 { return F { bits: sign } }
-    let product = mantissa(a).to_u64() * mantissa(b).to_u64()
+    let ma = mantissa(a)
+    let mb = mantissa(b)
+    let product = ma.to_u64() * mb.to_u64()
+    // The lost carry only shows when it takes more than the bits that are cut off anyway.
+    if (product & 0x7f0000) == 0 { product -= lost_carry(ma, mb).to_u64() << 16 }
     if (product >> 47) != 0 { return join(sign, ea + eb - 126, (product >> 24).to_u32()) }
     join(sign, ea + eb - 127, (product >> 23).to_u32())
 }
@@ -111,28 +147,103 @@ fn root(m: u64) -> u64 {
     out
 }
 
-/// The root goes into the division with all its bits, and the result is cut off.
+// ---- The divider, digit by digit. `f_div` and `f_sqrt` above round to the nearest instead, which
+// comes out the same most of the time.
+
+/// Bits behind the point of the rest, and all bits of it.
+const REST: u32 = 26
+const REST_BITS: u64 = 0x3ffffffff
+
+/// The rest of a division is kept as a sum and its carries. This adds `x`.
+@overflow(wrap)
+@inline fn keep(s: u64, c: u64, x: u64, one: u64) -> (u64, u64) { ((s ^ c ^ x) & REST_BITS, ((((s & c) | (s & x) | (c & x)) << 1) | one) & REST_BITS) }
+
+/// The rest as far as the divider looks at it: its upper bits down to `bits` behind the point.
+@overflow(wrap)
+@inline fn glance(s: u64, c: u64, bits: u32) -> i64 {
+    let by = (REST - bits).to_u64()
+    let sum = (s >> by) + (c >> by)
+    let up = (64 - 8 - bits).to_u64()
+    (sum << up).to_i64() >> up.to_i64()
+}
+
+/// 25 digits of -1, 0 or 1. Nothing corrects the last one, so a result can be one off either way.
+/// The limits are the best that were found, and not quite right yet (docs/floats.md).
+@overflow(wrap)
+fn quotient(a: u32, b: u32) -> u64 {
+    let d = b.to_u64() << (REST - 24).to_u64()
+    let s = (a.to_u64() << (REST - 24).to_u64()) >> 1
+    let c: u64 = 0
+    let q: u64 = 0
+    for _i in 0u32..25u32 {
+        s = (s << 1) & REST_BITS
+        c = (c << 1) & REST_BITS
+        // From 3/8 on the digit is 1, and below -1/4 it is -1.
+        let seen = glance(s, c, 5)
+        let (s1, c1) = if seen >= 12 { keep(s, c, ~d & REST_BITS, 1) } else if seen >= -8 { keep(s, c, 0, 0) } else { keep(s, c, d, 0) }
+        s = s1
+        c = c1
+        q = if seen >= 12 { q * 2 + 1 } else if seen >= -8 { q * 2 } else { q * 2 - 1 }
+    }
+    q
+}
+
+/// The same for a root. `x` lies from 1/4 to 1 with 26 bits behind the point.
+@overflow(wrap)
+fn root_digits(x: u64) -> u64 {
+    let s = (x - (1u64 << REST.to_u64())) & REST_BITS
+    let c: u64 = 0
+    // What was found so far, and as a number of digits.
+    let r: u64 = 1u64 << REST.to_u64()
+    let q: u64 = 1
+    for i in 1u32..26u32 {
+        s = (s << 1) & REST_BITS
+        c = (c << 1) & REST_BITS
+        let seen = glance(s, c, 1)
+        let unit = 1u64 << (REST - i).to_u64()
+        let (s1, c1) = if seen >= 0 { keep(s, c, ~(2 * r + unit) & REST_BITS, 1) } else if seen >= -2 { keep(s, c, 0, 0) } else { keep(s, c, 2 * r - unit, 0) }
+        s = s1
+        c = c1
+        if seen >= 0 { r += unit } else if seen < -2 { r -= unit }
+        q = if seen >= 0 { q * 2 + 1 } else if seen >= -2 { q * 2 } else { q * 2 - 1 }
+    }
+    q
+}
+
+/// 24 bits of `q`, and how many more it had.
+@overflow(wrap)
+@inline fn top(q: u64) -> (u32, i32) {
+    let more = 40 - q.leading_zeros().to_i32()
+    ((if more >= 0 { q >> more.to_u64() } else { q << (-more).to_u64() }).to_u32(), more)
+}
+
+/// `a` divided by `b` as the vector units do it.
+@overflow(wrap)
+pub fn f_quotient(a: u32, b: u32) -> F {
+    if exponent(a) == 0 || exponent(b) == 0 { return f_div(a, b) }
+    let (m, more) = top(quotient(mantissa(a), mantissa(b)))
+    join((a ^ b) & 0x80000000, exponent(a) - exponent(b) + 126 + more, m)
+}
+
+/// The root of the size of `a` as the vector units take it. A negative number raises the invalid flag.
+@overflow(wrap)
+pub fn f_root(a: u32) -> F {
+    let e = exponent(a)
+    if e == 0 { return F { bits: 0 } }
+    let m = mantissa(a).to_u64() << (REST - 24).to_u64()
+    // The exponent has to be even, so the number is taken from 1/4 to 1/2 or from 1/2 to 1.
+    let (r, more) = top(root_digits(if (e & 1) != 0 { m >> 1 } else { m }))
+    let out = join(0, ((e + 1) >> 1) + 62 + more, r)
+    F { bits: out.bits, flags: if (a >> 31) != 0 { INVALID } else { 0 } }
+}
+
+/// The root is rounded to a float of its own before the division.
 @overflow(wrap)
 pub fn f_rsqrt(a: u32, b: u32) -> F {
-    if exponent(b) == 0 {
-        return F { bits: (a & 0x80000000) | MAX_FLOAT, flags: BY_ZERO }
-    }
-    let flags = if (b >> 31) != 0 { INVALID } else { 0 }
-    let sign = a & 0x80000000
-    if exponent(a) == 0 { return F { bits: sign, flags } }
-    let half = exponent(b) - 127
-    let mb = mantissa(b).to_u64()
-    if (half & 1) != 0 {
-        mb <<= 1
-        half -= 1
-    }
-    let below = root(mb << 39)
-    let ma = mantissa(a).to_u64()
-    // below / 2^31 and ma / 2^23 both lie from 1 to 2.
-    let e = exponent(a) - half / 2
-    let q = (ma << 31) / below
-    let out = if q < 0x800000 { join(sign, e - 1, ((ma << 32) / below).to_u32()) } else { join(sign, e, q.to_u32()) }
-    F { bits: out.bits, flags: out.flags | flags }
+    if exponent(b) == 0 { return F { bits: (a & 0x80000000) | MAX_FLOAT, flags: BY_ZERO } }
+    let below = f_root(b)
+    let out = f_quotient(a, below.bits)
+    F { bits: out.bits, flags: out.flags | below.flags }
 }
 
 /// To a whole number, cut off, and held at the limits of 32 bits.

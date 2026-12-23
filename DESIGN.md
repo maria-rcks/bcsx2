@@ -22,7 +22,7 @@ bcsx2 runs PlayStation 2 programs on Apple silicon Macs and on x86-64 Linux. The
 - **Registers stay in registers.** arm64 has 31 whole-number and 32 vector registers, enough to keep the console's busy ones loaded across blocks.
 - **Memory is one instruction.** The console's addresses are one 4 GiB range on the host, with RAM mapped at each of its mirrors. A device address faults once, and that instruction is replaced by the slow path.
 - **Exits, not calls.** Machine code never calls Blood. For a device or a rare instruction it returns a reason, and the loop in Blood handles it and goes back in. So a recompiler can't break a borrow that Blood believes in.
-- **Floats.** The console has no infinity or NaN and rounds toward zero. The host's rounding mode does the second. For the first, the plan is to look at the host's exception flags once per block and repeat the block exactly if one is set, instead of clamping every result. This still has to be proven.
+- **Floats.** The console has no infinity or NaN and rounds toward zero. The host's rounding mode does the second. For the first, a look at the host's exception flags once per block is enough, with numbers from memory checked when they are first used: in 110 million operations of four sample programs no number came near the limit. But flags don't make results exact. The host differs in the last bit for up to 7 of 100 products (the lost carry) and 16 of 100 sums (the adder's cut), and nothing reports that. [docs/vu-recompiler.md](docs/vu-recompiler.md) has the numbers and what follows.
 - **VU programs are translated whole.** They are small and known when they are uploaded, so pipeline delays and unused flags are settled then. Results are kept by content.
 
 ## Threads

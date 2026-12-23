@@ -1,0 +1,419 @@
+/// Loads modules (IRX files) into the second processor's memory, links them with the libraries of
+/// each other and of our kernel, and starts them.
+namespace bcsx2
+
+pub struct IopModule { id: u32, name: str, at: u32, text: u32, size: u32, entry: u32, info: u32, version: u32, live: bool = true }
+
+const EXPORTS: u32 = 0x41c00000
+const IMPORTS: u32 = 0x41e00000
+
+fn IopKernel.module_live(k: IopKernel, id: u32) -> Option<u64> { k.modules.find_index({ x => x.id == id && x.live && x.at != 0 }) }
+
+/// Puts an export table at the head of the list. Its first word becomes the link to the one before.
+@overflow(wrap)
+fn Machine.library_add(mut m: Machine, at: u32) needs { std.Unsafe } {
+    m.iop_set_word(at, m.iop_word(LOADCORE_DATA))
+    m.iop_set_word(at + 4, 0)
+    m.iop_set_word(LOADCORE_DATA, at)
+    if m.iop_word(LOADCORE_DATA + 4) == 0 { m.iop_set_word(LOADCORE_DATA + 4, at) }
+}
+
+/// The export table with the name at `name` and the major version `major`, or 0.
+@overflow(wrap)
+fn Machine.library_find(m: Machine, name: u32, major: u32) -> u32 needs { std.Unsafe } {
+    let at = m.iop_word(LOADCORE_DATA)
+    for _i in 0u32..500u32 {
+        if at == 0 { return 0 }
+        if m.iop_word(at + 12) == m.iop_word(name) && m.iop_word(at + 16) == m.iop_word(name + 4) && ((m.iop_word(at + 8) >> 8) & 0xff) == major { return at }
+        at = m.iop_word(at)
+    }
+    0
+}
+
+/// Fills in every import table between `from` and `to`. The name of a library that isn't there otherwise.
+@overflow(wrap)
+fn Machine.link(mut m: Machine, from: u32, to: u32) -> Option<str> needs { std.Unsafe } {
+    let at = from
+    while at + 20 < to {
+        if m.iop_word(at) != IMPORTS || m.iop_word(at + 4) != 0 {
+            at += 4
+            continue
+        }
+        let library = m.library_find(at + 12, (m.iop_word(at + 8) >> 8) & 0xff)
+        if library == 0 { return .Some(m.iop_text(at + 12, 8)) }
+        let count: u32 = 0
+        while count < 1000 && m.iop_word(library + 20 + count * 4) != 0 { count += 1 }
+        m.iop_set_word(at + 4, m.iop_word(library + 4))
+        m.iop_set_word(library + 4, at)
+        let stub = at + 20
+        while stub < to && m.iop_word(stub) != 0 {
+            let n = m.iop_word(stub + 4) & 0xffff
+            if n < count { m.iop_set_word(stub, 0x08000000 | ((m.iop_word(library + 20 + n * 4) & 0xfffffff) >> 2)) } else {
+                let name = m.iop_text(at + 12, 8)
+                m.miss("iop.$name.$n")
+            }
+            stub += 8
+        }
+        at = stub
+    }
+    .None
+}
+/// Takes the import tables between `from` and `to` out of the lists of the libraries.
+@overflow(wrap)
+fn Machine.unlink(mut m: Machine, from: u32, to: u32) needs { std.Unsafe } {
+    let at = m.iop_word(LOADCORE_DATA)
+    for _i in 0u32..500u32 {
+        if at == 0 { return }
+        let before = at
+        let user = m.iop_word(at + 4)
+        for _k in 0u32..500u32 {
+            if user == 0 { break }
+            let next = m.iop_word(user + 4)
+            if user >= from && user < to { m.iop_set_word(before + 4, next) } else { before = user }
+            user = next
+        }
+        at = m.iop_word(at)
+    }
+}
+
+fn Machine.library_drop(mut m: Machine, table: u32) -> bool needs { std.Unsafe } {
+    let before = LOADCORE_DATA
+    for _i in 0u32..500u32 {
+        let at = m.iop_word(before)
+        if at == 0 { return false }
+        if at == table {
+            m.iop_set_word(before, m.iop_word(at))
+            m.iop_set_word(at, EXPORTS)
+            return true
+        }
+        before = at
+    }
+    false
+}
+
+/// Copies a module into memory, ready to start. Its number, or one of the kernel's errors.
+@overflow(wrap)
+pub fn Machine.module_load(mut m: Machine, d: [u8], want: u32) -> u32 needs { std.Unsafe, Host } {
+    if !is_elf(d) || d.len() < 52 { return err(201) }
+    let headers = u32_at(d, 28).to_u64()
+    let count = u16_at(d, 44).to_u64()
+    let about: u64 = 0
+    let from: u64 = 0
+    let filled: u64 = 0
+    let whole: u32 = 0
+    for i in 0..count {
+        let h = headers + i * u16_at(d, 42).to_u64()
+        let kind = u32_at(d, h)
+        if kind == 0x70000080 { about = u32_at(d, h + 4).to_u64() }
+        if kind == 1 && whole == 0 {
+            from = u32_at(d, h + 4).to_u64()
+            filled = u32_at(d, h + 16).to_u64()
+            whole = u32_at(d, h + 20)
+        }
+    }
+    if about == 0 || whole == 0 || whole > 0x200000 || from + filled > d.len() || filled > whole.to_u64() { return err(201) }
+    // 48 bytes in front of the module tell others about it.
+    let size = whole + 0x30
+    let block = m.memory_take(if want == 0 { 0 } else { 2 }, size, want)
+    if block == 0 { return err(400) }
+    let base = block + 0x30
+    let _ = Host.fill(m.mem.iop + block.to_u64(), 0, size.to_u64())
+    m.iop_put(base, d[from..from + filled])
+    m.relocate(d, base, whole)
+    let id = m.iop.k.next_module
+    m.iop.k.next_module = id + 1
+    let name_at = u32_at(d, about)
+    let version = u16_at(d, about + 24)
+    let text = u32_at(d, about + 12)
+    let info: [u32; 12] = [
+        0, if name_at == 0xffffffff { 0u32 } else { base + name_at }, version, id, base + u32_at(d, about + 4), base + u32_at(d, about + 8)
+        base, text, u32_at(d, about + 16), u32_at(d, about + 20), 0, 0,
+    ]
+    for i in 0u32..12u32 { m.iop_set_word(block + i * 4, info[i.to_u64()]) }
+    let name = std.bytes.Bytes.new()
+    let c = about + 26
+    while c < d.len() && d[c] != 0 && name.len() < 64 {
+        name.push_byte(d[c])
+        c += 1
+    }
+    if m.link(base, base + text) is .Some(missing) {
+        m.miss("iop.library.$missing")
+        m.unlink(base, base + text)
+        let _ = m.memory_give(block)
+        return err(200)
+    }
+    if m.trace { m.note("iop module $id at ${hex(base)}: ${std.text.from_utf8_lossy(name)}") }
+    // The list of modules hangs from the third word of the loader's data.
+    m.iop_set_word(block, m.iop_word(LOADCORE_DATA + 16))
+    m.iop_set_word(LOADCORE_DATA + 16, block)
+    m.iop_set_word(LOADCORE_DATA + 20, m.iop_word(LOADCORE_DATA + 20) + 1)
+    m.iop.k.modules.push(IopModule { id, name: std.text.from_utf8_lossy(name), at: block, text: base, size: whole, entry: info[4], info: block, version })
+    id
+}
+
+/// Adds the module's address to every place that names one.
+@overflow(wrap)
+fn Machine.relocate(m: Machine, d: [u8], base: u32, whole: u32) needs { std.Unsafe } {
+    let table = u32_at(d, 32).to_u64()
+    let step = u16_at(d, 46).to_u64()
+    for i in 0..u16_at(d, 48).to_u64() {
+        let h = table + i * step
+        if u32_at(d, h + 4) != 9 { continue }
+        let from = u32_at(d, h + 16).to_u64()
+        let count = u32_at(d, h + 20).to_u64() / 8
+        let highs: Vec<u32> = []
+        for k in 0..count {
+            let at = u32_at(d, from + k * 8)
+            if at >= whole { continue }
+            let to = base + at
+            let word = m.iop_word(to)
+            match u32_at(d, from + k * 8 + 4) & 0xff {
+                2 => m.iop_set_word(to, word + base)
+                4 => m.iop_set_word(to, (word & 0xfc000000) | ((((word & 0x3ffffff) << 2) + base) >> 2 & 0x3ffffff))
+                // The upper half waits for a lower one, because that one's sign goes into it.
+                5 => highs.push(to)
+                6 => {
+                    let low = sx16(word.to_u16())
+                    for high in highs {
+                        let whole_address = (m.iop_word(high) << 16) + low + base
+                        m.iop_set_word(high, (m.iop_word(high) & 0xffff0000) | (((whole_address + 0x8000) >> 16) & 0xffff))
+                    }
+                    highs.clear()
+                    m.iop_set_word(to, (word & 0xffff0000) | ((low + base) & 0xffff))
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Starts module `id` in the running thread. `args` are texts, each with its zero byte. Where `result` is
+/// not 0, the module's answer goes there.
+@overflow(wrap)
+pub fn Machine.module_start(mut m: Machine, id: u32, path: str, args: [u8], result: u32) needs { std.Unsafe, Host } {
+    let .Some(i) = m.iop.k.module_live(id) else { return m.iop_ret(err(202)) }
+    let texts = std.bytes.of_str(path)
+    texts.push(0)
+    texts.push_bytes(args)
+    let count: u32 = 1
+    for k in 0..args.len() { if args[k] == 0 { count += 1 } }
+    if args.len() > 0 && args[args.len() - 1] != 0 {
+        texts.push(0)
+        count += 1
+    }
+    let room = (count + 1) * 4
+    let at = m.memory_take(1, room + texts.len().to_u32(), 0)
+    m.iop_put(at + room, texts)
+    let next: u32 = 0
+    for k in 0..texts.len() {
+        if k == 0 || texts[k - 1] == 0 {
+            m.iop_set_word(at + next * 4, at + room + k.to_u32())
+            next += 1
+        }
+    }
+    m.iop_set_word(at + next * 4, 0)
+    m.iop_run(m.iop.k.modules[i].entry, [count, at, 0, m.iop.k.modules[i].info], Frame { after: .Module, a: id, b: result, c: at })
+}
+
+/// A module's start function is back. With an odd answer the module doesn't stay.
+@overflow(wrap)
+fn Machine.module_started(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe } {
+    let _ = m.memory_give(f.c)
+    if f.b != 0 { m.iop_set_word(f.b, x) }
+    if (x & 3) == 1 { m.module_drop(f.a) }
+    m.iop_ret(f.a)
+}
+@overflow(wrap)
+fn Machine.module_drop(mut m: Machine, id: u32) needs { std.Unsafe } {
+    let .Some(i) = m.iop.k.module_live(id) else { return }
+    let block = m.iop.k.modules[i].at
+    m.unlink(block, block + 0x30 + m.iop.k.modules[i].size)
+    let before = LOADCORE_DATA + 16
+    for _i in 0u32..500u32 {
+        let at = m.iop_word(before)
+        if at == 0 { break }
+        if at == block {
+            m.iop_set_word(before, m.iop_word(at))
+            break
+        }
+        before = at
+    }
+    let _ = m.memory_give(block)
+    m.iop.k.modules[i].live = false
+}
+
+@overflow(wrap)
+fn Machine.lib_loadcore(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let a0 = m.iop.cpu.arg(0)
+    let a1 = m.iop.cpu.arg(1)
+    match n {
+        3 => m.iop_ret(LOADCORE_DATA)
+        4 | 5 | 14 | 15 | 21 => m.iop_ret(0)
+        6 | 10 => {
+            if (a0 & 3) != 0 || m.iop_word(a0) != EXPORTS { return m.iop_ret(err(214)) }
+            let old = m.library_find(a0 + 12, (m.iop_word(a0 + 8) >> 8) & 0xff)
+            if old != 0 && n == 6 { return m.iop_ret(err(212)) }
+            m.library_add(a0)
+            m.iop_ret(0)
+        }
+        7 => m.iop_ret(if m.library_drop(a0) { 0 } else { err(213) })
+        8 => m.iop_ret(if m.link(a0, a0 + a1) is .None { 0 } else { err(1) })
+        9 => {
+            m.unlink(a0, a0 + a1)
+            m.iop_ret(0)
+        }
+        11 => {
+            let at = m.library_find(a0 + 12, (m.iop_word(a0 + 8) >> 8) & 0xff)
+            m.iop_ret(if at == 0 { 0 } else { at + 20 })
+        }
+        12 | 13 => m.iop_ret(0)
+        // A function to call once everything is loaded, which it is.
+        20 => {
+            if m.iop.cpu.arg(2) != 0 { m.iop_set_word(m.iop.cpu.arg(2), 0) }
+            m.iop_run(a0, [0, 0, 0, 0], Frame { after: .Answer })
+        }
+        24 => {
+            m.iop_ret(0)
+            for x in m.iop.k.modules { if x.live && a0 >= x.text && a0 - x.text < x.size { return m.iop_ret(x.info) } }
+        }
+        _ => m.iop_unknown(2, n)
+    }
+}
+
+// ---- Loading by name
+
+/// A file that is being read from a slow device, and what to do with it then.
+pub struct Coming { data: Vec<u8>, path: str, args: Vec<u8>, result: u32, start: bool, live: bool }
+
+/// Modules of the console's ROM that programs load, and that we replace.
+const ROM_MODULES: [str; 24] = [
+    "SIO2MAN", "PADMAN", "MCMAN", "MCSERV", "LIBSD", "XSIO2MAN", "XPADMAN", "XMCMAN", "XMCSERV", "XMTAPMAN", "CDVDMAN", "CDVDFSV"
+    "FILEIO", "SECRMAN", "IOMAN", "LOADFILE", "ADDDRV", "CLEARSPU", "TSIO2MAN", "TPADMAN", "RMRESET", "SIFINIT", "TLOADFILE", "DAEMON",
+]
+
+/// The answer to `LoadModule` and its relatives.
+@overflow(wrap)
+pub fn Machine.module_by_name(mut m: Machine, path: str, move args: Vec<u8>, result: u32, start: bool) needs { std.Unsafe, Host } {
+    if path.starts_with("rom0:") || path.starts_with("ROM0:") || path.starts_with("rom1:") {
+        let name: str = path[5..]
+        for known in ROM_MODULES {
+            if name == known {
+                let id = m.iop.k.next_module
+                m.iop.k.next_module = id + 1
+                m.iop.k.modules.push(IopModule { id, name: known.clone(), at: 0, text: 0, size: 0, entry: 0, info: 0, version: 0x101 })
+                m.rom_module(known)
+                if result != 0 { m.iop_set_word(result, 0) }
+                return m.iop_ret(id)
+            }
+        }
+        m.miss("iop.rom.$name")
+        return m.iop_ret(err(203))
+    }
+    let .Some((data, cycles)) = m.file_whole(path) else { return m.iop_ret(err(203)) }
+    let at = m.iop.k.services.coming.len().to_u32()
+    m.iop.k.services.coming.push(Coming { data: move data, path: path.clone(), args: move args, result, start, live: true })
+    m.iop_pause(cycles, Frame { after: .Loaded, a: at })
+}
+fn Machine.module_loaded(mut m: Machine, f: Frame) needs { std.Unsafe, Host } {
+    let i = f.a.to_u64()
+    if i >= m.iop.k.services.coming.len() { return m.iop_ret(err(204)) }
+    m.iop.k.services.coming[i].live = false
+    let x = std.mem.replace(mut m.iop.k.services.coming[i], Coming { data: [], path: "", args: [], result: 0, start: false, live: false })
+    while m.iop.k.services.coming.len() > 0 && !m.iop.k.services.coming[m.iop.k.services.coming.len() - 1].live {
+        m.iop.k.services.coming.truncate(m.iop.k.services.coming.len() - 1)
+    }
+    let id = m.module_load(x.data, 0)
+    m.iop_ret(id)
+    if id.to_i32() < 0 || !x.start { return }
+    m.module_start(id, x.path, x.args, x.result)
+}
+
+/// `size` bytes at `at`, for arguments that are texts in a row.
+fn Machine.iop_bytes(m: Machine, at: u32, size: u32) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if size < 0x200000 { for i in 0u32..size { out.push(m.iop_byte(at.wrapping_add(i)).to_u8()) } }
+    out
+}
+
+@overflow(wrap)
+fn Machine.lib_modload(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let c = m.iop.cpu
+    let fifth = m.iop_word(c.r[29] + 16)
+    match n {
+        3 => m.iop_ret(0)
+        4 => m.iop_reboot()
+        5 | 6 => m.module_by_name(m.iop_text(c.r[4], 256), [], 0, false)
+        7 | 11 => m.module_by_name(m.iop_text(c.r[4], 256), m.iop_bytes(c.r[6], c.r[5]), c.r[7], true)
+        8 => m.module_start(c.r[4], m.iop_text(c.r[5], 256), m.iop_bytes(c.r[7], c.r[6]), fifth)
+        9 | 10 => {
+            let at = c.r[4] & 0x1fffff
+            // The file's own headers say how long it is.
+            let end = m.iop_word(at + 32) + (m.iop_word(at + 48) & 0xffff) * (m.iop_word(at + 44) >> 16)
+            for i in 0u32..(m.iop_word(at + 48) & 0xffff) {
+                let h = at + m.iop_word(at + 32) + i * 40
+                if m.iop_word(h + 4) != 8 && m.iop_word(h + 16) + m.iop_word(h + 20) > end { end = m.iop_word(h + 16) + m.iop_word(h + 20) }
+            }
+            if m.iop_word(at) != 0x464c457f || end > 0x200000 - at { return m.iop_ret(err(201)) }
+            m.iop_ret(m.module_load(m.iop_bytes(at, end), if n == 9 { c.r[5] } else { 0 }))
+        }
+        12 | 13 => m.iop_ret(0)
+        15 => m.iop_ret(0)
+        // The numbers of all modules, and what is known about one.
+        16 => {
+            let count: u32 = 0
+            for x in m.iop.k.modules {
+                if x.live && count < c.r[5] {
+                    m.iop_set_word(c.r[4] + count * 4, x.id)
+                    count += 1
+                }
+            }
+            if c.r[6] != 0 { m.iop_set_word(c.r[6], count) }
+            m.iop_ret(count)
+        }
+        18 | 22 => m.iop_ret(m.module_named(m.iop_text(c.r[4], 64)))
+        20 => {
+            m.iop_ret(m.module_stop(c.r[4]))
+        }
+        21 => {
+            m.module_drop(c.r[4])
+            m.iop_ret(c.r[4])
+        }
+        23 => m.iop_ret(m.module_at(c.r[4]))
+        _ => m.iop_unknown(18, n)
+    }
+}
+fn Machine.module_named(m: Machine, name: str) -> u32 {
+    for x in m.iop.k.modules { if x.live && x.name == name { return x.id } }
+    err(202)
+}
+@overflow(wrap)
+fn Machine.module_at(m: Machine, at: u32) -> u32 {
+    for x in m.iop.k.modules { if x.live && at >= x.text && at - x.text < x.size { return x.id } }
+    err(202)
+}
+/// Only a module that said so when it started can be stopped.
+fn Machine.module_stop(m: Machine, id: u32) -> u32 {
+    for x in m.iop.k.modules { if x.live && x.id == id { return err(211) } }
+    err(202)
+}
+
+/// A file for the second processor.
+pub fn is_module(d: [u8]) -> bool { is_elf(d) && u16_at(d, 16) == 0xff80 }
+
+/// Runs a module with no program beside it, and stops the console when its start function returns.
+pub fn Machine.iop_start_alone(mut m: Machine, d: [u8], path: str) -> bool needs { std.Unsafe, Host } {
+    let id = m.module_load(d, 0)
+    let .Some(i) = m.iop.k.modules.find_index({ x => x.id == id }) else { return false }
+    let entry = m.iop.k.modules[i].entry
+    let t = m.thread_create(0x02000000, 0, entry, 0x4000, 8)
+    m.iop.k.alone = t
+    let k = m.iop.k.thread(t)
+    if k == 0 { return false }
+    let name = m.memory_take(1, 0x100, 0)
+    m.iop_put(name + 8, path)
+    m.iop_set_word(name, name + 8)
+    m.thread_begin(k, 1, name, 0)
+    m.schedule_iop()
+    m.plan(.Iop, 8)
+    true
+}

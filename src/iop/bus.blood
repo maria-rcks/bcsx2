@@ -1,0 +1,461 @@
+/// What the second processor sees at its addresses, its interrupts, timers and DMA channels.
+namespace bcsx2
+
+/// Something that will happen on this side, at a time in cycles of the second processor.
+@derive(Copy, Eq) pub enum IopEvent { VblankOn, VblankOff, Timer, Alarm, FromEe, ToEe, Disc, Sound, Pads, Boot }
+const IOP_KINDS: [IopEvent; 10] = [
+    IopEvent.VblankOn, IopEvent.VblankOff, IopEvent.Timer, IopEvent.Alarm, IopEvent.FromEe, IopEvent.ToEe, IopEvent.Disc, IopEvent.Sound, IopEvent.Pads, IopEvent.Boot,
+]
+fn IopEvent.slot(e: IopEvent) -> u64 {
+    match e { .VblankOn => 0, .VblankOff => 1, .Timer => 2, .Alarm => 3, .FromEe => 4, .ToEe => 5, .Disc => 6, .Sound => 7, .Pads => 8, .Boot => 9 }
+}
+
+@derive(Copy) pub struct IopChannel { pub madr: u32 = 0, pub bcr: u32 = 0, pub chcr: u32 = 0, pub tadr: u32 = 0, pub due: u64 = NEVER }
+
+pub struct IopTimer { mode: u32 = 0, target: u32 = 0, count: u64 = 0, since: u64 = 0 }
+
+/// The interrupt lines that parts of this side raise.
+pub const IRQ_VBLANK: u32 = 0
+pub const IRQ_DISC: u32 = 2
+pub const IRQ_DMA: u32 = 3
+pub const IRQ_SOUND: u32 = 9
+pub const IRQ_VBLANK_END: u32 = 11
+pub const IRQ_SIO2: u32 = 17
+
+pub struct Iop {
+    pub cpu: IopCpu = IopCpu {}
+    /// The time here, in cycles of 36.864 MHz: an eighth of the main processor's.
+    pub now: u64 = 0
+    pub limit: u64 = 0
+    pub halted: bool = false
+    /// It is running now, so events need no wake-up from the main loop.
+    pub turning: bool = false
+    due: [u64; 10] = [NEVER; 10]
+    first: u64 = NEVER
+    pub i_stat: u32 = 0
+    pub i_mask: u32 = 0
+    pub ch: [IopChannel; 13] = [IopChannel {}; 13]
+    dpcr: u32 = 0x07777777
+    dpcr2: u32 = 0x07777777
+    pub dicr: u32 = 0
+    pub dicr2: u32 = 0
+    dmacen: u32 = 1
+    dmacinten: u32 = 1
+    timers: Vec<IopTimer>
+    /// 1 KiB of fast memory, and registers that only remember what was written.
+    quick: Vec<u32>
+    other: Vec<u32>
+    pub k: IopKernel
+    pub disc: Drive
+    pub sio: Sio2
+    pub spu: Spu
+}
+
+pub fn Iop.new() -> Iop {
+    let timers: Vec<IopTimer> = []
+    for _i in 0..6 { timers.push(IopTimer {}) }
+    let quick: Vec<u32> = []
+    for _i in 0..256 { quick.push(0) }
+    let other: Vec<u32> = []
+    for _i in 0..4096 { other.push(0) }
+    Iop { timers: move timers, quick: move quick, other: move other, k: IopKernel.new(), disc: Drive.new(), sio: Sio2.new(), spu: Spu.new() }
+}
+
+// ---- Time
+
+/// Lets `e` happen `cycles` of this processor from now, in place of any earlier plan for it.
+@overflow(wrap)
+pub fn Machine.iop_plan(mut m: Machine, e: IopEvent, cycles: u64) { m.iop_plan_at(e, m.iop.now + cycles) }
+pub fn Machine.iop_plan_at(mut m: Machine, e: IopEvent, at: u64) {
+    m.iop.due[e.slot()] = at
+    m.iop.settle()
+    if m.iop.first < m.iop.limit { m.iop.limit = m.iop.first }
+    m.iop_wake()
+}
+pub fn Machine.iop_planned(m: Machine, e: IopEvent) -> bool { m.iop.due[e.slot()] != NEVER }
+fn Iop.settle(mut i: Iop) {
+    let first = NEVER
+    for k in 0u64..10u64 { if i.due[k] < first { first = i.due[k] } }
+    i.first = first
+}
+
+/// The main loop has to come here no later than the next event.
+@overflow(wrap)
+fn Machine.iop_wake(mut m: Machine) {
+    if m.iop.turning || m.iop.first == NEVER { return }
+    let at = m.iop.first * 8
+    if at < m.queue.due[Event.Iop.slot()] { m.plan_at(.Iop, at) }
+}
+
+/// Cycles that this processor may run on its own before the main one goes on.
+const TURN: u64 = 256
+
+/// `Event.Iop`: catches up with the main processor.
+@overflow(wrap)
+pub fn Machine.sif_due(mut m: Machine) needs { std.Unsafe, Host } {
+    m.iop_catch_up()
+    if m.iop.first == NEVER && m.iop_idle() { return }
+    let next = if m.iop_idle() { m.iop.first } else { m.iop.now + TURN }
+    if m.iop.first < next { next = m.iop.first }
+    let at = next * 8
+    if at <= m.cpu.cycles { at = m.cpu.cycles + 8 }
+    m.plan_at(.Iop, at)
+}
+
+@overflow(wrap)
+pub fn Machine.iop_catch_up(mut m: Machine) needs { std.Unsafe, Host } {
+    if m.iop.turning { return }
+    m.iop.turning = true
+    let end = m.cpu.cycles / 8
+    while m.iop.now < end && !m.stopped {
+        while m.iop.first <= m.iop.now {
+            for e in IOP_KINDS {
+                if m.iop.due[e.slot()] <= m.iop.now {
+                    m.iop.due[e.slot()] = NEVER
+                    m.iop.settle()
+                    m.iop_happen(e)
+                }
+            }
+        }
+        m.iop_interrupts()
+        let until = if m.iop.first < end { m.iop.first } else { end }
+        if m.iop_idle() {
+            if m.iop.now < until { m.iop.now = until }
+            continue
+        }
+        m.iop.limit = until
+        m.iop_interpret()
+    }
+    m.iop.turning = false
+}
+
+/// EE cycles of a line and a field, in cycles of this processor.
+const IOP_FIELD: u64 = 615005
+const IOP_SHOWN: u64 = 562290
+const IOP_LINE: u64 = 2343
+
+fn Machine.iop_happen(mut m: Machine, e: IopEvent) needs { std.Unsafe, Host } {
+    match e {
+        .VblankOn => {
+            m.iop_raise(IRQ_VBLANK)
+            m.iop_plan(.VblankOff, IOP_FIELD - IOP_SHOWN)
+            m.iop_plan(.VblankOn, IOP_FIELD)
+            m.pads_field()
+        }
+        .VblankOff => m.iop_raise(IRQ_VBLANK_END)
+        .Timer => m.iop_timers_due()
+        .Alarm => m.iop_alarms_due()
+        .FromEe => m.sif_arrived()
+        .ToEe => m.sif_to_ee_due()
+        .Disc => m.disc_due()
+        .Sound => m.spu_due()
+        .Pads => m.sio2_due()
+        .Boot => m.iop_booted()
+    }
+}
+
+// ---- Interrupts
+
+pub fn Machine.iop_raise(mut m: Machine, line: u32) {
+    m.iop.i_stat |= 1u32 << (line & 31)
+    m.iop.limit = 0
+    m.iop_wake_now()
+}
+/// Something changed that this processor has to look at now.
+pub fn Machine.iop_wake_now(mut m: Machine) {
+    if !m.iop.turning && m.queue.due[Event.Iop.slot()] > m.cpu.cycles + 8 { m.plan(.Iop, 8) }
+}
+
+/// The transfer of channel `c` is over.
+@overflow(wrap)
+pub fn Machine.iop_dma_done(mut m: Machine, c: u32) {
+    m.iop.ch[(c % 13).to_u64()].chcr &= 0xfeffffff
+    m.iop_dma_flag(c)
+}
+@overflow(wrap)
+pub fn Machine.iop_dma_flag(mut m: Machine, c: u32) {
+    if c < 7 {
+        if (m.iop.dicr & (1u32 << (16 + c))) != 0 { m.iop.dicr |= 1u32 << (24 + c) } else { return }
+    } else {
+        if (m.iop.dicr2 & (1u32 << (16 + c - 7))) != 0 { m.iop.dicr2 |= 1u32 << (24 + c - 7) } else { return }
+    }
+    if (m.iop.dicr & 0x800000) != 0 { m.iop_raise(IRQ_DMA) }
+}
+
+// ---- Timers
+
+fn IopTimer.step(t: IopTimer, i: u64) -> u64 {
+    if (t.mode & 0x100) != 0 {
+        if i == 1 || i == 3 { return IOP_LINE }
+        if i == 0 { return 3 }
+    }
+    if i == 2 { return if (t.mode & 0x200) != 0 { 8 } else { 1 } }
+    if i >= 4 { return match (t.mode >> 13) & 3 { 0 => 1, 1 => 8, 2 => 16, _ => 256 } }
+    1
+}
+fn timer_top(i: u64) -> u64 { if i < 3 { 0x10000 } else { 0x100000000 } }
+
+/// Brings timer `i` up to now, and raises what it passed on the way.
+@overflow(wrap)
+fn Machine.iop_timer_settle(mut m: Machine, i: u64) {
+    let step = m.iop.timers[i].step(i)
+    let ticks = (m.iop.now - m.iop.timers[i].since) / step
+    if ticks == 0 { return }
+    m.iop.timers[i].since = m.iop.timers[i].since + ticks * step
+    let from = m.iop.timers[i].count
+    let to = from + ticks
+    let top = timer_top(i)
+    let target = m.iop.timers[i].target.to_u64()
+    let mode = m.iop.timers[i].mode
+    let flags: u32 = 0
+    if from < target && to >= target || to >= top + target { flags |= 0x800 }
+    if (mode & 8) != 0 && target != 0 && from <= target && to >= target {
+        to = (to - target) % target
+        flags |= 0x800
+    } else if to >= top {
+        to %= top
+        flags |= 0x1000
+    }
+    m.iop.timers[i].count = to
+    m.iop.timers[i].mode = mode | flags
+    let wanted = ((flags & 0x800) != 0 && (mode & 0x10) != 0) || ((flags & 0x1000) != 0 && (mode & 0x20) != 0)
+    if wanted && (mode & 0x400) != 0 {
+        if (mode & 0x40) == 0 { m.iop.timers[i].mode = m.iop.timers[i].mode & ~0x400u32 }
+        m.iop_raise(if i < 3 { 4 + i.to_u32() } else { 11 + i.to_u32() })
+    }
+}
+
+@overflow(wrap)
+fn Machine.iop_plan_timers(mut m: Machine) {
+    let first = NEVER
+    for i in 0u64..6u64 {
+        let mode = m.iop.timers[i].mode
+        if (mode & 0x30) == 0 || (mode & 0x400) == 0 { continue }
+        let count = m.iop.timers[i].count
+        let target = m.iop.timers[i].target.to_u64()
+        let top = timer_top(i)
+        let left = top - count
+        if (mode & 0x10) != 0 {
+            let to = if target > count { target - count } else { top + target - count }
+            if to < left || (mode & 0x20) == 0 { left = to }
+        }
+        let at = m.iop.timers[i].since + left * m.iop.timers[i].step(i)
+        if at < first { first = at }
+    }
+    m.iop_plan_at(.Timer, first)
+}
+fn Machine.iop_timers_due(mut m: Machine) {
+    for i in 0u64..6u64 { m.iop_timer_settle(i) }
+    m.iop_plan_timers()
+}
+
+pub fn Machine.iop_timer_read(mut m: Machine, i: u64, what: u32) -> u32 {
+    m.iop_timer_settle(i)
+    match what {
+        0 => m.iop.timers[i].count.to_u32()
+        1 => {
+            // The two flags are gone once they were read.
+            let mode = m.iop.timers[i].mode
+            m.iop.timers[i].mode = mode & ~0x1800u32
+            mode
+        }
+        _ => m.iop.timers[i].target
+    }
+}
+@overflow(wrap)
+pub fn Machine.iop_timer_write(mut m: Machine, i: u64, what: u32, x: u32) {
+    m.iop_timer_settle(i)
+    let all = if i < 3 { x & 0xffff } else { x }
+    match what {
+        0 => m.iop.timers[i].count = all.to_u64()
+        1 => {
+            m.iop.timers[i].mode = (x & 0x63ff) | 0x400
+            m.iop.timers[i].count = 0
+            m.iop.timers[i].since = m.iop.now
+        }
+        _ => {
+            m.iop.timers[i].target = all
+            if (m.iop.timers[i].mode & 0x80) == 0 { m.iop.timers[i].mode = m.iop.timers[i].mode | 0x400 }
+        }
+    }
+    m.iop_plan_timers()
+}
+/// Which timer has its registers at `r`, or 6.
+fn timer_of(r: u32) -> u64 {
+    if r >= 0x1100 && r < 0x1130 { return ((r - 0x1100) >> 4).to_u64() }
+    if r >= 0x1480 && r < 0x14b0 { return ((r - 0x1480) >> 4).to_u64() + 3 }
+    6
+}
+
+// ---- DMA
+
+fn iop_channel_of(r: u32) -> u64 {
+    if r >= 0x1080 && r < 0x10f0 { return ((r - 0x1080) >> 4).to_u64() }
+    if r >= 0x1500 && r < 0x1560 { return ((r - 0x1500) >> 4).to_u64() + 7 }
+    13
+}
+/// Bytes that a channel was told to move.
+@overflow(wrap)
+pub fn IopChannel.bytes(c: IopChannel) -> u32 {
+    let words = c.bcr & 0xffff
+    if words == 0 { words = 0x10000 }
+    let blocks = c.bcr >> 16
+    if ((c.chcr >> 9) & 3) == 0 || blocks == 0 { words * 4 } else { words * blocks * 4 }
+}
+fn Machine.iop_dma_start(mut m: Machine, c: u64) needs { std.Unsafe, Host } {
+    match c {
+        3 => m.disc_dma()
+        4 => m.spu_dma(0)
+        7 => m.spu_dma(1)
+        9 => m.sif_chain_to_ee()
+        // Whatever the main processor sent is already in memory, or comes with its next transfer.
+        10 => {}
+        11 | 12 => m.sio2_dma(c.to_u32())
+        6 => {
+            // Clears a list of the old graphics chip. Nothing on this console looks at it.
+            m.iop_dma_done(6)
+        }
+        _ => {
+            m.miss("iop.dma.channel $c")
+            m.iop_dma_done(c.to_u32())
+        }
+    }
+}
+
+// ---- The address map
+
+@inline pub fn Machine.iop_read32(mut m: Machine, a: u32) -> u32 needs { std.Unsafe, Host } {
+    let p = a & 0x1fffffff
+    if p < 0x800000 { return peek32(m.mem.iop + (p & 0x1ffffc).to_u64()) }
+    m.iop_device_read(p & 0xfffffffc, 4)
+}
+@inline pub fn Machine.iop_read16(mut m: Machine, a: u32) -> u16 needs { std.Unsafe, Host } {
+    let p = a & 0x1fffffff
+    if p < 0x800000 { return peek16(m.mem.iop + (p & 0x1ffffe).to_u64()) }
+    m.iop_device_read(p & 0xfffffffe, 2).to_u16()
+}
+@inline pub fn Machine.iop_read8(mut m: Machine, a: u32) -> u8 needs { std.Unsafe, Host } {
+    let p = a & 0x1fffffff
+    if p < 0x800000 { return peek8(m.mem.iop + (p & 0x1fffff).to_u64()) }
+    m.iop_device_read(p, 1).to_u8()
+}
+@inline pub fn Machine.iop_write32(mut m: Machine, a: u32, x: u32) needs { std.Unsafe, Host } {
+    let p = a & 0x1fffffff
+    if p < 0x800000 { poke32(m.mem.iop + (p & 0x1ffffc).to_u64(), x) } else if a < 0xfffe0000 { m.iop_device_write(p & 0xfffffffc, x, 4) }
+}
+@inline pub fn Machine.iop_write16(mut m: Machine, a: u32, x: u16) needs { std.Unsafe, Host } {
+    let p = a & 0x1fffffff
+    if p < 0x800000 { poke16(m.mem.iop + (p & 0x1ffffe).to_u64(), x) } else { m.iop_device_write(p & 0xfffffffe, x.to_u32(), 2) }
+}
+@inline pub fn Machine.iop_write8(mut m: Machine, a: u32, x: u8) needs { std.Unsafe, Host } {
+    let p = a & 0x1fffffff
+    if p < 0x800000 { poke8(m.mem.iop + (p & 0x1fffff).to_u64(), x) } else { m.iop_device_write(p, x.to_u32(), 1) }
+}
+
+/// Copies between the host and this processor's memory, and stops at the end of it.
+pub fn Machine.iop_put(m: Machine, to: u32, d: [u8]) needs { Host } {
+    let at = (to & 0x1fffff).to_u64()
+    let n = d.len()
+    if at + n > IOP_RAM_SIZE { n = IOP_RAM_SIZE - at }
+    if n > 0 { let _ = Host.copy_in(m.mem.iop + at, d, n) }
+}
+pub fn Machine.iop_text(m: Machine, a: u32, most: u32) -> str needs { std.Unsafe } { m.mem.text(0x1c000000 + (a & 0x1fffff), most) }
+@inline pub fn Machine.iop_word(m: Machine, a: u32) -> u32 needs { std.Unsafe } { peek32(m.mem.iop + (a & 0x1ffffc).to_u64()) }
+@inline pub fn Machine.iop_set_word(m: Machine, a: u32, x: u32) needs { std.Unsafe } { poke32(m.mem.iop + (a & 0x1ffffc).to_u64(), x) }
+
+@overflow(wrap)
+fn Machine.iop_device_read(mut m: Machine, p: u32, size: u32) -> u32 needs { std.Unsafe, Host } {
+    if (p >> 12) == 0x1f900 { return m.spu_read(p, size) }
+    if (p >> 12) == 0x1f402 { return m.disc_read(p & 0xff) }
+    if p >= 0x1f800000 && p < 0x1f800400 { return m.iop.quick[((p & 0x3ff) >> 2).to_u64()] >> ((p & 3) * 8) }
+    if (p >> 12) == 0x1f808 { return m.sio2_read(p & 0xffc) }
+    if (p >> 16) == 0x1d00 { return m.sif_iop_read(p & 0xf0) }
+    if (p >> 12) == 0x1f801 {
+        let r = p & 0x1ffc
+        let shift = (p & 3) * 8
+        let t = timer_of(r)
+        if t < 6 { return m.iop_timer_read(t, (r >> 2) & 3) >> shift }
+        let c = iop_channel_of(r)
+        if c < 13 {
+            let ch = m.iop.ch[c]
+            return (match r & 12 { 0 => ch.madr, 4 => ch.bcr, 8 => ch.chcr, _ => ch.tadr }) >> shift
+        }
+        return (match r {
+            0x1070 => m.iop.i_stat
+            0x1074 => m.iop.i_mask
+            0x1078 => {
+                let was = m.iop.cpu.open
+                m.iop.cpu.open = false
+                if was { 1 } else { 0 }
+            }
+            0x10f0 => m.iop.dpcr
+            0x10f4 => {
+                let any = (m.iop.dicr & 0x7f000000) != 0 || (m.iop.dicr2 & 0x3f000000) != 0
+                m.iop.dicr | (if any && (m.iop.dicr & 0x800000) != 0 { 0x80000000 } else { 0 })
+            }
+            0x1570 => m.iop.dpcr2
+            0x1574 => m.iop.dicr2
+            0x1578 => m.iop.dmacen
+            0x157c => m.iop.dmacinten
+            _ => m.iop.other[(r >> 2).to_u64() & 4095]
+        }) >> shift
+    }
+    if (p >> 24) == 0x1f { m.miss("iop.read ${hex(p)}") }
+    0
+}
+
+@overflow(wrap)
+fn Machine.iop_device_write(mut m: Machine, p: u32, x: u32, size: u32) needs { std.Unsafe, Host } {
+    if (p >> 12) == 0x1f900 { return m.spu_write(p, x, size) }
+    if (p >> 12) == 0x1f402 { return m.disc_write(p & 0xff, x.to_u8()) }
+    if p >= 0x1f800000 && p < 0x1f800400 {
+        let i = ((p & 0x3ff) >> 2).to_u64()
+        let shift = (p & 3) * 8
+        let mask = (if size == 4 { 0xffffffffu32 } else if size == 2 { 0xffffu32 } else { 0xffu32 }) << shift
+        m.iop.quick[i] = (m.iop.quick[i] & ~mask) | ((x << shift) & mask)
+        return
+    }
+    if (p >> 12) == 0x1f808 { return m.sio2_write(p & 0xffc, x) }
+    if (p >> 16) == 0x1d00 { return m.sif_iop_write(p & 0xf0, x) }
+    if (p >> 12) == 0x1f801 {
+        let r = p & 0x1ffc
+        let t = timer_of(r)
+        if t < 6 { return m.iop_timer_write(t, (r >> 2) & 3, x) }
+        let c = iop_channel_of(r)
+        if c < 13 {
+            match r & 12 {
+                0 => m.iop.ch[c].madr = x & 0xffffff
+                4 => if size == 2 {
+                    let shift = (p & 2) * 8
+                    m.iop.ch[c].bcr = (m.iop.ch[c].bcr & ~(0xffffu32 << shift)) | ((x & 0xffff) << shift)
+                } else { m.iop.ch[c].bcr = x }
+                8 => {
+                    m.iop.ch[c].chcr = x
+                    if (x & 0x1000000) != 0 { m.iop_dma_start(c) }
+                }
+                _ => m.iop.ch[c].tadr = x & 0xffffff
+            }
+            return
+        }
+        match r {
+            0x1070 => m.iop.i_stat &= x
+            0x1074 => {
+                m.iop.i_mask = x
+                m.iop.limit = 0
+            }
+            0x1078 => {
+                m.iop.cpu.open = (x & 1) != 0
+                m.iop.limit = 0
+            }
+            0x10f0 => m.iop.dpcr = x
+            0x10f4 => m.iop.dicr = (m.iop.dicr & 0x7f000000 & ~x) | (x & 0xff807f)
+            0x1570 => m.iop.dpcr2 = x
+            0x1574 => m.iop.dicr2 = (m.iop.dicr2 & 0x3f000000 & ~x) | (x & 0x3f1fff)
+            0x1578 => m.iop.dmacen = x
+            0x157c => m.iop.dmacinten = x
+            _ => m.iop.other[(r >> 2).to_u64() & 4095] = x
+        }
+        return
+    }
+    if (p >> 24) == 0x1f { m.miss("iop.write ${hex(p)}") }
+}

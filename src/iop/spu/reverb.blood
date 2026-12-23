@@ -1,0 +1,90 @@
+/// The reverb of one half of the chip: a loop in its memory with reflections, four echoes and two filters. It
+/// runs at half the rate, between two filters of 39 steps.
+namespace bcsx2
+
+pub struct Reverb {
+    /// The loop in memory, and where it stands.
+    from: u32 = 0
+    end: u32 = 0
+    at: u32 = 0
+    size: [u32; 2] = [0; 2]
+    /// Twenty distances, in the order of the registers.
+    d: [u32; 20] = [0; 20]
+    /// Reflection, four echoes, wall, two filters and the two inputs.
+    v: [i32; 10] = [0; 10]
+    into: [[i32; 64]; 2] = [[0; 64]; 2]
+    back: [[i32; 64]; 2] = [[0; 64]; 2]
+    turn: u32 = 0
+}
+
+/// Every second weight of the filter is 0 but for the middle one.
+const HALF: [i32; 20] = [-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246, 10246, -2960, 1332, -616, 266, -103, 35, -10, 2, -1]
+
+@inline @overflow(wrap)
+fn Reverb.place(r: Reverb, off: u32) -> u64 {
+    let whole = r.end - r.from + 1
+    let to = r.at + off
+    if to > r.end { to = r.from + (to - r.from) % whole }
+    (to & 0xfffff).to_u64()
+}
+@inline fn Reverb.get(r: Reverb, ram: Vec<u16>, off: u32) -> i32 { sx16(ram[r.place(off)]).to_i32() }
+@inline fn Reverb.put(r: Reverb, mut ram: Vec<u16>, off: u32, x: i32) { ram[r.place(off)] = clamp16(x).to_u16() }
+
+@inline @overflow(wrap) fn times(a: i32, b: i32) -> i32 { (a * b) >> 15 }
+
+/// Takes one sample for each side and gives one back.
+@overflow(wrap)
+fn Reverb.run(mut r: Reverb, mut ram: Vec<u16>, l: i32, right: i32, on: bool) -> (i32, i32) {
+    let t = (r.turn & 63).to_u64()
+    r.into[0][t] = l
+    r.into[1][t] = right
+    r.back[0][t] = 0
+    r.back[1][t] = 0
+    if (r.turn & 1) == 0 && r.end > r.from {
+        let mixed: [i32; 2] = [0; 2]
+        for side in 0u64..2u64 {
+            let x = r.into[side][(t + 64 - 19) & 63] * 0x4000
+            for k in 0u64..20u64 { x += r.into[side][(t + 64 - k * 2) & 63] * HALF[k] }
+            mixed[side] = clamp16(x >> 15)
+        }
+        for side in 0u64..2u64 {
+            let y = r.side(mut ram, side, mixed[side], on)
+            r.back[side][t] = y
+        }
+        r.at += 1
+        if r.at > r.end || r.at < r.from { r.at = r.from }
+    }
+    let out: [i32; 2] = [0; 2]
+    for side in 0u64..2u64 {
+        let x = r.back[side][(t + 64 - 19) & 63] * 0x4000
+        for k in 0u64..20u64 { x += r.back[side][(t + 64 - k * 2) & 63] * HALF[k] }
+        out[side] = clamp16(x >> 14)
+    }
+    r.turn += 1
+    (out[0], out[1])
+}
+
+/// The reflections, echoes and filters of one side (0 left, 1 right).
+@overflow(wrap)
+fn Reverb.side(r: Reverb, mut ram: Vec<u16>, side: u64, x: i32, on: bool) -> i32 {
+    let s = side
+    let other = 1 - side
+    if on {
+        let sent = times(x, r.v[8 + s])
+        let same = r.get(ram, r.d[s] - 1 + (if r.d[s] == 0 { r.end - r.from + 1 } else { 0 }))
+        r.put(mut ram, r.d[s], times(sent + times(r.get(ram, r.d[6 + s]), r.v[5]) - same, r.v[0]) + same)
+        let across = r.get(ram, r.d[8 + s] - 1 + (if r.d[8 + s] == 0 { r.end - r.from + 1 } else { 0 }))
+        r.put(mut ram, r.d[8 + s], times(sent + times(r.get(ram, r.d[14 + other]), r.v[5]) - across, r.v[0]) + across)
+    }
+    let y = times(r.get(ram, r.d[2 + s]), r.v[1]) + times(r.get(ram, r.d[4 + s]), r.v[2]) + times(r.get(ram, r.d[10 + s]), r.v[3]) + times(r.get(ram, r.d[12 + s]), r.v[4])
+    for k in 0u64..2u64 {
+        let to = r.d[16 + k * 2 + s]
+        let whole = r.end - r.from + 1
+        let from = if to >= r.size[k] { to - r.size[k] } else { to + whole - r.size[k] % whole }
+        let was = r.get(ram, from)
+        y = clamp16(y - times(was, r.v[6 + k]))
+        if on { r.put(mut ram, to, y) }
+        y = times(y, r.v[6 + k]) + was
+    }
+    clamp16(y)
+}

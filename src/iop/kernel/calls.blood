@@ -1,0 +1,621 @@
+/// Our own kernel for the second processor, in place of the modules in the console's ROM. Each of its
+/// libraries has a real export table in the memory of that processor, so that the modules of a disc
+/// link with it, list it and replace parts of it as they would on a console. Behind every entry stands
+/// one instruction that no program contains, and it brings us here.
+namespace bcsx2
+
+const LIBRARIES: u64 = 30
+/// The place in this list is the number of the library in `OUR_CALL`.
+const LIBRARY_NAMES: [str; 30] = [
+    "", "sysmem", "loadcore", "excepman", "intrman", "ssbusc", "dmacman", "timrman", "sysclib", "heaplib"
+    "thbase", "thevent", "thsemap", "thmsgbx", "thfpool", "thvpool", "vblank", "ioman", "modload", "stdio"
+    "sifman", "sifcmd", "cdvdman", "secrman", "sio2man", "libsd", "thrdman", "romdrv", "", "eesync",
+]
+const LIBRARY_VERSIONS: [u32; 30] = [
+    0, 0x101, 0x103, 0x101, 0x102, 0x101, 0x102, 0x103, 0x101, 0x101
+    0x102, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x101, 0x107, 0x102
+    0x101, 0x101, 0x101, 0x104, 0x102, 0x104, 0x102, 0x201, 0x101, 0x101,
+]
+const LIBRARY_SIZES: [u32; 30] = [
+    16, 16, 28, 10, 34, 20, 40, 26, 46, 18
+    50, 16, 14, 14, 16, 14, 10, 21, 32, 15
+    36, 34, 120, 22, 64, 28, 4, 8, 32, 6,
+]
+/// Libraries that are only there after a program has loaded their module from the ROM.
+fn later_library(i: u64) -> bool { i == 24 || i == 25 }
+
+/// Where our part of the second processor's memory lies. Everything from `FREE_FROM` on is given out.
+const LOADCORE_DATA: u32 = 0x800
+const SCRATCH: u32 = 0xe00
+const IRQ_STACK: u32 = 0x3000
+const TABLES: u32 = 0x3000
+pub const FREE_FROM: u32 = 0x8000
+
+const CALL_END: u32 = 0
+const CALL_IRQ_END: u32 = 1
+const CALL_THREAD_END: u32 = 2
+
+/// What goes on after a function of a module has returned to us.
+@derive(Copy, Eq) pub enum After {
+    /// Its answer is the answer.
+    Answer
+    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded, CardDone
+}
+/// One function of a module that we called, or a pause of ours, and where the thread goes on.
+@derive(Copy) pub struct Frame { pub after: After, pub ra: u32 = 0, pub sp: u32 = 0, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0 }
+
+/// A function to run while interrupts are off.
+@derive(Copy, Eq) pub enum Kind { Plain, Line, Alarm }
+@derive(Copy) pub struct IrqCall { entry: u32, a0: u32 = 0, a1: u32 = 0, kind: Kind = Kind.Plain, x: u32 = 0 }
+@derive(Copy) pub struct LineHandler { entry: u32 = 0, arg: u32 = 0 }
+
+pub struct IopKernel {
+    threads: Vec<IopThread>
+    pub current: u64 = 0
+    turns: i64 = 0
+    pub in_irq: bool = false
+    before: IopCpu = IopCpu {}
+    calls: std.VecDeque<IrqCall>
+    irq_kind: Kind = Kind.Plain
+    irq_x: u32 = 0
+    irq_frames: Vec<Frame>
+    lines: Vec<LineHandler>
+    /// Work that our own modules do in an interrupt: a bit for each of `SOFT_...`.
+    pub soft: u32 = 0
+    dispatch_off: bool = false
+    next_id: u32 = 1
+    semas: Vec<IopSema>
+    flags: Vec<IopFlag>
+    boxes: Vec<IopBox>
+    pools: Vec<IopPool>
+    alarms: Vec<IopAlarm>
+    vblanks: Vec<VblankHandler>
+    system_flag: u32 = 0
+    blocks: Vec<Block>
+    heaps: Vec<Heap>
+    pub modules: Vec<IopModule>
+    next_module: u32 = 1
+    tables: [u32; 30] = [0; 30]
+    devices: Vec<Device>
+    files: Vec<OpenFile>
+    timer_used: [bool; 6] = [false; 6]
+    timer_calls: [IrqCall; 12] = [IrqCall { entry: 0 }; 12]
+    token_at: u32 = 0
+    random: u32 = 0
+    services: Services
+    /// The thread of a module that runs with no program beside it. The console stops when it ends.
+    pub alone: u32 = 0
+}
+
+pub const SOFT_ALARM: u32 = 1
+pub const SOFT_SIF: u32 = 2
+pub const SOFT_DISC: u32 = 4
+
+pub fn IopKernel.new() -> IopKernel {
+    let lines: Vec<LineHandler> = []
+    for _i in 0..64 { lines.push(LineHandler {}) }
+    IopKernel {
+        threads: [IopThread { frames: [] }], calls: std.VecDeque.new(), irq_frames: [], lines: move lines,
+        semas: [], flags: [], boxes: [], pools: [], alarms: [], vblanks: [], blocks: [], heaps: [], modules: [],
+        devices: [], files: [], services: Services.new(),
+    }
+}
+
+/// No thread can run here and no interrupt is being handled.
+pub fn Machine.iop_idle(m: Machine) -> bool { m.iop.halted || (m.iop.k.current == 0 && !m.iop.k.in_irq) }
+
+/// Clears this processor and puts our kernel into its memory.
+@overflow(wrap)
+pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
+    let _ = Host.fill(m.mem.iop, 0, IOP_RAM_SIZE)
+    let now = m.cpu.cycles / 8
+    let disc = std.mem.replace(mut m.iop.disc, Drive.new())
+    let sio = std.mem.replace(mut m.iop.sio, Sio2.new())
+    let turning = m.iop.turning
+    let alone = m.iop.k.alone
+    m.iop = Iop.new()
+    m.iop.now = now
+    m.iop.turning = turning
+    m.iop.disc = move disc
+    m.iop.disc.stop_reading()
+    m.iop.sio = move sio
+    m.iop.k.alone = alone
+    m.iop.i_mask = (1u32 << IRQ_DMA) | (1u32 << IRQ_VBLANK) | (1u32 << IRQ_VBLANK_END)
+    m.iop.dicr = 0x800000
+    let at = TABLES
+    let stubs = TABLES + 0x2000
+    for i in 0u64..LIBRARIES {
+        m.iop.k.tables[i] = at
+        m.iop_set_word(at, 0x41c00000)
+        m.iop_set_word(at + 8, LIBRARY_VERSIONS[i])
+        m.iop_put(at + 12, LIBRARY_NAMES[i])
+        at += 20
+        for n in 0u32..LIBRARY_SIZES[i] {
+            m.iop_set_word(at, stubs)
+            m.iop_set_word(stubs, OUR_CALL | (i.to_u32() << 8) | n)
+            at += 4
+            stubs += 4
+        }
+        at += 4
+        if LIBRARY_NAMES[i].len() > 0 && !later_library(i) { m.library_add(m.iop.k.tables[i]) }
+    }
+    m.iop.k.blocks.push(Block { at: 0, size: FREE_FROM, used: true })
+    m.iop.k.blocks.push(Block { at: FREE_FROM, size: IOP_RAM_SIZE.to_u32() - FREE_FROM, used: false })
+    m.iop.k.system_flag = m.flag_create(2, 0, 0)
+    m.iop_plan(.VblankOn, IOP_SHOWN)
+    m.services_start()
+}
+
+/// Address of the stub of function `n` in library `i`.
+@overflow(wrap)
+pub fn Machine.iop_stub(m: Machine, i: u64, n: u32) -> u32 needs { std.Unsafe } { m.iop_word(m.iop.k.tables[i] + 20 + n * 4) }
+
+@inline pub fn Machine.iop_ret(mut m: Machine, x: u32) { m.iop.cpu.r[2] = x }
+
+/// The number of one of our errors, as a register holds it.
+@inline @overflow(wrap) pub fn err(x: u32) -> u32 { 0 - x }
+
+/// Whoever calls this must be in an interrupt (`irq`) or must not be. Otherwise it gets its answer here.
+fn Machine.iop_context(mut m: Machine, irq: bool) -> bool {
+    if m.iop.k.in_irq == irq { return true }
+    m.iop_ret(err(100))
+    false
+}
+
+/// The instruction `OUR_CALL` was reached: carries out the function and returns to who called it.
+@overflow(wrap)
+pub fn Machine.iop_our_call(mut m: Machine, op: u32) needs { std.Unsafe, Host } {
+    let i = ((op >> 8) & 0xffff).to_u64()
+    let n = op & 0xff
+    let back = m.iop.cpu.r[31]
+    m.iop.cpu.jump(back)
+    // About what such a function takes on the console.
+    m.iop.now += 40
+    if m.trace && i != 0 && i != 8 {
+        let c = m.iop.cpu
+        let name = if i < LIBRARIES { LIBRARY_NAMES[i] } else { "" }
+        m.note("iop ${m.iop.k.current} $name.$n (${hex(c.r[4])}, ${hex(c.r[5])}, ${hex(c.r[6])}, ${hex(c.r[7])}) from ${hex(back)}")
+    }
+    match i {
+        0 => match n {
+            CALL_END => m.frame_end()
+            CALL_IRQ_END => m.irq_ended()
+            _ => m.thread_exit(false)
+        }
+        1 => m.lib_sysmem(n)
+        2 => m.lib_loadcore(n)
+        3 | 5 | 26 | 29 => m.iop_ret(0)
+        4 => m.lib_intrman(n)
+        6 => m.lib_dmacman(n)
+        7 => m.lib_timrman(n)
+        8 => m.lib_sysclib(n)
+        9 => m.lib_heaplib(n)
+        10 => m.lib_thbase(n)
+        11 => m.lib_thevent(n)
+        12 => m.lib_thsemap(n)
+        13 => m.lib_thmsgbx(n)
+        14 => m.lib_thfpool(n)
+        15 => m.lib_thvpool(n)
+        16 => m.lib_vblank(n)
+        17 => m.lib_ioman(n)
+        18 => m.lib_modload(n)
+        19 => m.lib_stdio(n)
+        20 => m.lib_sifman(n)
+        21 => m.lib_sifcmd(n)
+        22 => m.lib_cdvdman(n)
+        23 => m.lib_secrman(n)
+        24 => m.lib_sio2man(n)
+        25 => m.lib_libsd(n)
+        28 => m.service(n)
+        _ => m.iop_unknown(i, n)
+    }
+}
+
+/// A function that isn't there yet: noted by library and number, and answered with 0.
+pub fn Machine.iop_unknown(mut m: Machine, i: u64, n: u32) {
+    if n >= 4 {
+        let name = LIBRARY_NAMES[i % LIBRARIES]
+        m.miss("iop.$name.$n")
+    }
+    m.iop_ret(0)
+}
+
+// ---- Calling a module's functions
+
+fn Machine.push_frame(mut m: Machine, f: Frame) {
+    if m.iop.k.in_irq { m.iop.k.irq_frames.push(f) } else { m.iop.k.threads[m.iop.k.current].frames.push(f) }
+}
+
+/// Goes on with `f` once whatever is done next has set its answer, at once or later.
+pub fn Machine.iop_then(mut m: Machine, f: Frame) needs { std.Unsafe } {
+    let g = f
+    g.ra = m.iop.cpu.pc
+    g.sp = m.iop.cpu.r[29]
+    m.push_frame(g)
+    m.iop.cpu.jump(m.iop_stub(0, CALL_END))
+}
+
+/// Runs `entry`, and then `f` with its answer. Call it as the last thing that a function does.
+@overflow(wrap)
+pub fn Machine.iop_run(mut m: Machine, entry: u32, a: [u32; 4], f: Frame) needs { std.Unsafe } {
+    m.iop_then(f)
+    m.iop.cpu.r[31] = m.iop.cpu.pc
+    m.iop.cpu.r[29] = m.iop.cpu.r[29] - 32
+    for i in 0u64..4u64 { m.iop.cpu.r[4 + i] = a[i] }
+    m.iop.cpu.jump(entry)
+}
+
+/// Lets the thread pause for `cycles`, and then goes on with `f`.
+pub fn Machine.iop_pause(mut m: Machine, cycles: u64, f: Frame) needs { std.Unsafe } {
+    m.iop_then(f)
+    m.thread_delay(cycles)
+}
+
+fn Machine.frame_end(mut m: Machine) needs { std.Unsafe, Host } {
+    let top = if m.iop.k.in_irq { (try m.iop.k.irq_frames.pop()).ok() } else { (try m.iop.k.threads[m.iop.k.current].frames.pop()).ok() }
+    let .Some(f) = top else {
+        m.miss("iop.kernel.frame")
+        m.iop.halted = true
+        m.iop.limit = 0
+        return
+    }
+    let x = m.iop.cpu.r[2]
+    m.iop.cpu.r[29] = f.sp
+    m.iop.cpu.jump(f.ra)
+    match f.after {
+        .Answer => {}
+        .Module => m.module_started(f, x)
+        .Serve => m.rpc_served(f, x)
+        .Print => m.print_next(f)
+        .Driver => m.driver_answered(f, x)
+        .FileDone => m.file_done(f, x)
+        .Loaded => m.module_loaded(f)
+        .ElfLoaded => m.elf_loaded(f)
+        .CardDone => m.card_done(f)
+    }
+}
+
+// ---- Interrupts
+
+/// Starts to handle whatever is pending, if this processor allows it now.
+pub fn Machine.iop_interrupts(mut m: Machine) needs { std.Unsafe, Host } {
+    if m.iop.k.in_irq || m.iop.halted { return }
+    if m.iop.k.current != 0 && !m.iop.cpu.open { return }
+    if (m.iop.i_stat & m.iop.i_mask) == 0 && m.iop.k.soft == 0 && m.iop.k.calls.is_empty() { return }
+    m.iop.k.before = m.iop.cpu
+    m.iop.k.in_irq = true
+    m.irq_next()
+}
+
+/// The next function that this interrupt has to call, or the end of it.
+@overflow(wrap)
+fn Machine.irq_next(mut m: Machine) needs { std.Unsafe, Host } {
+    loop (going: bool = true) {
+        if !going { break }
+        if m.iop.k.calls.pop_front() is .Some(c) {
+            let cpu = IopCpu { open: false }
+            cpu.r[4] = c.a0
+            cpu.r[5] = c.a1
+            cpu.r[29] = IRQ_STACK - 0x20
+            cpu.r[31] = m.iop_stub(0, CALL_IRQ_END)
+            cpu.jump(c.entry)
+            m.iop.cpu = cpu
+            m.iop.k.irq_kind = c.kind
+            m.iop.k.irq_x = c.x
+            return
+        }
+        let soft = m.iop.k.soft
+        if soft != 0 {
+            m.iop.k.soft = 0
+            if (soft & SOFT_ALARM) != 0 { m.alarms_ring() }
+            if (soft & SOFT_SIF) != 0 { m.sif_command_arrived() }
+            if (soft & SOFT_DISC) != 0 { m.disc_tells() }
+            continue(true)
+        }
+        let lines = m.iop.i_stat & m.iop.i_mask
+        if lines != 0 {
+            let line = lines.trailing_zeros()
+            m.iop.i_stat &= ~(1u32 << line)
+            m.irq_line(line)
+            continue(true)
+        }
+        continue(false)
+    }
+    let before = m.iop.k.before
+    m.iop.cpu = before
+    m.iop.k.in_irq = false
+    m.schedule_iop()
+}
+
+@overflow(wrap)
+fn Machine.irq_line(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
+    if line == IRQ_DMA {
+        for c in 0u32..13u32 {
+            let flag = 1u32 << (24 + (if c < 7 { c } else { c - 7 }))
+            let on = if c < 7 { (m.iop.dicr & flag) != 0 } else { (m.iop.dicr2 & flag) != 0 }
+            if !on { continue }
+            if c < 7 { m.iop.dicr &= ~flag } else { m.iop.dicr2 &= ~flag }
+            m.irq_call(if c < 7 { 0x20 + c } else { 0x21 + c })
+        }
+        return
+    }
+    if line == IRQ_VBLANK { m.vblank_tells(0) }
+    if line == IRQ_VBLANK_END { m.vblank_tells(1) }
+    if line == IRQ_DISC { m.disc_line() }
+    if line >= 4 && line <= 6 { m.timer_tells((line - 4).to_u64()) }
+    if line >= 14 && line <= 16 { m.timer_tells((line - 11).to_u64()) }
+    m.irq_call(line)
+}
+fn Machine.irq_call(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
+    let h = m.iop.k.lines[(line & 63).to_u64()]
+    if h.entry != 0 { m.iop.k.calls.push_back(IrqCall { entry: h.entry, a0: h.arg, kind: .Line, x: line }) } else { m.sound_line(line) }
+}
+/// Calls `entry` in an interrupt, as soon as one is allowed.
+pub fn Machine.irq_later(mut m: Machine, entry: u32, a0: u32, a1: u32) {
+    if entry == 0 { return }
+    m.iop.k.calls.push_back(IrqCall { entry, a0, a1 })
+    m.iop.limit = 0
+    m.iop_wake_now()
+}
+pub fn Machine.iop_soft(mut m: Machine, what: u32) {
+    m.iop.k.soft |= what
+    m.iop.limit = 0
+    m.iop_wake_now()
+}
+
+fn Machine.irq_ended(mut m: Machine) needs { std.Unsafe, Host } {
+    let x = m.iop.cpu.r[2]
+    let about = m.iop.k.irq_x
+    match m.iop.k.irq_kind {
+        // A handler that answers 0 doesn't want to be called again.
+        .Line => if x == 0 { m.line_switch(about, false) }
+        .Alarm => m.alarm_answered(about, x)
+        .Plain => {}
+    }
+    m.irq_next()
+}
+
+/// Whether line `i` was allowed before, and allows it or not. Lines from 0x20 on are DMA channels.
+@overflow(wrap)
+fn Machine.line_switch(mut m: Machine, i: u32, on: bool) -> bool {
+    if i < 0x20 {
+        let bit = 1u32 << i
+        let was = (m.iop.i_mask & bit) != 0
+        m.iop.i_mask = if on { m.iop.i_mask | bit } else { m.iop.i_mask & ~bit }
+        if on { m.iop.limit = 0 }
+        return was
+    }
+    if i < 0x27 {
+        let bit = 1u32 << (i - 0x20 + 16)
+        let was = (m.iop.dicr & bit) != 0
+        m.iop.dicr = if on { m.iop.dicr | bit | 0x800000 } else { m.iop.dicr & ~bit }
+        return was
+    }
+    if i >= 0x28 && i < 0x2e {
+        let bit = 1u32 << (i - 0x28 + 16)
+        let was = (m.iop.dicr2 & bit) != 0
+        m.iop.dicr2 = if on { m.iop.dicr2 | bit } else { m.iop.dicr2 & ~bit }
+        return was
+    }
+    false
+}
+
+@overflow(wrap)
+fn Machine.lib_intrman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let a0 = m.iop.cpu.arg(0)
+    let a1 = m.iop.cpu.arg(1)
+    match n {
+        4 => {
+            if a0 >= 64 { return m.iop_ret(err(101)) }
+            if m.iop.k.lines[a0.to_u64()].entry != 0 { return m.iop_ret(err(104)) }
+            m.iop.k.lines[a0.to_u64()] = LineHandler { entry: m.iop.cpu.arg(2), arg: m.iop.cpu.arg(3) }
+            m.iop_ret(0)
+        }
+        5 => {
+            if a0 >= 64 { return m.iop_ret(err(101)) }
+            if m.iop.k.lines[a0.to_u64()].entry == 0 { return m.iop_ret(err(105)) }
+            m.iop.k.lines[a0.to_u64()] = LineHandler {}
+            m.iop_ret(0)
+        }
+        6 => {
+            let line = a0 & 0xff
+            if line >= 64 { return m.iop_ret(err(101)) }
+            let _ = m.line_switch(line, true)
+            m.iop_ret(0)
+        }
+        7 => {
+            if a0 >= 64 { return m.iop_ret(err(101)) }
+            let was = m.line_switch(a0, false)
+            if a1 != 0 { m.iop_set_word(a1, if was { a0 } else { err(103) }) }
+            m.iop_ret(if was { 0 } else { err(103) })
+        }
+        8 | 10 => {
+            m.iop_ret(if m.iop.cpu.open { 0 } else { err(102) })
+            m.iop.cpu.open = false
+        }
+        9 | 11 => {
+            m.iop.cpu.open = true
+            m.iop.limit = 0
+            m.iop_ret(0)
+        }
+        12 => m.iop_ret(if m.iop.cpu.open { 1 } else { 0 })
+        13 => {
+            m.iop.cpu.open = true
+            m.iop.limit = 0
+        }
+        14 => {
+            let c = m.iop.cpu
+            m.iop_run(a0, [c.r[5], c.r[6], c.r[7], m.iop_word(c.r[29] + 16)], Frame { after: .Answer })
+        }
+        15 => { let _ = m.line_switch(a0 & 0x3f, false) }
+        16 => { let _ = m.line_switch(a0 & 0x3f, true) }
+        17 | 19 => {
+            let was = m.iop.cpu.open
+            if a0 != 0 { m.iop_set_word(a0, if was { 1 } else { 0 }) }
+            m.iop.cpu.open = false
+            m.iop_ret(if was { 0 } else { err(102) })
+        }
+        18 | 20 => {
+            m.iop.cpu.open = a0 != 0
+            m.iop.limit = 0
+            m.iop_ret(0)
+        }
+        23 => m.iop_ret(if m.iop.k.in_irq { 1 } else { 0 })
+        24 => m.iop_ret(if a0 < IRQ_STACK { 1 } else { 0 })
+        25 => m.iop_ret(0)
+        27 | 28 | 29 | 30 | 31 => m.iop_ret(0)
+        _ => m.iop_unknown(4, n)
+    }
+}
+
+// ---- The DMA controller and the timers, by function
+
+const DMA_AT: [u32; 13] = [0x1080, 0x1090, 0x10a0, 0x10b0, 0x10c0, 0x10d0, 0x10e0, 0x1500, 0x1510, 0x1520, 0x1530, 0x1540, 0x1550]
+
+@overflow(wrap)
+fn Machine.lib_dmacman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let a0 = m.iop.cpu.arg(0)
+    let a1 = m.iop.cpu.arg(1)
+    let io = 0x1f800000u32
+    let ch = io + DMA_AT[(a0 % 13).to_u64()]
+    match n {
+        4 => m.iop_write32(ch, a1)
+        5 => m.iop_ret(m.iop_read32(ch))
+        6 => m.iop_write32(ch + 4, a1)
+        7 => m.iop_ret(m.iop_read32(ch + 4))
+        8 => m.iop_write32(ch + 8, a1)
+        9 => m.iop_ret(m.iop_read32(ch + 8))
+        10 => m.iop_write32(ch + 12, a1)
+        11 => m.iop_ret(m.iop_read32(ch + 12))
+        14 => m.iop_write32(io + 0x10f0, a0)
+        15 => m.iop_ret(m.iop_read32(io + 0x10f0))
+        16 => m.iop_write32(io + 0x1570, a0)
+        17 => m.iop_ret(m.iop_read32(io + 0x1570))
+        20 => m.iop_write32(io + 0x10f4, a0)
+        21 => m.iop_ret(m.iop_read32(io + 0x10f4))
+        22 => m.iop_write32(io + 0x1574, a0)
+        23 => m.iop_ret(m.iop_read32(io + 0x1574))
+        26 => m.iop_write32(io + 0x1578, a0)
+        27 => m.iop_ret(m.iop_read32(io + 0x1578))
+        // Address, block size, block count and direction, ready to start.
+        28 => {
+            if a0 >= 13 { return m.iop_ret(0) }
+            let c = m.iop.cpu
+            let blocks = m.iop_word(c.r[29] + 16)
+            let mode = m.iop_word(c.r[29] + 20)
+            let _ = mode
+            m.iop_write32(ch, a1 & 0xffffff)
+            m.iop_write32(ch + 4, (c.r[7] << 16) | (c.r[6] & 0xffff))
+            m.iop_write32(ch + 8, (blocks & 1) | 0x200 | (if (blocks & 1) == 0 { 0x40000000 } else { 0 }))
+            m.iop_ret(1)
+        }
+        32 => m.iop_write32(ch + 8, m.iop_read32(ch + 8) | 0x1000000)
+        33 | 34 | 35 => m.iop_ret(0)
+        _ => m.iop_unknown(6, n)
+    }
+}
+
+@overflow(wrap)
+fn Machine.lib_timrman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let a0 = m.iop.cpu.arg(0)
+    let a1 = m.iop.cpu.arg(1)
+    let t = ((a0 - 1) % 6).to_u64()
+    if n != 4 && n != 5 && n < 23 && n >= 6 && (a0 == 0 || a0 > 6) { return m.iop_ret(err(151)) }
+    match n {
+        // The first free timer that has this source, width and divider.
+        4 | 5 => {
+            let sources: [u32; 6] = [11, 13, 1, 5, 1, 1]
+            let sizes: [u32; 6] = [16, 16, 16, 32, 32, 32]
+            let scales: [u32; 6] = [1, 1, 8, 1, 256, 256]
+            for k in [2u64, 5u64, 4u64, 3u64, 0u64, 1u64] {
+                if n == 4 && m.iop.k.timer_used[k] { continue }
+                if (sources[k] & a0) != 0 && sizes[k] == a1 && scales[k] >= m.iop.cpu.arg(2) {
+                    if n == 4 { m.iop.k.timer_used[k] = true }
+                    return m.iop_ret(k.to_u32() + 1)
+                }
+            }
+            m.iop_ret(err(150))
+        }
+        6 => {
+            m.iop.k.timer_used[t] = false
+            m.iop_ret(0)
+        }
+        7 => m.iop_timer_write(t, 1, a1)
+        8 => m.iop_ret(m.iop_timer_read(t, 1))
+        9 => m.iop_timer_write(t, 0, a1)
+        10 => m.iop_ret(m.iop_timer_read(t, 0))
+        11 => m.iop_timer_write(t, 2, a1)
+        12 => m.iop_ret(m.iop_timer_read(t, 2))
+        16 => m.iop_ret(if t < 3 { 4 + t.to_u32() } else { 11 + t.to_u32() })
+        // A function for reaching the value, and one for the overflow.
+        20 | 21 => {
+            let c = m.iop.cpu
+            let k = t + (if n == 21 { 6 } else { 0 })
+            m.iop.k.timer_calls[k] = if n == 20 { IrqCall { entry: c.r[6], a0: c.r[7], x: a1 } } else { IrqCall { entry: a1, a0: c.r[6] } }
+            if n == 20 { m.iop_timer_write(t, 2, a1) }
+            m.iop_ret(0)
+        }
+        22 => {
+            let c = m.iop.cpu
+            let scale = match c.r[7] { 8 => 1u32, 16 => 2, 256 => 3, _ => 0 }
+            let mode = (c.r[6] & 7) | (if a1 != 1 { 0x100 } else { 0 }) | (if t == 2 { if scale != 0 { 0x200 } else { 0 } } else { scale << 13 })
+            m.iop.k.services.timer_mode[t] = mode
+            m.iop_ret(0)
+        }
+        23 => {
+            let mode = m.iop.k.services.timer_mode[t] | 0x40
+            if m.iop.k.timer_calls[t].entry != 0 { mode |= 0x18 }
+            if m.iop.k.timer_calls[t + 6].entry != 0 { mode |= 0x20 }
+            m.iop_timer_write(t, 1, mode)
+            let _ = m.line_switch(if t < 3 { 4 + t.to_u32() } else { 11 + t.to_u32() }, true)
+            m.iop_ret(0)
+        }
+        24 => {
+            m.iop_timer_write(t, 1, 0)
+            m.iop_ret(0)
+        }
+        _ => m.iop_unknown(7, n)
+    }
+}
+fn Machine.timer_tells(mut m: Machine, t: u64) {
+    if m.iop.k.timer_calls[t].entry == 0 && m.iop.k.timer_calls[t + 6].entry == 0 { return }
+    let status = m.iop_timer_read(t, 1)
+    let c = if (status & 0x800) != 0 { m.iop.k.timer_calls[t] } else { m.iop.k.timer_calls[t + 6] }
+    if c.entry != 0 { m.iop.k.calls.push_back(c) }
+}
+
+// ---- The picture's pause
+
+@derive(Copy) pub struct VblankHandler { end: u32, priority: u32, entry: u32, arg: u32 }
+
+fn Machine.vblank_tells(mut m: Machine, end: u32) {
+    for v in m.iop.k.vblanks { if v.end == end { m.iop.k.calls.push_back(IrqCall { entry: v.entry, a0: v.arg }) } }
+    m.threads_wake(ON_VBLANK, end)
+    m.threads_wake(ON_VBLANK, end + 2)
+}
+
+fn Machine.lib_vblank(mut m: Machine, n: u32) {
+    let a0 = m.iop.cpu.arg(0)
+    match n {
+        4 | 5 | 6 | 7 => {
+            if !m.iop_context(false) { return }
+            m.iop_ret(0)
+            // Inside the pause already, the third needs no waiting. Outside it, the fourth doesn't.
+            m.block_iop(ON_VBLANK, match n { 4 => 0, 5 => 1, 6 => 0, _ => 1 })
+        }
+        8 => {
+            let c = m.iop.cpu
+            for v in m.iop.k.vblanks { if v.end == a0 && v.entry == c.r[6] { return m.iop_ret(err(104)) } }
+            m.iop.k.vblanks.push(VblankHandler { end: a0, priority: c.r[5], entry: c.r[6], arg: c.r[7] })
+            m.iop.k.vblanks.sort_by({ x, y => std.Ord.cmp(x.priority, y.priority) })
+            m.iop_ret(0)
+        }
+        9 => {
+            let entry = m.iop.cpu.arg(1)
+            let was = m.iop.k.vblanks.len()
+            m.iop.k.vblanks.retain({ v => !(v.end == a0 && v.entry == entry) })
+            m.iop_ret(if m.iop.k.vblanks.len() < was { 0 } else { err(105) })
+        }
+        _ => m.iop_unknown(16, n)
+    }
+}

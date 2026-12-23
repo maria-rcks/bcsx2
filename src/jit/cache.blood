@@ -26,7 +26,7 @@ pub extern service CacheMac {
     fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
 }
 
-@derive(Copy) struct Block { pc: u32, words: u32, source: u32, code: u64 }
+@derive(Copy) struct Translation { pc: u32, words: u32, source: u32, code: u64 }
 @derive(Copy) struct Far { at: u64, pc: u32 }
 
 pub struct Jit {
@@ -37,10 +37,11 @@ pub struct Jit {
     /// Where the shared pieces are.
     end: u64 = 0
     find: u64 = 0
+    lost: u64 = 0
     first: u64 = 0
     table: u64 = 0
     faults: u64 = 0
-    blocks: Vec<Block>
+    blocks: Vec<Translation>
     source: Vec<u32>
     /// Block number plus one by address, or 0 where the first instruction has to be interpreted.
     by_pc: Map<u32, u32>
@@ -125,9 +126,13 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     a.imm(t0, LOOKUP)
     let last = a.jump()
     a.aim(last, end)
+    let lost = a.here()
+    a.lost_carry_routine()
     m.write_code(base, a.out)
     m.jit.end = base + end.to_u64()
     m.jit.find = base + find.to_u64()
+    m.jit.lost = base + lost.to_u64()
+    // The shared pieces come first, the blocks behind them.
     m.jit.first = (a.out.len() + 63) & ~63u64
     m.jit.used = m.jit.first
     m.jit.on = true
@@ -223,10 +228,10 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     for s in t.sites { m.jit.sites.push(Far { at: at + s.at.to_u64(), pc: s.stub }) }
     // Jumps out of the block need its place.
     let code = std.mem.take(mut t.code)
-    for (list, to) in [(t.ends.clone(), m.jit.end), (t.finds.clone(), m.jit.find)] {
+    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32)] {
         for from in list {
             let here = at + from.to_u64()
-            if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(0x14000000, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }
+            if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(arm, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }
         }
     }
     m.write_code(at, code)
@@ -241,7 +246,7 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     let n = m.jit.blocks.len().to_u32()
     let source = m.jit.source.len().to_u32()
     for i in 0u32..t.words { m.jit.source.push(words[i.to_u64()]) }
-    m.jit.blocks.push(Block { pc, words: t.words, source, code: at })
+    m.jit.blocks.push(Translation { pc, words: t.words, source, code: at })
     m.jit.by_pc.insert(pc, n + 1)
     m.jit.translated += 1
     at

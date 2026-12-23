@@ -26,13 +26,36 @@ Arithmetic that a program controls goes into functions marked `@overflow(wrap)`.
 |---|---|---|---|---|
 | Graphics | `src/gs/` | all of `src/gs/port.blood`: `gif_feed` (paths 1 to 3), `gs_download`, `gif_read`, `gif_write`, `gs_read`, `gs_write`, `GsPort.field` | `m.gs` | `gs/`, `dma/vif/mskpath3` with the vector part, ps2sdk's `draw` and `graph` samples |
 | Vector units | `src/vu/` | all of `src/vu/port.blood`: `vif_feed`, `vif_tag`, `vif_read`, `vif_write`, `cop2`. XGKICK calls `gif_feed(1, ...)` | `m.vu` | `vu/`, `cpu/vu0_macro`, `dma/vif` |
-| Second processor | `src/iop/` | all of `src/iop/sif.blood`, which today only answers the calls needed to start and print | `m.sif` | `cpu/iop`, `kernel/iop` (`.irx` files), ps2sdk's `rpc` samples |
+| Second processor | `src/iop/`, `src/disc/` | all of `src/iop/sif.blood` | `m.sif` | `cpu/iop`, `kernel/iop` (`.irx` files), ps2sdk's `rpc` samples |
 
 - **VU memory** at `m.mem.vu`: VU0 code at 0, VU0 data at 0x4000, VU1 code at 0x8000, VU1 data at 0xc000, as on the EE's bus. The small ones repeat every 4 KiB.
-- **Floats** are in `src/ee/float.blood`, for the EE's float unit and the vector units. They are exact against the console except for the last bit of some products: the console's multiplier loses it, for example in 1.0 × 0x3fffffff. `f_mul` is the place, and the vector tests should show the rule.
+- **Floats** are in `src/ee/float.blood`, for the EE's float unit and the vector units. [floats.md](floats.md) says what the console does and what isn't certain. The vector units divide with `f_quotient` and `f_root`.
 - **The second processor** gets its time from `Event.Iop`, in short turns. `sif_set_dma` is the kernel's call, and `sif_from_ee` the same through DMA channel 6.
 - **Outside your files,** change only what your part needs, in a commit of its own.
 
+## Names
+
+All parts share the namespace `bcsx2`, so two parts can't both call a type `Block` or `Transfer`. Start the names of types and free functions with their part when the word is a common one, like `SifTransfer`. Functions on your own state (`Vu.start`) can't collide.
+
+## Translated code
+
+`src/jit/` translates the EE's code, and the interpreter stays the reference. Three things follow for every part:
+
+- **Whoever changes what an EE instruction does,** also in `src/ee/float.blood`, changes `src/jit/` too. `tests/compare.sh` finds the difference: it runs programs both ways in step and compares every register.
+- **A run has to be repeatable.** The comparison runs the console twice and expects the same. So nothing may depend on the host's time, on addresses of the host, or on which thread was faster.
+- **New state that `Machine.new` can't set up** is set up in `main.blood` for both consoles of the comparison.
+
 ## Working on it
 
-`blood build`, then `tests/hardware.sh BCSX2 [PATTERN]` runs ps2autotests side by side and compares every line with what a real console printed. All that pass today have to go on passing. Write down in ORIGINS.md whatever you read. The source of GPL emulators stays closed.
+Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm64 half also qemu-user, `gcc-aarch64-linux-gnu` and `libc6-dev-arm64-cross`.
+
+| Command | What it does |
+|---|---|
+| `blood build -o BCSX2` | builds for this machine |
+| `tests/hardware.sh BCSX2 [PATTERN]` | runs ps2autotests and compares every line with what a real console printed. 76 of 78 programs match. The others are `cpu/ee_fpu/branchdelay` and `vu/lower/efu` |
+| `tests/compare.sh BCSX2 FILE.elf...` | translated code against the interpreter. All 72 programs tried agree |
+| `BCSX2 --compare --single FILE.elf` | names the block that is wrong |
+| `tools/build-arm64.sh OUT` | the arm64 build for qemu, for the same two tests |
+| `tools/build-mac.sh DIR FILE.elf...` | a folder for a Mac with a script that links it and runs both |
+
+What passes today has to go on passing. Write down in ORIGINS.md whatever you read. The source of GPL emulators stays closed.

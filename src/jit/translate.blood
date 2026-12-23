@@ -67,6 +67,8 @@ pub struct Translated {
     /// Jumps to the shared end and to the shared search, to be aimed when the place is known.
     pub ends: Vec<u32>
     pub finds: Vec<u32>
+    /// Calls of the routine for the multiplier's lost carry.
+    pub losts: Vec<u32>
     pub words: u32
 }
 
@@ -79,6 +81,7 @@ struct Work {
     sites: Vec<Site>
     ends: Vec<u32>
     finds: Vec<u32>
+    losts: Vec<u32>
     /// Numbers for the first join and site of this block.
     first_join: u32
     first_site: u32
@@ -701,7 +704,7 @@ const LONGEST: u32 = 128
 /// Translates the instructions from `pc` on. `.None` when the first one can't be.
 @overflow(wrap)
 pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: u32, waits: bool) -> Option<Translated> {
-    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], first_join, first_site, pc, waits }
+    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], first_join, first_site, pc, waits }
     let n = words.len().to_u32()
     let i: u32 = 0
     while true {
@@ -742,6 +745,6 @@ pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: 
     w.write_sides()
     .Some(Translated {
         code: std.mem.take(mut w.a.out), joins: std.mem.take(mut w.joins), sites: std.mem.take(mut w.sites),
-        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), words: i,
+        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), losts: std.mem.take(mut w.losts), words: i,
     })
 }

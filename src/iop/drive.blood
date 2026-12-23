@@ -1,0 +1,283 @@
+/// The disc drive: how long it seeks and reads, and its registers.
+namespace bcsx2
+
+/// Who gets the sectors of a read.
+@derive(Copy, Eq) pub enum Taker { Iop, Ee, Channel }
+/// A read, a seek or another command that takes time.
+@derive(Copy) pub struct Job { reason: u32, lsn: u32 = 0, left: u32 = 0, to: u32 = 0, taker: Taker = Taker.Iop, bytes: u32 = 2048, dvd: bool = false }
+
+pub struct Drive {
+    /// The disc that is in it, if there is one.
+    pub image: Vec<Image>
+    head: u32 = 0
+    spins: bool = false
+    job: Option<Job> = .None
+    /// The reason that the library is told at the end of a job.
+    told: u32 = 0
+    pub error: u32 = 0
+    /// Sectors that the last read has delivered.
+    pub done: u32 = 0
+    /// Registers: interrupt reasons, parameters, results.
+    i_stat: u32 = 0
+    n_command: u32 = 0
+    n_param: Vec<u8>
+    s_command: u32 = 0
+    s_param: Vec<u8>
+    s_result: Vec<u8>
+    sticky: u32 = 0
+    /// A sector that waits for the DMA channel.
+    waits: bool = false
+    /// Seconds from the start of 2000 to the time when the console was switched on.
+    pub clock: u64 = 157766400
+}
+pub fn Drive.new() -> Drive { Drive { image: [], n_param: [], s_param: [], s_result: [] } }
+fn Drive.stop_reading(mut d: Drive) {
+    d.job = .None
+    d.waits = false
+    d.error = 0
+}
+
+/// 0x14 a DVD of this console, 0x12 a CD, 0 nothing.
+pub fn Drive.kind(d: Drive) -> u32 { if d.empty() { 0 } else if d.cd() { 0x12 } else { 0x14 } }
+pub fn Drive.empty(d: Drive) -> bool { d.image.is_empty() }
+fn Drive.cd(d: Drive) -> bool { !d.empty() && d.image[0].cd }
+fn Drive.sectors(d: Drive) -> u32 { if d.empty() { 0 } else { d.image[0].sectors } }
+/// The drive's state: 0 stopped, 2 turning, 6 reading, 10 paused, 18 seeking.
+pub fn Drive.state(d: Drive) -> u32 {
+    if d.job is .Some(j) { return if j.left > 0 { 6 } else { 0x12 } }
+    if d.spins { 10 } else { 0 }
+}
+
+/// Cycles of this processor for one sector: 24 times the speed of a music CD, or 4 times that of a DVD.
+fn Drive.sector_time(d: Drive, bytes: u32) -> u64 {
+    let cd = d.cd()
+    if cd { 36864000 * bytes.to_u64() / 3686400 } else { 36864000 * 2064 / 5529600 }
+}
+/// Cycles until the head stands at `lsn`: next to it the disc just turns on, near it takes 30 ms and
+/// farther away 100 ms. A disc that stands still needs 333 ms.
+@overflow(wrap)
+fn Drive.seek_time(d: Drive, lsn: u32) -> u64 {
+    if !d.spins { return 12275712 }
+    let cd = d.cd()
+    let far = if lsn > d.head { lsn - d.head } else { d.head - lsn }
+    if far < (if cd { 8 } else { 16 }) { return d.sector_time(2048) * far.to_u64() }
+    if far < (if cd { 4371 } else { 14764 }) { 1105920 } else { 3686400 }
+}
+/// Time for reading `count` sectors from `lsn` on in one go, and leaves the head behind them.
+@overflow(wrap)
+pub fn Machine.disc_cost(mut m: Machine, lsn: u32, count: u32) -> u64 {
+    let time = m.iop.disc.seek_time(lsn) + count.to_u64() * m.iop.disc.sector_time(2048)
+    m.iop.disc.head = lsn + count
+    m.iop.disc.spins = true
+    time
+}
+
+/// Starts a job. Its end is told as `j.reason`.
+pub fn Machine.disc_begin(mut m: Machine, j: Job) {
+    m.iop.disc.error = 0
+    m.iop.disc.done = 0
+    let time = if j.reason == 6 { 6119424u64 } else { m.iop.disc.seek_time(j.lsn) }
+    if j.left > 0 { time += m.iop.disc.sector_time(j.bytes) }
+    m.iop.disc.spins = j.reason != 6
+    m.iop.disc.head = j.lsn
+    let sectors = m.iop.disc.sectors()
+    if m.iop.disc.empty() {
+        m.iop.disc.error = 0x12
+        time = 1000
+    } else if j.left > 0 && (j.lsn >= sectors || j.left > sectors - j.lsn) {
+        m.iop.disc.error = 0x32
+        time = 1000
+    }
+    m.iop.disc.job = .Some(j)
+    m.iop_plan(.Disc, time)
+}
+pub fn Drive.busy(d: Drive) -> bool { d.job is .Some(_) }
+
+/// A sector is under the head, or a seek is over.
+@overflow(wrap)
+fn Machine.disc_due(mut m: Machine) needs { std.Unsafe, Host } {
+    let .Some(j) = m.iop.disc.job else { return }
+    if j.left == 0 || m.iop.disc.error != 0 { return m.disc_end(j) }
+    if j.taker == .Channel && (m.iop.ch[3].chcr & 0x1000000) == 0 {
+        // Nobody takes it yet. The drive waits.
+        m.iop.disc.waits = true
+        return
+    }
+    let data = m.disc_format(j)
+    match j.taker {
+        .Iop => m.iop_put(j.to, data)
+        .Ee => {
+            let at = (j.to & 0x1ffffff).to_u64()
+            if at + data.len() <= RAM_SIZE { let _ = Host.copy_in(m.mem.ram + at, data, data.len()) }
+        }
+        .Channel => {
+            m.iop_put(m.iop.ch[3].madr, data)
+            let c = m.iop.ch[3]
+            m.iop.ch[3].madr = c.madr + j.bytes
+            let left = c.bytes()
+            let blocks = c.bcr >> 16
+            let step = (c.bcr & 0xffff) * 4
+            if step != 0 && blocks != 0 {
+                let used = j.bytes / step
+                m.iop.ch[3].bcr = (c.bcr & 0xffff) | ((if used < blocks { blocks - used } else { 0 }) << 16)
+            }
+            if left <= j.bytes { m.iop_dma_done(3) }
+        }
+    }
+    m.iop.disc.head = j.lsn + 1
+    m.iop.disc.done += 1
+    let next = Job { lsn: j.lsn + 1, left: j.left - 1, to: j.to + j.bytes, ..j }
+    m.iop.disc.job = .Some(next)
+    if next.left == 0 { return m.disc_end(next) }
+    m.iop_plan(.Disc, m.iop.disc.sector_time(j.bytes))
+}
+
+/// The sector as the command asked for it: 2048 bytes of data, or with what stands around them.
+@overflow(wrap)
+fn Machine.disc_format(mut m: Machine, j: Job) -> Vec<u8> needs { std.Unsafe, Host } {
+    let data = m.disc_bytes(j.lsn, 0, 2048)
+    if j.bytes == 2048 { return data }
+    let out: Vec<u8> = []
+    if j.dvd {
+        // Layer and sector number, highest byte first, 8 bytes and at the end 4 that we leave empty.
+        let n = j.lsn + 0x30000
+        out.push(0x20)
+        out.push((n >> 16).to_u8())
+        out.push((n >> 8).to_u8())
+        out.push(n.to_u8())
+        while out.len() < 12 { out.push(0) }
+    } else if j.bytes == 2340 {
+        let n = j.lsn + 150
+        out.push(bcd(n / 4500))
+        out.push(bcd(n / 75 % 60))
+        out.push(bcd(n % 75))
+        out.push(2)
+        for k in [0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 8u8, 0u8] { out.push(k) }
+    } else { for k in [0u8, 0u8, 8u8, 0u8] { out.push(k) } }
+    out.append_copy(data)
+    while out.len() < j.bytes.to_u64() { out.push(0) }
+    out
+}
+pub fn bcd(x: u32) -> u8 { ((x / 10 % 10) * 16 + x % 10).to_u8() }
+
+fn Machine.disc_end(mut m: Machine, j: Job) {
+    m.iop.disc.job = .None
+    m.iop.disc.waits = false
+    m.iop.disc.told = j.reason
+    if j.taker == .Channel {
+        m.iop.disc.i_stat |= 3
+        m.iop_raise(IRQ_DISC)
+        return
+    }
+    m.iop_soft(SOFT_DISC)
+}
+/// The DMA channel was started: a sector may be waiting for it.
+fn Machine.disc_dma(mut m: Machine) {
+    if m.iop.disc.waits {
+        m.iop.disc.waits = false
+        m.iop_plan(.Disc, 512)
+    }
+}
+/// The interrupt of the drive, when no module has a function for it.
+fn Machine.disc_line(mut m: Machine) {}
+
+// ---- Registers
+
+fn Machine.disc_read(mut m: Machine, r: u32) -> u32 {
+    match r {
+        0x04 => m.iop.disc.n_command
+        0x05 => if m.iop.disc.busy() { 0x80 } else { 0x40 }
+        0x06 => m.iop.disc.error
+        0x08 => m.iop.disc.i_stat
+        0x0a => m.iop.disc.state()
+        0x0b => m.iop.disc.sticky | m.iop.disc.state()
+        0x0f => m.iop.disc.kind()
+        0x16 => m.iop.disc.s_command
+        0x17 => if m.iop.disc.s_result.is_empty() { 0x40 } else { 0 }
+        0x18 => if m.iop.disc.s_result.is_empty() { 0 } else { (m.iop.disc.s_result.remove(0) ?? 0).to_u32() }
+        _ => 0
+    }
+}
+@overflow(wrap)
+fn Machine.disc_write(mut m: Machine, r: u32, x: u8) {
+    match r {
+        0x04 => {
+            m.iop.disc.n_command = x.to_u32()
+            let p = std.mem.take(mut m.iop.disc.n_param)
+            let lsn = u32_at(p, 0)
+            let count = u32_at(p, 4)
+            let size: u32 = if p.len() > 10 { match p[10] { 1 => 2328, 2 => 2340, _ => 2048 } } else { 2048 }
+            m.disc_begin(match x {
+                3 => Job { reason: 6, taker: .Channel }
+                5 => Job { reason: 4, lsn, taker: .Channel }
+                6 => Job { reason: 1, lsn, left: count, taker: .Channel, bytes: size }
+                8 => Job { reason: 1, lsn, left: count, taker: .Channel, bytes: 2064, dvd: true }
+                _ => Job { reason: 0, lsn: m.iop.disc.head, taker: .Channel }
+            })
+        }
+        0x05 => m.iop.disc.n_param.push(x)
+        0x07 => {
+            m.iop.disc.error = 1
+            if m.iop.disc.job is .Some(j) { m.disc_end(j) }
+        }
+        0x08 => m.iop.disc.i_stat &= ~x.to_u32()
+        0x16 => {
+            m.iop.disc.s_command = x.to_u32()
+            let p = std.mem.take(mut m.iop.disc.s_param)
+            m.iop.disc.s_result = m.disc_s(x.to_u32(), p)
+        }
+        0x17 => m.iop.disc.s_param.push(x)
+        _ => {}
+    }
+}
+
+/// The time of day as the drive keeps it: decimal digits, at the console's own hour (Japan).
+@overflow(wrap)
+pub fn Machine.disc_clock(m: Machine) -> [u8; 8] {
+    let all = m.iop.disc.clock + m.iop.now / 36864000
+    let days = (all / 86400).to_u32()
+    let rest = (all % 86400).to_u32()
+    let year: u32 = 0
+    loop (left: u32 = days, y: u32 = 0) {
+        let long = if y % 4 == 0 { 366u32 } else { 365u32 }
+        if left < long {
+            days = left
+            year = y
+            break
+        }
+        continue(left - long, y + 1)
+    }
+    let months: [u32; 12] = [31, if year % 4 == 0 { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let month: u32 = 0
+    while month < 11 && days >= months[month.to_u64()] {
+        days -= months[month.to_u64()]
+        month += 1
+    }
+    [0, bcd(rest % 60), bcd(rest / 60 % 60), bcd(rest / 3600), 0, bcd(days + 1), bcd(month + 1), bcd(year)]
+}
+
+/// The short commands and their results.
+fn Machine.disc_s(mut m: Machine, x: u32, p: [u8]) -> Vec<u8> {
+    match x {
+        3 => if p.len() > 0 && p[0] == 0 { [3, 6, 2, 0] } else { [0] }
+        5 => {
+            m.iop.disc.sticky = 0
+            [0]
+        }
+        8 => {
+            let c = m.disc_clock()
+            let out: Vec<u8> = []
+            for b in c { out.push(b) }
+            out
+        }
+        // An identity of its own for every console. Ours says nothing.
+        0x12 => [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        0x15 => [5]
+        0x41 => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        9 | 0x1b | 0x40 | 0x42 | 0x43 => [0]
+        _ => {
+            m.miss("iop.disc.command.$x")
+            [0]
+        }
+    }
+}

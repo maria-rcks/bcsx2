@@ -1,0 +1,40 @@
+/// Files of the host that a disc or a memory card is made of, mapped into its memory.
+namespace bcsx2
+
+pub extern service HostFile {
+    fn open_file(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    fn close_file(fd: i32) -> i32 = "close"
+}
+
+/// Where the `size` bytes of a file lie, or 0. What is written there goes into the file.
+pub fn map_file(path: std.ffi.CStr, size: u64, write: bool) -> u64 needs { Host, HostFile } {
+    if size == 0 { return 0 }
+    let fd = HostFile.open_file(path, if write { 2 } else { 0 })
+    if fd < 0 { return 0 }
+    let at = Host.map(0, size, if write { 3 } else { 1 }, 1, fd, 0)
+    let _ = HostFile.close_file(fd)
+    if at == std.u64.MAX { 0 } else { at }
+}
+
+/// Bytes of a memory card with 8 MB: 16384 pages of 512, each with 16 more to find errors.
+pub const CARD_SIZE: u64 = 8650752
+
+pub fn Machine.insert_disc(mut m: Machine, at: u64, size: u64) -> bool needs { std.Unsafe, Host } {
+    let .Some(i) = Image.open(at, size) else { return false }
+    m.iop.disc.image.clear()
+    m.iop.disc.image.push(move i)
+    true
+}
+pub fn Machine.insert_card(mut m: Machine, port: u64, at: u64, size: u64) {
+    m.iop.sio.cards[port & 1] = Card { at, pages: (size / 528).to_u32() }
+}
+/// What the player does: buttons with 0 for pressed, and the sticks, right one first.
+pub fn Machine.pad_input(mut m: Machine, port: u64, buttons: u16, sticks: [u8; 4]) {
+    let p = port & 1
+    m.iop.sio.pads[p].here = true
+    m.iop.sio.pads[p].buttons = buttons
+    m.iop.sio.pads[p].sticks = sticks
+    // A button of this controller also says how hard it is pressed. Without knowing, it is all the way.
+    let order: [u16; 12] = [5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9]
+    for i in 0u64..12u64 { m.iop.sio.pads[p].force[i] = if ((buttons >> order[i]) & 1) == 0 { 0xff } else { 0 } }
+}

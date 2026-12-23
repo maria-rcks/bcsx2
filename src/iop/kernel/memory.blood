@@ -1,0 +1,198 @@
+/// Memory of the second processor that modules ask for: in steps of 256 bytes from the system, or
+/// smaller out of a heap.
+namespace bcsx2
+
+@derive(Copy) pub struct Block { at: u32, size: u32, used: bool }
+@derive(Copy) pub struct Piece { at: u32, size: u32 }
+/// One stretch of memory in a heap, and the pieces of it that are in use, by address.
+pub struct Stretch { at: u32, size: u32, used: Vec<Piece> }
+pub struct Heap { id: u32, step: u32, flags: u32, stretches: Vec<Stretch> }
+
+fn IopKernel.block_at(k: IopKernel, at: u32) -> Option<u64> { k.blocks.find_index({ b => b.at == at && b.used && b.at != 0 }) }
+fn IopKernel.heap_at(k: IopKernel, id: u32) -> Option<u64> { k.heaps.find_index({ x => x.id == id }) }
+fn Stretch.drop(mut s: Stretch, at: u32) { s.used.retain({ p => p.at != at }) }
+
+/// `mode` 0 takes the lowest place, 1 the highest, 2 the one at `want`. 0 when there is none.
+@overflow(wrap)
+pub fn Machine.memory_take(mut m: Machine, mode: u32, bytes: u32, want: u32) -> u32 {
+    if bytes == 0 || bytes > 0x200000 { return 0 }
+    let size = (bytes + 0xff) & 0xffffff00
+    let best = m.iop.k.blocks.len()
+    let at: u32 = 0
+    for i in 0..m.iop.k.blocks.len() {
+        let b = m.iop.k.blocks[i]
+        if b.used { continue }
+        if mode == 2 {
+            let from = want & 0xffffff00
+            if from >= b.at && from + size <= b.at + b.size {
+                best = i
+                at = from
+            }
+        } else if b.size >= size {
+            if mode == 0 {
+                best = i
+                at = b.at
+                break
+            }
+            best = i
+            at = b.at + b.size - size
+        }
+    }
+    if best == m.iop.k.blocks.len() { return 0 }
+    let b = m.iop.k.blocks[best]
+    let blocks: Vec<Block> = []
+    for i in 0..m.iop.k.blocks.len() {
+        if i != best {
+            blocks.push(m.iop.k.blocks[i])
+            continue
+        }
+        if at > b.at { blocks.push(Block { at: b.at, size: at - b.at, used: false }) }
+        blocks.push(Block { at, size, used: true })
+        if at + size < b.at + b.size { blocks.push(Block { at: at + size, size: b.at + b.size - at - size, used: false }) }
+    }
+    m.iop.k.blocks = move blocks
+    at
+}
+
+@overflow(wrap)
+pub fn Machine.memory_give(mut m: Machine, at: u32) -> bool {
+    let where = at & 0x1fffff
+    let .Some(i) = m.iop.k.block_at(where) else { return false }
+    m.iop.k.blocks[i].used = false
+    let blocks: Vec<Block> = []
+    for b in m.iop.k.blocks {
+        let last = blocks.len()
+        if !b.used && last > 0 && !blocks[last - 1].used { blocks[last - 1].size += b.size } else { blocks.push(b) }
+    }
+    m.iop.k.blocks = move blocks
+    true
+}
+
+fn Machine.block_of(m: Machine, at: u32) -> Option<Block> {
+    let where = at & 0x1fffff
+    for b in m.iop.k.blocks { if where >= b.at && where - b.at < b.size { return .Some(b) } }
+    .None
+}
+
+@overflow(wrap)
+fn Machine.lib_sysmem(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let c = m.iop.cpu
+    match n {
+        4 => m.iop_ret(m.memory_take(c.r[4], c.r[5], c.r[6]))
+        5 => m.iop_ret(if m.memory_give(c.r[4]) { 0 } else { err(1) })
+        6 => m.iop_ret(0x200000)
+        7 => {
+            let most: u32 = 0
+            for b in m.iop.k.blocks { if !b.used && b.size > most { most = b.size } }
+            m.iop_ret(most)
+        }
+        8 => {
+            let all: u32 = 0
+            for b in m.iop.k.blocks { if !b.used { all += b.size } }
+            m.iop_ret(all)
+        }
+        // The top bit says that nobody has it.
+        9 | 10 => {
+            let .Some(b) = m.block_of(c.r[4]) else { return m.iop_ret(err(1)) }
+            m.iop_ret((if n == 9 { b.at } else { b.size }) | (if b.used { 0 } else { 0x80000000 }))
+        }
+        14 => {
+            let text = m.format_call(0)
+            m.out.push_bytes(text)
+            m.iop_ret(0)
+        }
+        15 => m.iop_ret(0)
+        _ => m.iop_unknown(1, n)
+    }
+}
+
+// ---- Heaps. A stretch keeps 40 bytes for itself and each piece 8, as on the console.
+
+@overflow(wrap)
+fn Machine.heap_create(mut m: Machine, bytes: u32, flags: u32) -> u32 {
+    if bytes > 0x200000 { return 0 }
+    let size = (bytes + 3) & 0xfffffffc
+    let at = m.memory_take(if (flags & 2) != 0 { 1 } else { 0 }, size, 0)
+    if at == 0 { return 0 }
+    m.iop.k.heaps.push(Heap { id: at, step: size, flags, stretches: [Stretch { at, size, used: [] }] })
+    at
+}
+fn Machine.heap_delete(mut m: Machine, id: u32) {
+    let .Some(h) = m.iop.k.heap_at(id) else { return }
+    let places: Vec<u32> = []
+    for s in m.iop.k.heaps[h].stretches { places.push(s.at) }
+    for at in places { let _ = m.memory_give(at) }
+    m.iop.k.heaps.retain({ x => x.id != id })
+}
+
+/// The first place in this stretch for `size` bytes.
+@overflow(wrap)
+fn Stretch.take(mut s: Stretch, size: u32) -> u32 {
+    let from = s.at + 32
+    let end = s.at + s.size - 8
+    let place = s.used.len()
+    for i in 0..s.used.len() {
+        if s.used[i].at - from >= size {
+            place = i
+            break
+        }
+        from = s.used[i].at + s.used[i].size
+    }
+    if place == s.used.len() && (from > end || end - from < size) { return 0 }
+    s.used.insert(place, Piece { at: from, size }) ?? ()
+    from + 8
+}
+
+@overflow(wrap)
+fn Machine.heap_take(mut m: Machine, id: u32, bytes: u32) -> u32 {
+    let .Some(h) = m.iop.k.heap_at(id) else { return 0 }
+    let size = ((bytes + 7) & 0xfffffff8) + 8
+    if size == 0 { return 0 }
+    for s in mut m.iop.k.heaps[h].stretches {
+        let at = s.take(size)
+        if at != 0 { return at }
+    }
+    let flags = m.iop.k.heaps[h].flags
+    if (flags & 1) == 0 || size > 0x200000 { return 0 }
+    let more = m.iop.k.heaps[h].step
+    if more < size + 48 { more = size + 48 }
+    let at = m.memory_take(if (flags & 2) != 0 { 1 } else { 0 }, more, 0)
+    if at == 0 { return 0 }
+    let s = Stretch { at, size: more, used: [] }
+    let place = s.take(size)
+    m.iop.k.heaps[h].stretches.push(move s)
+    place
+}
+@overflow(wrap)
+fn Machine.heap_give(mut m: Machine, id: u32, at: u32) -> bool {
+    let .Some(h) = m.iop.k.heap_at(id) else { return false }
+    for s in mut m.iop.k.heaps[h].stretches {
+        let was = s.used.len()
+        s.drop(at - 8)
+        if s.used.len() < was { return true }
+    }
+    false
+}
+@overflow(wrap)
+fn Machine.heap_free_size(m: Machine, id: u32) -> u32 {
+    let .Some(h) = m.iop.k.heap_at(id) else { return err(4) }
+    let all: u32 = 0
+    for s in m.iop.k.heaps[h].stretches {
+        all += s.size - 40
+        for p in s.used { all -= p.size }
+    }
+    all
+}
+
+@overflow(wrap)
+fn Machine.lib_heaplib(mut m: Machine, n: u32) {
+    let c = m.iop.cpu
+    match n {
+        4 => m.iop_ret(m.heap_create(c.r[4], c.r[5]))
+        5 => m.heap_delete(c.r[4])
+        6 => m.iop_ret(m.heap_take(c.r[4], c.r[5]))
+        7 => m.iop_ret(if m.heap_give(c.r[4], c.r[5]) { 0 } else { err(1) })
+        8 => m.iop_ret(m.heap_free_size(c.r[4]))
+        _ => m.iop_unknown(9, n)
+    }
+}

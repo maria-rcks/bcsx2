@@ -4,7 +4,7 @@ Package {
     entry: "bcsx2.main"
     toolchain: "0.0.19"
     ffi: Ffi {
-        symbols: ["mmap", "munmap", "mprotect", "memcpy", "memset", "memcmp", "ftruncate", "memfd_create", "shm_open", "shm_unlink", "sigaction", "sigaltstack", "signal",
+        symbols: ["mmap", "munmap", "mprotect", "memcpy", "memset", "memcmp", "ftruncate", "memfd_create", "shm_open", "shm_unlink", "open", "close", "sigaction", "sigaltstack", "signal",
             "__clear_cache", "pthread_jit_write_protect_np", "sys_icache_invalidate", "bcsx2_*", "@indirect"]
     }
 }

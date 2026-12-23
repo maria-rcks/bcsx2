@@ -1,0 +1,130 @@
+/// Disc images. The file is mapped into the host's memory, and sectors of 2048 bytes are taken out of
+/// it, whatever its format is.
+namespace bcsx2
+
+@derive(Copy, Eq) pub enum Format { Plain, Raw, Cso, Chd }
+
+pub struct Image {
+    format: Format
+    /// The file in the host's memory.
+    at: u64
+    size: u64
+    pub sectors: u32
+    /// It is a CD, and not a DVD.
+    pub cd: bool
+    /// In `Raw`: bytes of a sector in the file, and where its 2048 begin.
+    step: u64 = 2048
+    skip: u64 = 0
+    /// In `Cso`: bytes of a block, and by how much its places are shifted.
+    block: u64 = 2048
+    shift: u32 = 0
+    chd: Vec<Chd>
+    /// The block that was unpacked last.
+    held: u64 = 0xffffffffffffffff
+    unpacked: Vec<u8>
+}
+
+fn le32(at: u64) -> u32 needs { std.Unsafe } { peek32(at) }
+
+/// Recognizes the image by its content. `.None` when it is none that we can read.
+@overflow(wrap)
+pub fn Image.open(at: u64, size: u64) -> Option<Image> needs { std.Unsafe, Host } {
+    if size < 24 { return .None }
+    let i = Image { format: .Plain, at, size, sectors: (size / 2048).to_u32(), cd: false, chd: [], unpacked: [] }
+    if le32(at) == 0x4f534943 {
+        i.format = .Cso
+        i.block = le32(at + 16).to_u64()
+        i.shift = (le32(at + 20) >> 8) & 0xff
+        let whole = peek64(at + 8)
+        if i.block < 512 || i.block > 0x100000 || i.shift > 31 || whole / 2048 > 0xffffffff { return .None }
+        if 24 + (whole / i.block + 1) * 4 > size { return .None }
+        i.sectors = (whole / 2048).to_u32()
+    } else if le32(at) == 0x6d6f434d && le32(at + 4) == 0x44487270 {
+        let .Some(c) = Chd.open(at, size) else { return .None }
+        i.format = .Chd
+        i.sectors = c.sectors()
+        i.cd = c.unit != 2048
+        i.chd.push(move c)
+    } else if le32(at) == 0xffffff00 && le32(at + 4) == 0xffffffff && le32(at + 8) == 0x00ffffff {
+        // Whole CD sectors, with their marks and checks: mode 1 has 16 bytes in front of the data, mode 2 has 24.
+        i.format = .Raw
+        i.cd = true
+        i.step = if size % 2448 == 0 && size % 2352 != 0 { 2448 } else { 2352 }
+        i.skip = if peek8(at + 15) == 2 { 24 } else { 16 }
+        i.sectors = (size / i.step).to_u32()
+    }
+    if i.format != .Raw && !(i.format == .Chd && i.cd) { i.cd = !i.looks_like_dvd() }
+    .Some(move i)
+}
+
+/// A DVD has a second file system beside the first, and says so in the sectors behind number 16.
+fn Image.looks_like_dvd(mut i: Image) -> bool needs { std.Unsafe, Host } {
+    if i.sectors > 360000 { return true }
+    let room: Vec<u8> = []
+    for _i in 0..2048 { room.push(0) }
+    for s in 17u32..24u32 {
+        if !i.sector(s, mut room) { return false }
+        if room[1] == 'N' && room[2] == 'S' && room[3] == 'R' { return true }
+    }
+    false
+}
+
+/// Copies `n` bytes from the file, or says that it is too short.
+fn Image.copy_out(i: Image, from: u64, mut to: Vec<u8>, n: u64) -> bool needs { std.Unsafe } {
+    if from > i.size || n > i.size - from || n > to.len() { return false }
+    let words = n / 8
+    for k in 0..words { to.put_u64_le(k * 8, peek64(from + i.at + k * 8)) }
+    for k in words * 8..n { to[k] = peek8(from + i.at + k) }
+    true
+}
+
+/// The 2048 bytes of sector `lsn` into `to`. False beyond the end and where the file is damaged.
+@overflow(wrap)
+pub fn Image.sector(mut i: Image, lsn: u32, mut to: Vec<u8>) -> bool needs { std.Unsafe, Host } {
+    if lsn >= i.sectors || to.len() < 2048 { return false }
+    match i.format {
+        .Plain => i.copy_out(lsn.to_u64() * 2048, mut to, 2048)
+        .Raw => i.copy_out(lsn.to_u64() * i.step + i.skip, mut to, 2048)
+        .Cso => {
+            let from = lsn.to_u64() * 2048
+            let done: u64 = 0
+            while done < 2048 {
+                let b = (from + done) / i.block
+                if !i.cso_block(b) { return false }
+                let off = (from + done) % i.block
+                let n = i.block - off
+                if n > 2048 - done { n = 2048 - done }
+                if off + n > i.unpacked.len() { return false }
+                for k in 0..n { to[done + k] = i.unpacked[off + k] }
+                done += n
+            }
+            true
+        }
+        .Chd => {
+            if i.chd.is_empty() { return false }
+            i.chd[0].sector(lsn, mut to)
+        }
+    }
+}
+
+/// Unpacks block `b` of a CSO file, unless it is there already.
+@overflow(wrap)
+fn Image.cso_block(mut i: Image, b: u64) -> bool needs { std.Unsafe } {
+    if i.held == b { return true }
+    let here = le32(i.at + 24 + b * 4)
+    let next = le32(i.at + 28 + b * 4)
+    let from = (here & 0x7fffffff).to_u64() << i.shift
+    let end = (next & 0x7fffffff).to_u64() << i.shift
+    if end > i.size { end = i.size }
+    if from >= end || end - from > i.block * 2 { return false }
+    let packed: Vec<u8> = []
+    for _i in 0..end - from { packed.push(0) }
+    if !i.copy_out(from, mut packed, end - from) { return false }
+    i.held = 0xffffffffffffffff
+    if (here >> 31) != 0 { i.unpacked = move packed } else {
+        let .Some(out) = inflate_raw(packed, i.block) else { return false }
+        i.unpacked = move out
+    }
+    i.held = b
+    true
+}
