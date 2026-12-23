@@ -43,6 +43,8 @@ All parts share the namespace `bcsx2`, so two parts can't both call a type `Bloc
 
 - **Whoever changes what an EE instruction does,** also in `src/ee/float.blood`, changes `src/jit/` too. `tests/compare.sh` finds the difference: it runs programs both ways in step and compares every register.
 - **A run has to be repeatable.** The comparison runs the console twice and expects the same. So nothing may depend on the host's time, on addresses of the host, or on which thread was faster.
+- **The vector units' code** lives in the same memory. `Code.visit_state` enters it with any state's address in the register where `Cpu` is otherwise, `write_code` and `connect` place and join it, and `m.jit.resets` changes when all of it was dropped.
+- **Vector operations** for both processors are in `src/jit/vector.blood`. Registers 0 to 5 are free for the length of one instruction.
 - **New state that `Machine.new` can't set up** is set up in `main.blood` for both consoles of the comparison.
 
 ## Working on it
