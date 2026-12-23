@@ -93,7 +93,7 @@ if [ -f game.iso ]; then
     ./bcsx2 --background --mute --seconds 3 --disc "$g" 2>&1 | grep -E "pictures in|^bcsx2:" || echo "FAIL the window didn't run"
   done
 fi
-for p in int mem float; do
+for p in int long mem float; do
   [ -f programs/bench-ee-$p.elf ] && nice -n 10 ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p: /"
 done
 same=0; bad=0; left=0

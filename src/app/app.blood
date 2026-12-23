@@ -29,6 +29,9 @@ pub shareable extern service Window {
     /// Whether the window can take pictures.
     fn up() -> i32 = "bcsx2_app_up"
     fn buttons() -> u64 = "bcsx2_app_buttons"
+    /// Whether nobody can see the window, so that the game should wait.
+    fn away() -> i32 = "bcsx2_app_away"
+    /// The game begins, and has to be ready every `period` nanoseconds.
     fn punctual(period: u64) -> i32 = "bcsx2_app_punctual"
     fn sleep(ns: u64) = "bcsx2_app_sleep"
 }
@@ -173,12 +176,16 @@ pub fn Machine.follow_sharpness(mut m: Machine, mut s: Show, memory: u64) needs 
 
 /// Waits for the time of the next picture, then takes the buttons as they are now.
 @overflow(wrap)
-pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool) needs { Window } {
-    let now = std.perf.now_ns()
+pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool) needs { Window, std.sys.Stdio } {
     if s.due == 0 {
-        let _ = Window.punctual(PICTURE_NS)
-        s.due = now
+        if Window.punctual(PICTURE_NS) != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late") }
+        s.due = std.perf.now_ns()
     }
+    if Window.away() != 0 {
+        while Window.away() != 0 && Window.closing() == 0 { Window.sleep(20000000) }
+        s.due = std.perf.now_ns() + PICTURE_NS
+    }
+    let now = std.perf.now_ns()
     if now > s.due {
         if s.pictures > 0 {
             s.late += 1

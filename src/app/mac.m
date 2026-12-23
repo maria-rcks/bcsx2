@@ -32,6 +32,8 @@ static _Atomic uint32_t presenting;
 static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
 static _Atomic int sharpness = 1, drawn;       // what the menu says, and what the card does instead if that is too much
 static _Atomic bool up;              // the window is there and has a size
+static _Atomic bool playing, away;   // the game has begun, and nobody can see it: then it waits
+static id<NSObject> activity;        // held while a game runs, so that macOS gives it the fast cores
 // Pictures that were left out: how many, and of the first ones which and why.
 enum { BUSY, NO_PLACE, NO_PAGE, NOTED = 64 };
 static _Atomic uint64_t handed, missed, left_out[NOTED];
@@ -107,6 +109,18 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
   [NSApp activateIgnoringOtherApps:YES];
   if (!atomic_load(&chosen)) dispatch_async(dispatch_get_main_queue(), ^{ [self open:nil]; });
 }
+// Without the activity, macOS put the console's thread on slow cores for a part of the time, and a quarter of a heavy
+// game's pictures came too late. It ends with the game, and while the game waits.
+- (void)settle {
+  bool hidden = NSApp.hidden || self.window.miniaturized, runs = atomic_load(&playing) && !hidden && !atomic_load(&closing);
+  atomic_store(&away, hidden);
+  if (runs && !activity) activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"A game runs"];
+  if (!runs && activity) { [NSProcessInfo.processInfo endActivity:activity]; activity = nil; }
+}
+- (void)windowDidMiniaturize:(NSNotification *)n { [self settle]; }
+- (void)windowDidDeminiaturize:(NSNotification *)n { [self settle]; }
+- (void)applicationDidHide:(NSNotification *)n { [self settle]; }
+- (void)applicationDidUnhide:(NSNotification *)n { [self settle]; }
 - (void)open:(id)sender {
   if (atomic_load(&chosen)) return;
   NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -139,7 +153,7 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
 static OSStatus fill(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *t, UInt32 bus, UInt32 n, AudioBufferList *out) {
   int16_t *to = out->mBuffers[0].mData;
   uint64_t at = atomic_load(&played), have = atomic_load(&written) - at;
-  if (!atomic_load(&sounding)) { memset(to, 0, n * 4); return noErr; }
+  if (!atomic_load(&sounding) || atomic_load(&away)) { memset(to, 0, n * 4); return noErr; }
   UInt32 take = have < n ? (UInt32)have : n;
   for (UInt32 i = 0; i < take; i++) memcpy(to + i * 2, ring + ((at + i) % RING) * 2, 4);
   if (take < n) { memset(to + take * 2, 0, (n - take) * 4); atomic_fetch_add(&silent, n - take); }
@@ -201,6 +215,7 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
     }
     [NSApp run];
     atomic_store(&closing, 1);
+    [host settle];
     if (unit) { AudioOutputUnitStop(unit); AudioComponentInstanceDispose(unit); }
     [host.window orderOut:nil];
   }
@@ -334,8 +349,13 @@ uint64_t bcsx2_app_buttons(void) {
   return out;
 }
 
-// Tells macOS how much of each picture's time this thread needs, as sound programs do.
+// The game waits while its window is minimised or the app is hidden.
+int32_t bcsx2_app_away(void) { return atomic_load(&away); }
+
+// The game begins. Tells macOS how much of each picture's time this thread needs, as sound programs do.
 int32_t bcsx2_app_punctual(uint64_t period_ns) {
+  atomic_store(&playing, true);
+  dispatch_async(dispatch_get_main_queue(), ^{ [(Host *)NSApp.delegate settle]; });
   mach_timebase_info_data_t b;
   mach_timebase_info(&b);
   double ticks = (double)b.denom / b.numer;
