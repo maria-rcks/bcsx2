@@ -18,6 +18,7 @@ const ON_FPOOL: u32 = 7
 pub const ON_VBLANK: u32 = 8
 pub const ON_DISC: u32 = 9
 pub const ON_CALL: u32 = 10
+pub const ON_SOUND: u32 = 11
 
 pub struct IopThread {
     id: u32 = 0
@@ -459,6 +460,11 @@ pub fn Machine.sema_create(mut m: Machine, attr: u32, option: u32, first: i32, m
     let id = m.iop.k.new_id()
     m.iop.k.semas.push(IopSema { id, attr, option, count: first, most, first })
     id
+}
+/// Waits for a semaphore of our own.
+pub fn Machine.sema_take(mut m: Machine, id: u32) {
+    let .Some(s) = m.iop.k.sema(id) else { return }
+    if m.iop.k.semas[s].count > 0 { m.iop.k.semas[s].count -= 1 } else { m.block_iop(ON_SEMAPHORE, id) }
 }
 pub fn Machine.sema_signal(mut m: Machine, id: u32) -> u32 {
     let .Some(s) = m.iop.k.sema(id) else { return err(408) }

@@ -1,0 +1,266 @@
+/// The serial port (SIO2) with two controllers and two memory cards, byte by byte as their own chips
+/// answer. A memory card is an ordinary file, mapped into the host's memory.
+namespace bcsx2
+
+/// A DualShock 2.
+pub struct Pad {
+    pub here: bool = false
+    /// Buttons, 0 where one is pressed, and the sticks: right x, right y, left x, left y.
+    pub buttons: u16 = 0xffff
+    pub sticks: [u8; 4] = [0x80; 4]
+    /// How hard each is pressed: right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2.
+    pub force: [u8; 12] = [0; 12]
+    pub analog: bool = false
+    locked: bool = false
+    config: bool = false
+    /// Which values a reply contains.
+    mask: u32 = 0
+    motors: [u8; 6] = [0xff; 6]
+    /// How strong each motor turns now.
+    pub shake: [u8; 2] = [0; 2]
+}
+
+pub struct Card {
+    /// The file in the host's memory, 528 bytes for each page. 0 when no card is in.
+    pub at: u64 = 0
+    pub pages: u32 = 0
+    ends_with: u8 = 0x55
+    page: u32 = 0
+    off: u32 = 0
+}
+
+pub struct Sio2 {
+    pub pads: Vec<Pad>
+    pub cards: Vec<Card>
+    order: [u32; 16] = [0; 16]
+    timing: [u32; 8] = [0; 8]
+    ctrl: u32 = 0
+    state1: u32 = 0x1d100
+    istat: u32 = 0
+    into: Vec<u8>
+    out: Vec<u8>
+    out_at: u64 = 0
+    /// Bytes of a block when the channels bring the orders, one in each block.
+    step: u32 = 0
+    out_waits: bool = false
+}
+pub fn Sio2.new() -> Sio2 {
+    let pads: Vec<Pad> = []
+    let cards: Vec<Card> = []
+    for _i in 0..2 {
+        pads.push(Pad {})
+        cards.push(Card {})
+    }
+    Sio2 { pads: move pads, cards: move cards, into: [], out: [] }
+}
+
+/// What a controller answers to `tx`, one byte for each.
+@overflow(wrap)
+pub fn Pad.talk(mut p: Pad, tx: [u8]) -> Vec<u8> {
+    let id: u8 = if p.config { 0xf3 } else if !p.analog { 0x41 } else if (p.mask & 0x3ffc0) != 0 { 0x79 } else { 0x73 }
+    let body: Vec<u8> = []
+    let command = if tx.len() > 1 { tx[1] } else { 0 }
+    let a: [u8; 6] = [0; 6]
+    for i in 0u64..6u64 { if tx.len() > 3 + i { a[i] = tx[3 + i] } }
+    let plain = command == 0x42 || (command == 0x43 && !p.config)
+    if plain {
+        body.push(p.buttons.to_u8())
+        body.push((p.buttons >> 8).to_u8())
+        if p.analog || p.config { for s in p.sticks { body.push(s) } }
+        if id == 0x79 { for f in p.force { body.push(f) } }
+        if command == 0x43 { p.config = a[0] == 1 } else {
+            for i in 0u64..6u64 { if p.motors[i] < 2 { p.shake[p.motors[i].to_u64()] = a[i] } }
+        }
+    } else if p.config {
+        match command {
+            0x40 => body = [0, 0, 2, 0, 0, 0x5a]
+            0x41 => body = if p.analog { [0xff, 0xff, 3, 0, 0, 0x5a] } else { [0, 0, 0, 0, 0, 0] }
+            0x43 => {
+                p.config = a[0] == 1
+                body = [0, 0, 0, 0, 0, 0]
+            }
+            0x44 => {
+                p.analog = a[0] == 1
+                p.locked = a[1] == 3
+                p.mask = 0
+                body = [0, 0, 0, 0, 0, 0]
+            }
+            0x45 => body = [3, 2, if p.analog { 1 } else { 0 }, 2, 1, 0]
+            0x46 => body = if a[0] == 0 { [0, 0, 1, 2, 0, 0x0a] } else { [0, 0, 1, 1, 1, 0x14] }
+            0x47 => body = [0, 0, 2, 0, 1, 0]
+            0x4c => body = [0, 0, 0, if a[0] == 0 { 4 } else { 7 }, 0, 0]
+            0x4d => for i in 0u64..6u64 {
+                body.push(p.motors[i])
+                p.motors[i] = a[i]
+            }
+            0x4f => {
+                p.mask = a[0].to_u32() | (a[1].to_u32() << 8) | (a[2].to_u32() << 16)
+                body = [0, 0, 0, 0, 0, 0x5a]
+            }
+            _ => body = [0, 0, 0, 0, 0, 0]
+        }
+    }
+    let rx: Vec<u8> = [0xff, id, 0x5a]
+    rx.push_bytes(body)
+    while rx.len() < tx.len() { rx.push(0) }
+    rx
+}
+
+/// The last two bytes of most answers: here I am, and the mark that the driver has set.
+fn Card.closing(c: Card, tx: [u8]) -> Vec<u8> {
+    let rx: Vec<u8> = []
+    while rx.len() + 2 < tx.len() { rx.push(0xff) }
+    rx.push(0x2b)
+    rx.push(c.ends_with)
+    rx
+}
+
+@overflow(wrap)
+pub fn Card.talk(mut c: Card, tx: [u8]) -> Vec<u8> needs { std.Unsafe } {
+    let command = if tx.len() > 1 { tx[1] } else { 0 }
+    let size = if tx.len() > 2 { tx[2].to_u32() } else { 0 }
+    let here = c.at + c.page.to_u64() * 528 + c.off.to_u64()
+    match command {
+        0x21 | 0x22 | 0x23 => {
+            c.page = u32_at(tx, 2) % (if c.pages == 0 { 1 } else { c.pages })
+            c.off = 0
+        }
+        0x26 => {
+            let rx: Vec<u8> = [0xff, 0xff, 0x2b, 0, 2, 16, 0]
+            for i in 0u32..4u32 { rx.push((c.pages >> (i * 8)).to_u8()) }
+            let sum: u8 = 0
+            for i in 3u64..11u64 { sum ^= rx[i] }
+            rx.push(sum)
+            rx.push(c.ends_with)
+            return rx
+        }
+        0x27 => {
+            let rx = c.closing(tx)
+            c.ends_with = size.to_u8()
+            return rx
+        }
+        0x28 => return [0xff, 0xff, 0x2b, c.ends_with, 0x55]
+        0x42 => {
+            // Goes on into the next page behind the 528 bytes of this one.
+            for i in 0u32..size { if (c.page * 528 + c.off + i) < c.pages * 528 && 3 + i.to_u64() < tx.len() { poke8(here + i.to_u64(), tx[3 + i.to_u64()]) } }
+            c.off += size
+        }
+        0x43 => {
+            let rx: Vec<u8> = [0xff, 0xff, 0x2b, c.ends_with]
+            let sum: u8 = 0
+            for i in 0u32..size {
+                let x: u8 = if (c.page * 528 + c.off + i) < c.pages * 528 { peek8(here + i.to_u64()) } else { 0xff }
+                rx.push(x)
+                sum ^= x
+            }
+            c.off += size
+            rx.push(sum)
+            rx.push(c.ends_with)
+            return rx
+        }
+        0x82 => {
+            let first = c.page & 0xfffffff0
+            for i in 0u64..16 * 528 { if first.to_u64() * 528 + i < c.pages.to_u64() * 528 { poke8(c.at + first.to_u64() * 528 + i, 0xff) } }
+        }
+        _ => {}
+    }
+    c.closing(tx)
+}
+
+/// Carries out all orders. The time that their bytes take on the wire.
+@overflow(wrap)
+fn Machine.sio2_run(mut m: Machine) -> u64 needs { std.Unsafe } {
+    let from: u64 = 0
+    let time: u64 = 0
+    let connected = false
+    m.iop.sio.out.clear()
+    m.iop.sio.out_at = 0
+    let step = m.iop.sio.step.to_u64()
+    for i in 0u64..16u64 {
+        let o = m.iop.sio.order[i]
+        if o == 0 { break }
+        let size = ((o >> 8) & 0x1ff).to_u64()
+        let answer = ((o >> 18) & 0x1ff).to_u64()
+        let tx: Vec<u8> = []
+        for k in 0u64..size { tx.push(if from + k < m.iop.sio.into.len() { m.iop.sio.into[from + k] } else { 0 }) }
+        from += if step != 0 { step } else { size }
+        let who: u8 = if tx.len() > 0 { tx[0] } else { 0 }
+        let port = (o & 1).to_u64()
+        let rx: Vec<u8> = []
+        if who == 1 && m.iop.sio.pads[port].here {
+            rx = m.iop.sio.pads[port].talk(tx)
+            connected = true
+        } else if who == 0x81 && m.iop.sio.cards[port].at != 0 {
+            rx = m.iop.sio.cards[port].talk(tx)
+            connected = true
+        }
+        let start = m.iop.sio.out.len()
+        for k in 0u64..answer { m.iop.sio.out.push(if k < rx.len() { rx[k] } else if rx.is_empty() { 0xff } else { 0 }) }
+        if step != 0 { while m.iop.sio.out.len() < start + step { m.iop.sio.out.push(0) } }
+        // 250 kHz for controllers, and far faster for cards.
+        time += size * (if who == 0x81 { 74 } else { 1180 })
+    }
+    m.iop.sio.state1 = if connected { 0x1100 } else { 0x1d100 }
+    m.iop.sio.into.clear()
+    time
+}
+
+fn Machine.sio2_read(mut m: Machine, r: u32) -> u32 {
+    match r {
+        0x264 => {
+            let at = m.iop.sio.out_at
+            m.iop.sio.out_at = at + 1
+            if at < m.iop.sio.out.len() { m.iop.sio.out[at].to_u32() } else { 0 }
+        }
+        0x268 => m.iop.sio.ctrl
+        0x26c => m.iop.sio.state1
+        0x270 => 0xf
+        0x274 => 0
+        0x280 => m.iop.sio.istat
+        _ => if r >= 0x200 && r < 0x240 { m.iop.sio.order[((r - 0x200) >> 2).to_u64()] } else if r >= 0x240 && r < 0x260 { m.iop.sio.timing[((r - 0x240) >> 2).to_u64()] } else { 0 }
+    }
+}
+fn Machine.sio2_write(mut m: Machine, r: u32, x: u32) needs { std.Unsafe } {
+    match r {
+        0x260 => m.iop.sio.into.push(x.to_u8())
+        0x268 => {
+            m.iop.sio.ctrl = x & 0xfffffffe
+            if (x & 0xc) != 0 {
+                m.iop.sio.into.clear()
+                m.iop.sio.out.clear()
+                m.iop.sio.step = 0
+                m.iop.sio.out_waits = false
+            }
+            if (x & 1) != 0 {
+                let time = m.sio2_run()
+                m.iop_plan(.Pads, time + 100)
+            }
+        }
+        0x280 => m.iop.sio.istat &= ~x
+        _ => if r >= 0x200 && r < 0x240 { m.iop.sio.order[((r - 0x200) >> 2).to_u64()] = x } else if r >= 0x240 && r < 0x260 { m.iop.sio.timing[((r - 0x240) >> 2).to_u64()] = x }
+    }
+}
+/// Channel 11 brings the orders, channel 12 takes the answers when they are there.
+@overflow(wrap)
+fn Machine.sio2_dma(mut m: Machine, c: u32) needs { std.Unsafe, Host } {
+    let ch = m.iop.ch[(c % 13).to_u64()]
+    if c == 12 {
+        m.iop.sio.out_waits = true
+        return
+    }
+    m.iop.sio.step = (ch.bcr & 0xffff) * 4
+    let size = ch.bytes()
+    for i in 0u32..size { m.iop.sio.into.push(m.iop_byte(ch.madr + i).to_u8()) }
+    m.iop_dma_done(11)
+}
+/// The bytes are through.
+fn Machine.sio2_due(mut m: Machine) needs { std.Unsafe, Host } {
+    if m.iop.sio.out_waits {
+        m.iop.sio.out_waits = false
+        let out = std.mem.take(mut m.iop.sio.out)
+        m.iop_put(m.iop.ch[12].madr, out)
+        m.iop_dma_done(12)
+    }
+    m.iop.sio.istat |= 1
+    m.iop_raise(IRQ_SIO2)
+}
