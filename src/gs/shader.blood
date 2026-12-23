@@ -25,7 +25,7 @@ struct State {
   uint drawn, data, row, rows; // Where the texture's data is, in words, and its size, while it isn't in graphics memory yet.
   uint pal[256];
 };
-struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, scale, pad; };
+struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, scale, skip; };
 
 // One shader can draw every state, and asks for each pixel what to do. For states in use there are
 // pipelines of their own, in which the answers are constants: `key_of` in card.blood packs them.
@@ -251,13 +251,16 @@ vertex V prim_v(uint i [[vertex_id]], device const Prim *prims [[buffer(1)]], co
 }
 // Three, where all are triangles.
 vertex V tri_v(uint i [[vertex_id]], device const Prim *prims [[buffer(1)]], constant Pass &pass [[buffer(3)]]) { return corner(prims[i / 3], i / 3, i % 3, pass); }
-fragment Pixel load_f(V in [[stage_in]], device const uint *memory [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *planes [[buffer(6)]]) {
+// `skip`: 1 the picture is in the tiles already, 2 the depths are.
+fragment Pixel load_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device const uint *memory [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *planes [[buffer(6)]]) {
   uint x = uint(in.at.x), y = uint(in.at.y); Pixel o;
   device const uint *vram = plane(memory, planes, y % SCALE * SCALE + x % SCALE); x /= SCALE; y /= SCALE;
   uint c = get(pass.fb, place(pass.fb, pass.fb_base, pass.bw, x, y, where), vram);
   if (pass.fb.bits == 24) c = vram[place(pass.fb, pass.fb_base, pass.bw, x, y, where)];
   o.color = pass.fb.bits == 16 ? wide(c) : c;
   o.depth = pass.deep ? (pass.zb.units == 20 ? vram[place(pass.zb, pass.z_base, pass.bw, x, y, where)] : get(pass.zb, place(pass.zb, pass.z_base, pass.bw, x, y, where), vram)) : 0;
+  if (pass.skip & 1) o.color = color;
+  if (pass.skip & 2) o.depth = depth;
   return o;
 }
 fragment void store_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device uint *memory [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device uint *planes [[buffer(6)]]) {
@@ -389,9 +392,17 @@ kernel void copy_k(uint i [[thread_position_in_grid]], device uint *vram [[buffe
   put(c.to, place(c.to, c.base, c.bw, (c.x + x) & 2047, (c.y + y) & 2047, where), raw, vram);
 }
 
+// From a surface that the card kept (`Kept` in card.blood) into the planes from number `first` on.
+struct Keep { Place l; uint base, bw, x, y, first, pad[3]; };
+kernel void keep_k(uint3 i [[thread_position_in_grid]], device uint *memory [[buffer(0)]], constant Keep &k [[buffer(1)]], constant uint *where [[buffer(4)]], device uint *planes [[buffer(6)]], texture2d<uint, access::read> kept [[texture(0)]]) {
+  uint n = k.first + i.z, x = k.x + i.x, y = k.y + i.y; device uint *vram = plane(memory, planes, n);
+  uint c = kept.read(uint2(x * SCALE + n % SCALE, y * SCALE + n / SCALE)).x, at = place(k.l, k.base, k.bw, x, y, where);
+  if (k.l.units == 20) vram[at] = c; else ((device ushort *)vram)[at] = ushort(k.pad[0] ? c : narrow(c));
+}
+
 // The picture for the screen (`picture` in show.blood).
 struct Circuit { Place l; uint on, base, bw, from_x, from_y, x, y, w, h, mag_x, mag_y, pad; };
-struct Screen { Circuit c[2]; uint left, top, step, w, h, halved, bare, back, fixed, weight, row, pad; };
+struct Screen { Circuit c[2]; uint left, top, step, w, h, halved, bare, back, fixed, weight, row, kept; };
 static bool lit(constant Circuit &c, uint x, uint y) { return c.on && x >= c.x && y >= c.y && x < c.x + c.w && y < c.y + c.h; }
 // `i` and `j` are parts of a step on the screen, which may be more or less than one pixel in memory.
 static uint shown(constant Circuit &c, constant Screen &s, uint x, uint y, uint i, uint j, device const uint *memory, constant uint *where, device const uint *planes) {
@@ -401,14 +412,31 @@ static uint shown(constant Circuit &c, constant Screen &s, uint x, uint y, uint 
   Place l = c.l; uint raw = get(l, place(l, c.base, c.bw, (c.from_x + column) & 2047, (c.from_y + line) & 2047, where), vram);
   return l.bits == 32 ? raw : l.bits == 24 ? raw | 0x80000000 : wide(raw);
 }
+// Out of a kept surface: that is finer than memory, and nobody has to write it there first.
+static uint shown_kept(constant Circuit &c, constant Screen &s, uint x, uint y, uint i, uint j, texture2d<uint, access::read> kept) {
+  uint across = (x - c.x) * SCALE + i * s.step, down = (y - c.y) * SCALE + j, high = c.mag_y << (s.halved ? 1 : 0);
+  uint raw = kept.read(uint2(c.from_x * SCALE + across / c.mag_x, c.from_y * SCALE + down / high)).x;
+  return c.l.bits == 24 ? raw | 0x80000000 : raw;
+}
+static uint mixed_circuits(constant Screen &s, bool first, uint over, uint under) {
+  if (!first) return under | 0xff000000;
+  uint part = s.fixed ? s.weight : capped((over >> 24) * 2), out = 0;
+  for (uint k = 0; k < 24; k += 8) out |= ((((over >> k) & 255) * part + ((under >> k) & 255) * (255 - part) + 127) / 255) << k;
+  return out | 0xff000000;
+}
 kernel void picture_k(uint n [[thread_position_in_grid]], device const uint *vram [[buffer(0)]], constant Screen &s [[buffer(1)]], device uint *to [[buffer(2)]], constant uint *where [[buffer(4)]], device const uint *planes [[buffer(6)]]) {
   uint h = n % (s.w * SCALE), v = n / (s.w * SCALE), i = h % SCALE, j = v % SCALE, x = s.left + h / SCALE * s.step, y = s.top + v / SCALE;
-  uint under = !s.bare && lit(s.c[1], x, y) ? shown(s.c[1], s, x, y, i, j, vram, where, planes) : s.back, out = under;
-  if (lit(s.c[0], x, y)) {
-    uint over = shown(s.c[0], s, x, y, i, j, vram, where, planes), part = s.fixed ? s.weight : capped((over >> 24) * 2); out = 0;
-    for (uint k = 0; k < 24; k += 8) out |= ((((over >> k) & 255) * part + ((under >> k) & 255) * (255 - part) + 127) / 255) << k;
-  }
-  to[v * s.row + h] = out | 0xff000000;
+  uint under = !s.bare && lit(s.c[1], x, y) ? shown(s.c[1], s, x, y, i, j, vram, where, planes) : s.back; bool first = lit(s.c[0], x, y);
+  to[v * s.row + h] = mixed_circuits(s, first, first ? shown(s.c[0], s, x, y, i, j, vram, where, planes) : 0, under);
+}
+// The same, where one or both circuits show a kept surface (bits 1 and 2 of `kept`).
+kernel void picture_t(uint n [[thread_position_in_grid]], device const uint *vram [[buffer(0)]], constant Screen &s [[buffer(1)]], device uint *to [[buffer(2)]], constant uint *where [[buffer(4)]], device const uint *planes [[buffer(6)]],
+    texture2d<uint, access::read> one [[texture(0)]], texture2d<uint, access::read> two [[texture(1)]]) {
+  uint h = n % (s.w * SCALE), v = n / (s.w * SCALE), i = h % SCALE, j = v % SCALE, x = s.left + h / SCALE * s.step, y = s.top + v / SCALE;
+  uint under = s.back, over = 0; bool first = lit(s.c[0], x, y);
+  if (!s.bare && lit(s.c[1], x, y)) under = (s.kept & 2) ? shown_kept(s.c[1], s, x, y, i, j, two) : shown(s.c[1], s, x, y, i, j, vram, where, planes);
+  if (first) over = (s.kept & 1) ? shown_kept(s.c[0], s, x, y, i, j, one) : shown(s.c[0], s, x, y, i, j, vram, where, planes);
+  to[v * s.row + h] = mixed_circuits(s, first, over, under);
 }
 
 // Copies blocks of the console's memory into the other planes, those that have a bit in `which`.
