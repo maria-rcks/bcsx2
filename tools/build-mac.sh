@@ -7,17 +7,22 @@
 #   on the Mac: DIR/run.sh          builds if needed, then measures and compares for at most 40 s, at low
 #                                   priority and without taking the keyboard. The last line is the result
 # The Mac needs Apple's command line tools. Nothing is installed.
+# Only source that tests/before-push.sh has passed goes into a package. UNTESTED=1 makes one all the same,
+# for trying something, and its result says so.
 set -eu
 out=$(realpath -m "$1"); shift
 games=()
 while [ "${1:-}" = --game ]; do games+=("$2" "$(realpath "$3")"); shift 3; done
 files=(); for f in "$@"; do files+=("$(realpath "$f")"); done
 cd "$(dirname "$0")/.."
+now=$(tests/before-push.sh source); passed=$(sed -n 's/^source //p' out/before-push 2>/dev/null || true)
+if [ "$now" != "$passed" ] && [ -z "${UNTESTED:-}" ]; then echo "tests/before-push.sh hasn't passed for this source ($now, but ${passed:-nothing} has)" >&2; exit 1; fi
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 blood --db "${MAC_STORE:-/tmp/bcsx2-mac-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null
 tools/mac-objects.sh "$w/ir" "$out/parts"
 cp src/app/mac.m LICENSE THIRD-PARTY.md "$out/"
+if [ "$now" = "$passed" ]; then cp out/before-push "$out/tested"; else echo "source $now, NOT TESTED" > "$out/tested"; fi
 for x in "${files[@]}"; do cp "$x" "$out/programs/$(basename "$(dirname "$x")")-$(basename "$x")"; done
 mkdir "$out/games"
 for ((i = 0; i < ${#games[@]}; i += 2)); do cp "${games[i + 1]}" "$out/games/${games[i]}.iso"; done
@@ -90,6 +95,7 @@ for p in programs/*.elf; do
   r=$(nice -n 10 ./bcsx2 --seconds 1 --within 200 --compare "$p" 2>&1 >/dev/null | tail -n 1)
   case $r in same*) same=$((same + 1)) ;; *) echo "FAIL $p: ${r:-no answer}"; bad=$((bad + 1)) ;; esac
 done
+echo "tested before: $(paste -sd" " tested)"
 echo "RESULT: $same programs do the same in translated code, $bad do not, $left not tried for lack of time ($SECONDS s)"
 [ $bad = 0 ]
 END

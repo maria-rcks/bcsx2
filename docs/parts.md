@@ -44,7 +44,7 @@ All parts share the namespace `bcsx2`, so two parts can't both call a type `Bloc
 `src/jit/` translates the EE's code, and the interpreter stays the reference. This follows for every part:
 
 - **Whoever changes what an EE instruction does,** also in `src/ee/float.blood`, changes `src/jit/` too. `tests/compare.sh` finds the difference: it runs programs both ways in step and compares every register.
-- **Whoever changes generated code or the assembler tests both processors before the change goes to `main`:** `tests/compare.sh` with the build of `tools/build-arm64.sh`, and `tests/vu/run.sh arm64`. x86-64 alone doesn't count.
+- **`tests/before-push.sh` has to pass before anything goes to `main`,** on x86-64 and arm64. x86-64 alone once let wrong divisions through. It notes for which source it passed, and `tools/build-mac.sh` makes no package from another.
 - **A run has to be repeatable.** The comparison runs the console twice and expects the same. So nothing may depend on the host's time, on addresses of the host, or on which thread was faster.
 - **The vector units' code** lives in the same memory. `Code.visit_state` enters it with any state's address in the register where `Cpu` is otherwise, `write_code` and `connect` place and join it, and `m.jit.resets` changes when all of it was dropped.
 - **Vector operations** for both processors are in `src/jit/vector.blood`. Registers 0 to 5 are free for the length of one instruction.
@@ -57,6 +57,7 @@ Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 | Command | What it does |
 |---|---|
 | `blood build -o BCSX2` | builds for this machine. For measuring, `blood build --lto full -o BCSX2`: without it, functions of other files and even single memory accesses aren't inlined. The window's picture takes three times as long then |
+| `tests/before-push.sh` | all of the next four, for x86-64 and arm64, in about four minutes |
 | `tests/hardware.sh BCSX2 [PATTERN]` | runs ps2autotests and compares every line with what a real console printed. 76 of 78 programs match. The others are `cpu/ee_fpu/branchdelay` and `vu/lower/efu` |
 | `tests/compare.sh BCSX2 FILE.elf...` | translated code against the interpreter. All 72 programs tried agree. It can't see a mistake that both make, such as a wrong event, so run the hardware tests too |
 | `BCSX2 --compare --single FILE.elf` | names the block that is wrong |
