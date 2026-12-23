@@ -318,6 +318,7 @@ pub fn GsPort.hand_out(mut g: GsPort) needs { std.Unsafe, Host } {
 /// Waits until everything is drawn.
 @overflow(wrap)
 pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
+    g.send_words()
     if g.team == 0 { return }
     if g.slowest != g.sent {
         g.hand_out()

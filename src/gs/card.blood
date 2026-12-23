@@ -1070,6 +1070,7 @@ fn Screen.fits_page(s: Screen, scale: u32) -> bool { row_of(s.w * scale).to_u64(
 /// Asks the card for picture `s` in page `page`, and lets the window show it if `now`.
 @overflow(wrap)
 fn GsPort.order_picture(mut g: GsPort, s: Screen, page: u32, now: bool) needs { std.Unsafe, Host } {
+    g.send_words()
     g.spread()
     g.room()
     let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER

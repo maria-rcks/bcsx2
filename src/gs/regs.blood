@@ -17,6 +17,7 @@ namespace bcsx2
 
 @overflow(wrap)
 pub fn GsPort.write(mut g: GsPort, reg: u32, x: u64) needs { std.Unsafe, Host } {
+    if g.words > 0 && reg != 0x54 { g.send_words() }
     match reg {
         0x00 => {
             g.queued = 0
@@ -56,7 +57,7 @@ pub fn GsPort.write(mut g: GsPort, reg: u32, x: u64) needs { std.Unsafe, Host } 
             g.r[0x53] = x
             g.start_transfer()
         }
-        0x54 => g.upload_word(x)
+        0x54 => g.keep_word(x)
         0x60 => g.say_later(1, x)
         0x61 => g.say_later(0, 0)
         0x62 => g.say_later(2, x)
