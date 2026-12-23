@@ -8,7 +8,8 @@ const PLAY_HELP: str = """
       --simple     draw each pixel by itself, which is slow and what every faster way is compared with
       --card       let the graphics card draw
       --passes     with --card: print how long the card took for its passes
-      --try N      with --card: leave some of its faster ways out (`card_try` in card.blood)
+      --names      with --card: print the names of the pipelines that the tape wants
+      --cache DIR  with --card: keep pipelines in DIR
       --hands N    let N more cores draw, 0 for none
       --times N    draw the whole tape N times and print the fastest
     """
@@ -21,14 +22,15 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
     let simple = false
     let card = false
     let notes = false
-    let tries: u32 = 0
+    let names = false
+    let cache = ""
     let asked: u32 = USUAL_HANDS
     let path = ""
     let i: u64 = 1
     while i < args.len() {
         let more = i + 1 < args.len()
-        if args[i] == "--sums" { sums = true } else if args[i] == "--simple" { simple = true } else if args[i] == "--card" { card = true } else if args[i] == "--passes" { notes = true } else if args[i] == "--try" && more {
-            tries = (std.num.parse_u64(args[i + 1]) ?? 0).to_u32()
+        if args[i] == "--sums" { sums = true } else if args[i] == "--simple" { simple = true } else if args[i] == "--card" { card = true } else if args[i] == "--passes" { notes = true } else if args[i] == "--names" { names = true } else if args[i] == "--cache" && more {
+            cache = args[i + 1].clone()
             i += 1
         } else if args[i] == "--png" && more {
             png = args[i + 1].clone()
@@ -49,6 +51,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
         std.sys.Stdio.eprintln(PLAY_HELP)
         return 2
     }
+    if !cache.is_empty() { std.sys.Fs.make_dir_all(cache) ?? () }
     let file: Vec<u8> = std.sys.Fs.read(path) ?? []
     let quiet: i32 = if std.os.target() is .MacOs { 0x1002 } else { 0x22 }
     let size = file.len() + 0x610000
@@ -62,7 +65,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
     let hands = if simple || card { 0 } else { hands_here(asked) }
     let team = if hands == 0 && !card { 0 } else { team_open() }
     let memory = if card { card_memory() } else { 0 }
-    if memory != 0 { card_try(memory, tries, notes) }
+    if memory != 0 && notes { card_note(memory) }
     scope {
         // Those beyond `hands` go home at once.
         let a = fork { team_work(team, at, 0, hands) }
@@ -71,11 +74,13 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, Metal, Window, std.task
         let d = fork { team_work(team, at, 3, hands) }
         let e = fork { team_work(team, at, 4, hands) }
         let f = fork { team_work(team, at, 5, hands) }
-        let g = fork { card_work(if memory == 0 { 0 } else { team }, at, memory) }
+        let g = fork { card_work(if memory == 0 { 0 } else { team }, at, memory, cache) }
         let out: u8 = 1
         if card && (memory == 0 || !card_there(team)) { std.sys.Stdio.eprintln("bcsx2: there is no graphics card that can draw this. ${reason(memory)}") } else {
             out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands, memory)
             if notes && memory != 0 { std.sys.Stdio.eprintln(card_notes(memory)) }
+            if memory != 0 { std.sys.Stdio.eprintln(card_built(memory)) }
+            if names && memory != 0 { std.sys.Stdio.write_out(card_names(memory)) ?? () }
         }
         team_close(team)
         a.join_ok()
@@ -103,7 +108,7 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
         }
         let spent: u64 = 0
         let fields: u64 = 0
-        let before: [u64; 8] = if g.card { g.card_did() } else { [0; 8] }
+        let before: [u64; 5] = if g.card { g.card_did() } else { [0; 5] }
         if g.card { card_forget(memory) }
         let on = true
         while on {
@@ -144,6 +149,6 @@ fn reason(memory: u64) -> str needs { std.Unsafe } {
 }
 
 /// What the card did in this round.
-fn card_line(a: [u64; 8], b: [u64; 8]) -> str {
-    "the card: ${b[0] - a[0]} passes and ${b[2] - a[2]} uploads in ${b[1] - a[1]} command buffers, busy ${(b[3] - a[3]) / 1000} us, its worker ${(b[4] - a[4]) / 1000} us, ${b[5]} pipelines in ${b[6] / 1000} us, ${b[7]} failed"
+fn card_line(a: [u64; 5], b: [u64; 5]) -> str {
+    "the card: ${b[0] - a[0]} passes and ${b[2] - a[2]} uploads in ${b[1] - a[1]} command buffers, busy ${(b[3] - a[3]) / 1000} us, its worker ${(b[4] - a[4]) / 1000} us"
 }

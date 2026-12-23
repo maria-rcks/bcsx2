@@ -59,6 +59,18 @@ pub shareable extern service Metal {
     @objc_class("MTLFunctionConstantValues") fn constants_class() -> Obj
     @objc("setConstantValue:type:atIndex:") fn constant(values: Obj, at: u64, kind: u64, i: u64)
     @objc("newFunctionWithName:constantValues:error:") fn function_for(library: Obj, name: Obj, values: Obj, mut error: u64) -> Option<Obj>
+    // What the compiler made, kept in a file.
+    @objc_class("MTLBinaryArchiveDescriptor") fn archive_class() -> Obj
+    @objc_class("NSURL") fn url_class() -> Obj
+    @objc_class("NSArray") fn list_class() -> Obj
+    @objc("fileURLWithPath:") fn url(cls: Obj, path: Obj) -> Obj
+    @objc("arrayWithObject:") fn list(cls: Obj, one: Obj) -> Obj
+    @objc("setUrl:") fn set_url(d: Obj, url: Obj)
+    @objc("newBinaryArchiveWithDescriptor:error:") fn archive(device: Obj, d: Obj, mut error: u64) -> Option<Obj>
+    @objc("setBinaryArchives:") fn set_archives(p: Obj, list: Obj)
+    @objc("addRenderPipelineFunctionsWithDescriptor:error:") fn add(archive: Obj, p: Obj, mut error: u64) -> bool
+    @objc("serializeToURL:error:") fn serialize(archive: Obj, url: Obj, mut error: u64) -> bool
+    @objc("newRenderPipelineStateWithDescriptor:options:reflection:error:") fn pipeline_how(device: Obj, p: Obj, options: u64, reflection: u64, mut error: u64) -> Option<Obj>
     // The card's own time for each pass.
     @objc_class("MTLCounterSampleBufferDescriptor") fn samples_class() -> Obj
     @objc_class("MTLComputePassDescriptor") fn compute_class() -> Obj
@@ -93,11 +105,9 @@ pub shareable extern service Metal {
 const R32_UINT: u64 = 53
 const NOTHING: Obj = Obj { raw: 0 }
 
-/// How often, and the card's own time in nanoseconds. Then the pipelines made for states, and the time that took.
-@derive(Copy) pub struct CardCount { pub passes: u64 = 0, pub commits: u64 = 0, pub uploads: u64 = 0, pub ns: u64 = 0, pub pipelines: u64 = 0, pub building: u64 = 0, pub failed: u64 = 0 }
+/// How often, and the card's own time in nanoseconds.
+@derive(Copy) pub struct CardCount { pub passes: u64 = 0, pub commits: u64 = 0, pub uploads: u64 = 0, pub ns: u64 = 0 }
 
-/// The pipeline for a kind of primitives with a state's key.
-@derive(Copy) struct Made { key: u64, kind: u32, pipeline: Obj }
 
 pub struct Gpu {
     pub there: bool = false
@@ -112,7 +122,9 @@ pub struct Gpu {
     screen: Obj = NOTHING
     fill: Obj = NOTHING
     library: Obj = NOTHING
-    made: Vec<Made> = []
+    /// The pipelines that can draw anything, and triangles in any state.
+    any: Obj = NOTHING
+    any_triangles: Obj = NOTHING
     /// Where the card notes its time, and both clocks at the beginning.
     samples: Obj = NOTHING
     cpu: u64 = 0
@@ -136,16 +148,23 @@ fn pipeline(device: Obj, library: Obj, vertex: std.ffi.CStr, fragment: std.ffi.C
     if std.os.target() is .MacOs {
         let .Some(v) = Metal.function(library, Metal.string(Metal.string_class(), vertex)) else { return .None }
         let .Some(f) = Metal.function(library, Metal.string(Metal.string_class(), fragment)) else { return .None }
-        return pipeline_of(device, v, f, memory)
+        return pipeline_from(device, recipe_of(v, f), memory)
     }
     .None
 }
-fn pipeline_of(device: Obj, v: Obj, f: Obj, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
+fn recipe_of(v: Obj, f: Obj) -> Obj needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         let recipe = Metal.new(Metal.pipeline_class())
         Metal.set_vertex(recipe, v)
         Metal.set_fragment(recipe, f)
         for i in 0u64..2u64 { Metal.set_format(Metal.at(Metal.attachments(recipe), i), R32_UINT) }
+        return recipe
+    }
+    NOTHING
+}
+fn pipeline_from(device: Obj, recipe: Obj, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        if recipe.raw == 0 { return .None }
         let error: u64 = 0
         let made = Metal.pipeline(device, recipe, mut error)
         if made is .None { say(memory, error) }
@@ -154,35 +173,88 @@ fn pipeline_of(device: Obj, v: Obj, f: Obj, memory: u64) -> Option<Obj> needs { 
     .None
 }
 
-/// The pipeline for primitives of `kind` (0 any, 2 triangles) with `key`. The first time, it has to be built.
-fn Gpu.made_for(mut c: Gpu, memory: u64, key: u64, kind: u32) -> Obj needs { std.Unsafe, Metal } {
-    for m in c.made { if m.key == key && m.kind == kind { return m.pipeline } }
+/// Builds pipelines, in a thread of its own. Metal's device and library may be used by many.
+@derive(Copy) pub struct Builder { device: Obj, library: Obj, archive: Obj }
+fn Gpu.builder(c: Gpu) -> Builder { Builder { device: c.device, library: c.library, archive: NOTHING } }
+
+/// Begins with the archive at `path`, or with a new one if there is none or the path is empty.
+fn Builder.open(mut b: Builder, path: str) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
-        let start = std.perf.now_ns()
-        let values = Metal.new(Metal.constants_class())
-        poke64(memory + WORDS_AT, key)
-        poke32(memory + WORDS_AT + 8, peek32(memory + TRIES_AT))
-        for i in 0u64..3u64 { Metal.constant(values, memory + WORDS_AT + i * 4, 33, i) }
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        if b.archive.raw != 0 { Metal.drop(b.archive) }
+        b.archive = NOTHING
+        let recipe = Metal.new(Metal.archive_class())
         let error: u64 = 0
-        let f = Metal.function_for(c.library, Metal.string(Metal.string_class(), c"prim_f"), values, mut error)
-        Metal.drop(values)
-        let v = Metal.function(c.library, Metal.string(Metal.string_class(), if kind == 2 { c"tri_v" } else { c"prim_v" }))
-        if f is .None { say(memory, error) }
-        if f is .Some(f) && v is .Some(v) {
-            if pipeline_of(c.device, v, f, memory) is .Some(made) {
-                c.made.push(Made { key, kind, pipeline: made })
-                c.count.pipelines += 1
-                c.count.building += std.perf.now_ns() - start
-                return made
+        if !path.is_empty() {
+            if file_url(path) is .Some(url) {
+                Metal.set_url(recipe, url)
+                if Metal.archive(b.device, recipe, mut error) is .Some(a) { b.archive = a }
             }
         }
-        // Whatever is wrong with this one, the one for everything draws the same.
-        if key != 0 {
-            let other = c.made_for(memory, 0, kind)
-            c.count.failed += 1
-            c.made.push(Made { key, kind, pipeline: other })
-            return other
+        if b.archive.raw == 0 {
+            Metal.drop(recipe)
+            recipe = Metal.new(Metal.archive_class())
+            if Metal.archive(b.device, recipe, mut error) is .Some(a) { b.archive = a }
         }
+        Metal.drop(recipe)
+    }
+}
+fn file_url(path: str) -> Option<Obj> needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            let text = try { std.ffi.CStr.from_str(path)? } catch { _ => return .None }
+            return .Some(Metal.url(Metal.url_class(), Metal.string(Metal.string_class(), text)))
+        }
+    }
+    .None
+}
+/// The pipeline for primitives of `kind` (0 any, 2 triangles) with `key`, or 0, and whether the archive had it.
+fn Builder.build(b: Builder, memory: u64, key: u64, kind: u32) -> (u64, bool) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        let recipe = recipe_for(b.library, memory + B_WORDS, key, kind)
+        if recipe.raw == 0 { return (0, false) }
+        defer Metal.drop(recipe)
+        let error: u64 = 0
+        if b.archive.raw != 0 {
+            Metal.set_archives(recipe, Metal.list(Metal.list_class(), b.archive))
+            // 4: only from the archive.
+            if Metal.pipeline_how(b.device, recipe, 4, 0, mut error) is .Some(p) { return (p.raw, true) }
+            let _ = Metal.add(b.archive, recipe, mut error)
+        }
+        if Metal.pipeline(b.device, recipe, mut error) is .Some(p) { return (p.raw, false) }
+    }
+    (0, false)
+}
+/// Writes the archive to `path`. False when that didn't work.
+fn Builder.save(b: Builder, path: str) -> bool needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        if b.archive.raw == 0 { return false }
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        let error: u64 = 0
+        if file_url(path) is .Some(url) { return Metal.serialize(b.archive, url, mut error) }
+    }
+    false
+}
+/// What Metal needs to know about the pipeline for `kind` and `key`. `words` is memory for three numbers.
+fn recipe_for(library: Obj, words: u64, key: u64, kind: u32) -> Obj needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let values = Metal.new(Metal.constants_class())
+        poke64(words, key)
+        for i in 0u64..2u64 { Metal.constant(values, words + i * 4, 33, i) }
+        let error: u64 = 0
+        let f = Metal.function_for(library, Metal.string(Metal.string_class(), c"prim_f"), values, mut error)
+        Metal.drop(values)
+        let v = Metal.function(library, Metal.string(Metal.string_class(), if kind == 2 { c"tri_v" } else { c"prim_v" }))
+        let made = NOTHING
+        if f is .Some(f) && v is .Some(v) { made = recipe_of(v, f) }
+        // The recipe holds on to them.
+        if f is .Some(f) { Metal.drop(f) }
+        if v is .Some(v) { Metal.drop(v) }
+        return made
     }
     NOTHING
 }
@@ -246,9 +318,12 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
         c.device = device
         c.library = library
         // Without the pipelines that can draw anything, there is no card.
-        for kind in [0u32, 2u32] { if c.made_for(memory, 0, kind).raw == 0 { return c } }
+        let .Some(any) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, 0, 0), memory) else { return c }
+        let .Some(any_triangles) = pipeline_from(device, recipe_for(library, memory + WORDS_AT, 0, 2), memory) else { return c }
+        c.any = any
+        c.any_triangles = any_triangles
         c.queue = Metal.queue(device)
-        if peek32(memory + TRIES_AT + 4) != 0 { c.watch() }
+        if peek32(memory + NOTING_AT) != 0 { c.watch() }
         c.vram = shared
         c.memory = numbers
         c.memory_at = memory
@@ -316,7 +391,7 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         }
         let first: u64 = 0
         for r in runs {
-            Metal.use_pipeline(e, if r.kind == 1 { c.flat } else { c.made_for(memory, r.key, r.kind) })
+            Metal.use_pipeline(e, if r.kind == 1 { c.flat } else if r.pipeline != 0 { Obj { raw: r.pipeline } } else if r.kind == 2 { c.any_triangles } else { c.any })
             // Each run counts its primitives from 0.
             if first > 0 {
                 Metal.vertex_buffer(e, c.memory, prims + first * PRIM, 1)

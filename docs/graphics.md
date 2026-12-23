@@ -83,6 +83,9 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 - The card reads and writes the graphics memory where it is. A pass loads the part of the picture that it touches into the card's tiles, draws, and stores it.
 - What a later rectangle covers completely isn't drawn, and then nothing has to be loaded either.
 - Uploads are a compute step between passes. The finished picture is another one: it goes into memory that the window shows, without a copy and without the main thread waiting.
+- One shader can draw every state. For each state in use there is also a pipeline in which the state's answers are constants, and which is three to four times as fast. `key_of` in `card.blood` names it and `ASK` in `shader.blood` reads the name: whoever changes one has to change the other. A thread of its own builds them (`pipelines.blood`), and the general shader draws until one is ready. Both have to give the same bits.
+- The names of the pipelines and what Metal made of them stay in a folder for the next run: `~/Library/Caches/bcsx2` in a window, otherwise only where `--cache` says. Anything in it can be deleted at any time. Files of another shader aren't used.
+- `bcsx2 play --card --passes TAPE` shows the card's own time for each pass, and `--names` the pipelines that a tape wants.
 - Only primitives that read what they write are left to the processor, which waits for the card first.
 
 The shader is plain enough to be compiled as C++ on Linux with a small stand-in for Metal's header. That is how every change is tested before it runs on a Mac.

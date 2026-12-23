@@ -1,0 +1,188 @@
+/// The card's pipelines. One shader can draw every state, but a pipeline of its own draws a state three
+/// to four times as fast (docs/climb.md). Building one takes 20 milliseconds, which would be a
+/// hitch in a game. So a thread of its own builds them, and until a pipeline is ready the general one draws the same.
+///
+/// It builds what is wanted first, then what earlier runs wanted, then what is common. The names
+/// of those from earlier runs and what the card's compiler made of them stay in a folder, if there is one.
+namespace bcsx2
+
+/// The table of all pipelines, in the card's memory: some numbers, a lock and a bell, then the entries.
+const BUILDS_AT: u64 = WHERE_AT + 0x10000
+const B_COUNT: u64 = BUILDS_AT
+const B_CLOSED: u64 = BUILDS_AT + 4
+const B_ASLEEP: u64 = BUILDS_AT + 8
+/// How many were built, failed, came out of the folder; how often it was written, and how many
+/// runs of primitives had to do without their pipeline. Then nanoseconds spent building.
+const B_BUILT: u64 = BUILDS_AT + 16
+const B_FAILED: u64 = BUILDS_AT + 20
+const B_FOUND: u64 = BUILDS_AT + 24
+const B_SAVED: u64 = BUILDS_AT + 28
+const B_WITHOUT: u64 = BUILDS_AT + 32
+const B_NS: u64 = BUILDS_AT + 40
+const B_LOCK: u64 = BUILDS_AT + 64
+const B_BELL: u64 = BUILDS_AT + 128
+const B_WORDS: u64 = BUILDS_AT + 192
+/// An entry: its name, why it is there (1 wanted, 2 from an earlier run), its state (0 not built yet,
+/// 1 ready, 2 can't be built), and the pipeline.
+const BUILD_AT: u64 = BUILDS_AT + 256
+const BUILD: u64 = 32
+const BUILDS: u32 = 2000
+/// Where each name's entry is: its number and one, by the name's hash. Only the card's worker uses it.
+const FIND_AT: u64 = BUILDS_AT + 0x10000
+const FIND: u64 = 4096
+/// How many names a folder keeps.
+const NAMES_KEPT: u64 = 1024
+const KEPT_MAGIC: u32 = 0x31504742
+
+/// A pipeline's name: the state's key, and whether it draws only triangles.
+@inline fn name_of(key: u64, kind: u32) -> u64 { if kind == 2 { key | (1u64 << 63) } else { key } }
+
+/// The entry of `name`, which is made if there is none. 0 when the table is full.
+@overflow(wrap)
+fn build_entry(memory: u64, name: u64, why: u32) -> u64 needs { std.Unsafe, Host } {
+    let slot = (name * 0x9e3779b97f4a7c15) >> 52
+    while true {
+        let k = peek32(memory + FIND_AT + slot * 4)
+        if k == 0 { break }
+        let at = memory + BUILD_AT + (k - 1).to_u64() * BUILD
+        if peek64(at) == name {
+            if (peek32(at + 8) & why) != why { poke32(at + 8, peek32(at + 8) | why) }
+            return at
+        }
+        slot = (slot + 1) & (FIND - 1)
+    }
+    let n = peek32(memory + B_COUNT)
+    if n == BUILDS { return 0 }
+    let at = memory + BUILD_AT + n.to_u64() * BUILD
+    poke64(at, name)
+    poke32(at + 8, why)
+    poke32(memory + FIND_AT + slot * 4, n + 1)
+    show(memory + B_COUNT, n + 1)
+    builder_wake(memory)
+    at
+}
+/// The pipeline for primitives of `kind` with `key`, or 0 as long as the general one has to draw them.
+fn pipeline_now(memory: u64, key: u64, kind: u32) -> u64 needs { std.Unsafe, Host } {
+    if key == 0 { return 0 }
+    let at = build_entry(memory, name_of(key, kind), 1)
+    if at != 0 && seen(at + 12) == 1 { return peek64(at + 16) }
+    poke32(memory + B_WITHOUT, peek32(memory + B_WITHOUT) + 1)
+    0
+}
+
+/// Prepares the table, and asks for what earlier runs in `folder` wanted and for what is common.
+/// Says whether the folder's files belong to this shader.
+fn builds_begin(memory: u64, folder: str) -> bool needs { std.Unsafe, Host, std.sys.Fs } {
+    let _ = Host.lock_init(memory + B_LOCK, 0)
+    let _ = Host.bell_init(memory + B_BELL, 0)
+    let known = false
+    if !folder.is_empty() {
+        let data: Vec<u8> = std.sys.Fs.read("$folder/pipelines.names") ?? []
+        let n = data.len() / 8
+        if n >= 2 && n <= NAMES_KEPT + 2 && data.len() % 8 == 0 && word_of(data, 0) == KEPT_MAGIC && word_of(data, 4) == std.hash.crc32(std.bytes.of_str(SHADER)) && word_of(data, 8) == std.hash.crc32(data[16..data.len()]) {
+            known = true
+            for k in 2..n { let _ = build_entry(memory, word_of(data, k * 8).to_u64() | (word_of(data, k * 8 + 4).to_u64() << 32), 2) }
+        }
+    }
+    for name in COMMON { let _ = build_entry(memory, name, 0) }
+    known
+}
+fn word_of(data: [u8], at: u64) -> u32 { data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24) }
+
+fn builder_wake(memory: u64) needs { std.Unsafe, Host } {
+    std.sync.fence(.SeqCst)
+    if peek32(memory + B_ASLEEP) == 0 { return }
+    let _ = Host.lock(memory + B_LOCK)
+    let _ = Host.ring(memory + B_BELL)
+    let _ = Host.unlock(memory + B_LOCK)
+}
+/// Sends the builder home. It finishes the pipeline that it is at.
+fn builds_end(memory: u64) needs { std.Unsafe, Host } {
+    show(memory + B_CLOSED, 1)
+    builder_wake(memory)
+}
+
+/// The builder. `known` says that `folder` has files for this shader.
+@overflow(wrap)
+fn build_work(memory: u64, builder: Builder, folder: str, known: bool) needs { std.Unsafe, Host, Metal, std.sys.Fs } {
+    let b = builder
+    if !folder.is_empty() { b.open(if known { "$folder/pipelines.metal" } else { "" }) }
+    let first: u32 = 0
+    let new_ones: u32 = 0
+    while seen(memory + B_CLOSED) == 0 {
+        let n = seen(memory + B_COUNT)
+        while first < n && peek32(memory + BUILD_AT + first.to_u64() * BUILD + 12) != 0 { first += 1 }
+        if first == n {
+            // Nothing to do: time to write down what is new.
+            if new_ones > 0 && !folder.is_empty() { builds_save(memory, b, folder, n) }
+            new_ones = 0
+            let _ = Host.lock(memory + B_LOCK)
+            poke32(memory + B_ASLEEP, 1)
+            std.sync.fence(.SeqCst)
+            while peek32(memory + B_COUNT) == n && peek32(memory + B_CLOSED) == 0 { let _ = Host.wait(memory + B_BELL, memory + B_LOCK) }
+            poke32(memory + B_ASLEEP, 0)
+            let _ = Host.unlock(memory + B_LOCK)
+            continue
+        }
+        // What is being drawn comes first.
+        let k = first
+        for i in first..n {
+            let at = memory + BUILD_AT + i.to_u64() * BUILD
+            if peek32(at + 12) == 0 && (peek32(at + 8) & 1) != 0 {
+                k = i
+                break
+            }
+        }
+        let at = memory + BUILD_AT + k.to_u64() * BUILD
+        let start = std.perf.now_ns()
+        let name = peek64(at)
+        let (made, found) = b.build(memory, name & ~(1u64 << 63), if (name >> 63) != 0 { 2 } else { 0 })
+        // The system or the card may be another than the one that the files were made on.
+        if k == 0 && known && !found && !folder.is_empty() { b.open("") }
+        poke64(at + 16, made)
+        show(at + 12, if made != 0 { 1 } else { 2 })
+        poke64(memory + B_NS, peek64(memory + B_NS) + std.perf.now_ns() - start)
+        let counted = if made == 0 { B_FAILED } else if found { B_FOUND } else { B_BUILT }
+        poke32(memory + counted, peek32(memory + counted) + 1)
+        if !found { new_ones += 1 }
+    }
+    if new_ones > 0 && !folder.is_empty() { builds_save(memory, b, folder, seen(memory + B_COUNT)) }
+}
+
+/// Writes the names that were wanted, now or in earlier runs, and the archive. Each file is complete
+/// before it gets its name, so that another run never finds half of one.
+@overflow(wrap)
+fn builds_save(memory: u64, b: Builder, folder: str, n: u32) needs { std.Unsafe, Metal, std.sys.Fs } {
+    let names: Vec<u64> = []
+    // Those of this run last, as the first ones go when there are too many.
+    for now in [false, true] {
+        for k in 0u32..n {
+            let at = memory + BUILD_AT + k.to_u64() * BUILD
+            let why = peek32(at + 8)
+            if why != 0 && ((why & 1) != 0) == now { names.push(peek64(at)) }
+        }
+    }
+    let from = if names.len() > NAMES_KEPT { names.len() - NAMES_KEPT } else { 0 }
+    let body: Vec<u8> = []
+    for k in from..names.len() { for i in 0u64..8u64 { body.push((names[k] >> (i * 8)).to_u8()) } }
+    let data: Vec<u8> = []
+    for x in [KEPT_MAGIC, std.hash.crc32(std.bytes.of_str(SHADER)), std.hash.crc32(body), 0] { for i in 0u32..4u32 { data.push((x >> (i * 8)).to_u8()) } }
+    for x in body { data.push(x) }
+    // The archive first: names without it only cost time.
+    if !b.save("$folder/pipelines.metal.new") { return }
+    std.sys.Fs.rename("$folder/pipelines.metal.new", "$folder/pipelines.metal") catch { _ => return }
+    std.sys.Fs.write("$folder/pipelines.names.new", data) catch { _ => return }
+    std.sys.Fs.rename("$folder/pipelines.names.new", "$folder/pipelines.names") catch { _ => return }
+    poke32(memory + B_SAVED, peek32(memory + B_SAVED) + 1)
+}
+
+/// States that free programs use, as `play --names` prints them. They are built when nothing else is
+/// wanted, so that a first run has them early.
+const COMMON: [u64; 33] = [
+    0x17a1, 0x80005bd4144801cb, 0x80005980000801c3, 0x80005320144017cb, 0x80005120000201d3, 0x80005100000017c3,
+    0x80005100000001c3, 0x8000010a000a0133, 0x8000000014480149, 0x80000000144017c9, 0x80000000101201c9, 0x80000000101201a9,
+    0x80000000000801c1, 0x20d80944017cb, 0x20b80944017cb, 0x20b80144017db, 0x20980944017c3, 0x209809440174b,
+    0x59de1440173b, 0x5980000806c3, 0x51d4000a0133, 0x5120000a0133, 0x510a00040133, 0x5100000201d3,
+    0x5054000201d3, 0x980944017c3, 0x9809440174b, 0x944017c1, 0x144017c9, 0x101201c9,
+    0x101201a9, 0x4400529, 0x1721
+]

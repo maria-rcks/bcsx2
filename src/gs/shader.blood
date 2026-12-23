@@ -24,14 +24,13 @@ struct State {
   uint data, row, rows; // Where the texture's data is, in words, and its size, while it isn't in graphics memory yet.
   uint pal[256];
 };
-struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, tries, pad; };
+struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, pad[2]; };
 
 // One shader can draw every state, and asks for each pixel what to do. For states in use there are
 // pipelines of their own, in which the answers are constants: `key_of` in card.blood packs them.
 // Without bit 0 of the first word, the state is asked.
 constant uint KEY_A [[function_constant(0)]];
 constant uint KEY_B [[function_constant(1)]];
-constant uint TRIES [[function_constant(2)]];
 #define ASK(word, at, size, other) ((KEY_A & 1) ? (word >> at) & ((1u << size) - 1) : uint(other))
 #define TEXTURED ASK(KEY_A, 1, 1, (d.mode >> 4) & 1)
 #define FOGGED ASK(KEY_A, 2, 1, (d.mode >> 5) & 1)
@@ -214,8 +213,6 @@ static V corner(device const Prim &p, uint n, uint k, constant Pass &pass) {
     // Which pixels count is worked out for each.
     uint c = k > 2 ? k - 2 : k; float rise = float(p.y[1] - p.y[0]) / float(p.x[1] - p.x[0]);
     int lo = p.flags & 8 ? -19 : -3, hi = p.flags & 8 ? 3 : 19, more = 3;
-    if (pass.tries & 2) { lo = -48; hi = 48; more = 32; }
-    if (pass.tries & 8) { lo = hi = 0; }
     int a = c & 1 ? p.x[1] + more : p.x[0] - more, b = p.y[0] + int(floor(float(a - p.x[0]) * rise)) + (c >> 1 ? hi : lo);
     x = p.flags & 4 ? a : b; y = p.flags & 4 ? b : a;
   } else if ((p.flags & 3) == 1) { x = p.x[k]; y = p.y[k]; } else { uint c = k > 2 ? k - 2 : k; x = p.x[c & 1]; y = p.y[c >> 1]; }
@@ -247,10 +244,6 @@ fragment void store_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
   uint z = place(pass.zb, pass.z_base, pass.bw, x, y, where);
   if (pass.zb.units == 20) vram[z] = depth; else halves[z] = ushort(depth);
 }
-static bool too_far(constant State &d, uint z, uint depth) {
-  uint old = depth & d.z_max, test = Z_TEST;
-  return test == 0 || (test == 2 && z < old) || (test == 3 && z <= old);
-}
 fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device const uint *vram [[buffer(0)]],
     device const Prim *prims [[buffer(1)]], constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]], device const uint *sent [[buffer(5)]]) {
   Pixel o; o.color = color; o.depth = depth;
@@ -272,16 +265,18 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
     cover = uint(128 - (p.flags & 8 ? at - j * 128 : j * 128 - at));
     if (cover == 0) return o;
   }
-  bool soft = cover != 0, early = !TEXTURED || (TRIES & 4);
+  bool soft = cover != 0;
   if (x < d.left || x > d.right || y < d.top || y > d.bottom) return o;
   if (SKIP >= 2 && ((y & 1) == 1) == (SKIP == 3)) return o;
   uint z = 0;
   if (Z_TEST != 1 || Z_WRITE) { Plane pz = p.z; z = held(pz, x, y, 0xffffffffL, soft); if (z > d.z_max) z = d.z_max; }
-  // Pixels of primitives over one another wait for each other here. So a texture is read before.
-  if (early && Z_TEST != 1 && too_far(d, z, depth)) return o;
+  if (Z_TEST != 1) {
+    uint old = depth & d.z_max, test = Z_TEST;
+    if (test == 0 || (test == 2 && z < old) || (test == 3 && z <= old)) return o;
+  }
   Plane pr = p.r, pg = p.g, pb = p.b, pa = p.a;
   uint rgba = eight(pr, x, y, soft) | (eight(pg, x, y, soft) << 8) | (eight(pb, x, y, soft) << 16) | (eight(pa, x, y, soft) << 24);
-  if (TEXTURED && !(TRIES & 16)) {
+  if (TEXTURED) {
     float across = float(x) - p.ox, down = float(y) - p.oy; Slope ps = p.s, pt = p.t, pq = p.q;
     float q = of(pq, across, down); int u, v;
     if (BY_UV) { Plane pu = p.u, pv = p.v; u = int(of(pu, x, y) >> 12); v = int(of(pv, x, y) >> 12); }
@@ -305,7 +300,6 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
     if (ALPHA_FAIL != 2) write_z = false; else write_c = false;
     if (ALPHA_FAIL == 3 && bits == 32) keep |= 0xff000000;
   }
-  if (!early && Z_TEST != 1 && too_far(d, z, depth)) return o;
   uint old = bits == 24 ? (color & 0xffffff) | 0x80000000 : color;
   if (THERE != 0 && bits != 24 && (old >> 31) + 1 != THERE) return o;
   if (write_c) {

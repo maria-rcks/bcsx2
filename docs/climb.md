@@ -18,6 +18,7 @@ On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217
 | Uploads over memory in use go onto the ring with their data, and the workers write them together. They meet on the ring, instead of the main thread waiting, when a new picture becomes a texture | SuperTux uploads its whole picture as a texture (`bench/game.sh`): 1 wait of the main thread in 90 seconds instead of 2,119 |
 | Rectangles that take nothing but writing are written block by block | with the row above, the drawing of that game's 90 seconds takes 3.0 s instead of 11.2 with 3 workers |
 | Convert the finished picture line by line, with a way of its own for a single visible circuit | 3.65 to 0.6 ms per picture |
+| Where the scissor ends lower than the picture, claim only the rows that lie apart from the texture and the depths (`settle_fast`) | Freedoom lets the scissor end one row too late and keeps its texture right behind the picture. The main thread waited and drew alone for every picture. A tape of 61 fields: 17 waits to 1, and 215 to 68 ms on one shared virtual core |
 
 On an Apple M2, 3 workers are the best number: a fourth gets a slow core, and everybody waits for it.
 
@@ -36,6 +37,32 @@ On the graphics card, measured on an M2 in ms per tape, best of 5, next to 3 wor
 | SuperTux, 2 s of a level | | 101.9 | 67.3 |
 
 The teapot got slower. That version gives the card its work in many more command buffers, 36 for the tape, which may be why.
+
+Then the dungeon of ps2gl was the row that counted. The next three versions, in the same units:
+
+| Tape | Before | Fewer passes | A pipeline for each state, narrow edges | 3 workers |
+|---|---|---|---|---|
+| dungeon | 472.9 | 704.9 | 101.5 | 311.3 |
+| tricked_out | 24.4 | 29.3 | 11.3 | 38.1 |
+| ps2gl's logo | 14.8 | 15.5 | 7.9 | 26.8 |
+| teapot | 22.9 | 19.8 | 18.4 | 43.2 |
+| textured cube | 16.9 | 11.6 | 5.1 | 19.6 |
+| cube | 18.2 | 13.0 | 12.9 | 17.6 |
+| gsKit basic | 17.9 | 21.5 | 7.0 | 24.0 |
+| `clut` | 35.8 | 50.8 | 17.1 | 48.8 |
+| `fb` | 31.0 | 34.0 | 13.5 | 40.7 |
+| `font` | 3.9 | 3.8 | 5.8 | 1.0 |
+| small plain sprites | 16.9 | 18.3 | 12.3 | 35.2 |
+| SuperTux, 2 s of a level | 48.8 | 62.0 | 24.9 | 78.1 |
+
+What each change is worth, measured by leaving it out:
+
+- **A pipeline for each state** is nearly all of it. With one shader for everything, which asks for each pixel what to do, the dungeon takes 385 ms instead of 101, SuperTux 49 instead of 25.
+- **Narrow edges:** a soft edge is one pixel wide, but its strip was six, and most pixels were computed and thrown away. In the dungeon that was 28 of 94 million. With strips of 1.4 pixels it takes 101 ms instead of 128. Other tapes have no soft edges.
+- **Fewer passes** (textures read from their upload's data, 667 passes to 49 in the dungeon) made everything with textures slower as long as the shader had to ask for each pixel where the texture is. With the answer built in, they stay.
+- Reading a texture before or after the test of the depth makes no difference.
+
+A pipeline takes 17 to 22 ms to build the first time. So a thread of its own does that, and the general shader draws until it is ready (`src/gs/pipelines.blood`).
 
 `tests/graphics/random_tape.py` makes the random tapes. With `--races` they draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits that the first version had, all of them came out wrong. The other tapes had not noticed that.
 

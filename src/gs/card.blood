@@ -24,8 +24,8 @@ const PASSES_AT: u64 = 0xc00000
 const DATA_AT: u64 = 0x1000000
 const DATA_SIZE: u64 = 0x800000
 const WHERE_AT: u64 = ARENA * 3
-/// Behind the tables for places: what to try, a few words for Metal, and what each pass cost.
-const TRIES_AT: u64 = WHERE_AT + 0x1400
+/// Behind the tables for places: whether to note times, a few words for Metal, and what each pass cost.
+const NOTING_AT: u64 = WHERE_AT + 0x1400
 const WORDS_AT: u64 = WHERE_AT + 0x1440
 const NOTED_AT: u64 = WHERE_AT + 0x1480
 const RUNS_AT: u64 = WHERE_AT + 0x1800
@@ -33,7 +33,7 @@ const NOTES_AT: u64 = WHERE_AT + 0x4000
 const NOTE: u64 = 64
 const NOTES: u32 = 768
 /// Three finished pictures, for the window.
-const PAGES_AT: u64 = ARENA * 3 + 0x10000
+const PAGES_AT: u64 = ARENA * 3 + 0x40000
 const PAGE: u64 = 0x900000
 pub const CARD_MEMORY: u64 = PAGES_AT + PAGE * 3
 /// An order that isn't a primitive: a picture for the screen.
@@ -90,8 +90,9 @@ fn Waiting.pages(i: Waiting) -> (u32, u32) {
     (p.0, p.1 + ((i.x + i.w) >> l.wide))
 }
 const NOWHERE: i32 = 4096
-/// `n` primitives of one kind (0 any, 1 plain rectangles, 2 triangles), and the state's key.
-@derive(Copy) struct Run { key: u64, kind: u32, n: u32 }
+/// `n` primitives of one kind (0 any, 1 plain rectangles, 2 triangles), the state's key, and its
+/// pipeline, or 0 for the general one.
+@derive(Copy) struct Run { key: u64, kind: u32, n: u32, pipeline: u64 = 0 }
 const RUNS: u64 = 256
 
 /// Memory for the card worker, or 0.
@@ -128,9 +129,9 @@ fn GsPort.wait_for_card(mut g: GsPort) needs { std.Unsafe, Host } {
     while seen(g.team + GRANTED) != n {}
 }
 
-/// The card worker. `memory` is CARD_MEMORY large.
+/// The card worker. `memory` is CARD_MEMORY large. Pipelines are kept in `folder`, unless that is empty.
 @overflow(wrap)
-pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Metal, Window } {
+pub fn card_work(team: u64, vram: u64, memory: u64, folder: str) needs { std.Unsafe, Host, Metal, Window, std.tasks.Tasks, std.sys.Fs } {
     if team == 0 || memory == 0 { return }
     let _ = Host.lock(team + LOCK)
     poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
@@ -148,7 +149,19 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
         poke32(memory + WHERE_AT + i * 4, X_AT[i])
         poke32(memory + WHERE_AT + 2560 + i * 4, Y_AT[i])
     }
+    let known = builds_begin(memory, folder)
+    let builder = card.builder()
     show(team + CARD, 1)
+    scope {
+        let b = fork { build_work(memory, builder, folder, known) }
+        card_draw(mut card, team, vram, memory)
+        builds_end(memory)
+        b.join_ok()
+    }
+}
+/// Takes primitives from the ring until it is closed.
+@overflow(wrap)
+fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Metal, Window } {
     let c = Collected {}
     let done = peek32(team + DONE)
     // Works out which pixels a line has.
@@ -229,7 +242,6 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
             for k in 0u32..ARENAS { card.wait(k) }
             let busy = std.perf.now_ns() - begun - idle
             for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, card.count.uploads), (24u64, card.count.ns), (32u64, busy)] { poke64(team + CARD + 16 + i, x) }
-            for (i, x) in [(40u64, card.count.pipelines), (48u64, card.count.building), (56u64, card.count.failed)] { poke64(team + CARD + 16 + i, x) }
             card.tell(memory)
             show(team + GRANTED, wish)
         }
@@ -392,7 +404,7 @@ fn key_of(d: Draw, from: (u64, u32, u32)) -> u64 {
 
 /// Goes on in the next arena, as soon as the card has drawn what was in it.
 @overflow(wrap)
-fn Collected.next_arena(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Metal } {
+fn Collected.next_arena(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Host, Metal } {
     c.end_pass(mut card, memory)
     card.commit(c.arena)
     c = Collected { arena: (c.arena + 1) % ARENAS, new_ones: 0 }
@@ -431,7 +443,7 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
     write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1, from.2)
     c.states += 1
     c.again = false
-    c.key = if (peek32(memory + TRIES_AT) & 1) != 0 { 0 } else { key_of(d, from) }
+    c.key = key_of(d, from)
 }
 /// Whether primitives with state `d` can go into the open pass: they draw into the same picture and
 /// don't read what was drawn in it.
@@ -522,7 +534,7 @@ fn Collected.write_images(mut c: Collected, mut card: Gpu, memory: u64) needs { 
 }
 
 /// Gives the open pass to the card, and then the uploads that waited for its end.
-fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Metal } {
+fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Host, Metal } {
     c.draw_pass(mut card, memory)
     c.write_images(mut card, memory)
     // The card shouldn't have to wait for the end of everything.
@@ -531,7 +543,7 @@ fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.
         c.new_ones = 0
     }
 }
-fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Metal } {
+fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Host, Metal } {
     let n = c.prims - c.first
     c.open = false
     if n == 0 { return }
@@ -545,7 +557,7 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
         poke32(memory + at + i, x)
         i += 4
     }
-    poke32(memory + at + i, peek32(memory + TRIES_AT))
+    for k in 0..c.runs.len() { if c.runs[k].kind != 1 { c.runs[k].pipeline = pipeline_now(memory, c.runs[k].key, c.runs[k].kind) } }
     let part = Part { x: c.left.to_u64(), y: c.top.to_u64(), w: (c.right - c.left + 1).to_u64(), h: (c.bottom - c.top + 1).to_u64() }
     card.pass(memory, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, part, c.fresh, c.runs)
     c.passes += 1
@@ -706,19 +718,26 @@ fn write_prim(at: u64, j: Order, state: u32, cover: u32, turn: u32) needs { std.
 }
 
 /// What the card did so far, when everything is drawn: passes, command buffers, uploads, nanoseconds in
-/// which it was busy, and those in which its worker was, waits for the card included. Then how many
-/// pipelines were built, for how many nanoseconds, and how many could not be.
-pub fn GsPort.card_did(g: GsPort) -> [u64; 8] needs { std.Unsafe } {
+/// which it was busy, and those in which its worker was, waits for the card included.
+pub fn GsPort.card_did(g: GsPort) -> [u64; 5] needs { std.Unsafe } {
     let at = g.team + CARD + 16
-    [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32), peek64(at + 40), peek64(at + 48), peek64(at + 56)]
+    [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32)]
+}
+/// What happened to pipelines so far.
+pub fn card_built(memory: u64) -> str needs { std.Unsafe } {
+    "pipelines: ${peek32(memory + B_BUILT)} built, ${peek32(memory + B_FOUND)} from the folder, ${peek32(memory + B_FAILED)} failed, in ${peek64(memory + B_NS) / 1000} us on the side; ${peek32(memory + B_WITHOUT)} times the general one drew instead; folder written ${peek32(memory + B_SAVED)} times"
 }
 
-/// Before the card is opened: which of the faster ways to leave out (1 pipelines for each state,
-/// 2 narrow edges, 4 textures before tests), or what not to draw (8 soft edges, 16 textures), to
-/// see what each costs. And whether to note the time of each pass.
-pub fn card_try(memory: u64, tries: u32, note: bool) needs { std.Unsafe } {
-    poke32(memory + TRIES_AT, tries)
-    poke32(memory + TRIES_AT + 4, if note { 1 } else { 0 })
+/// Before the card is opened: whether to note the time of each pass.
+pub fn card_note(memory: u64) needs { std.Unsafe } { poke32(memory + NOTING_AT, 1) }
+/// The names of the pipelines that this run wanted, for the list in pipelines.blood.
+pub fn card_names(memory: u64) -> str needs { std.Unsafe } {
+    let out = ""
+    for k in 0u32..peek32(memory + B_COUNT) {
+        let at = memory + BUILD_AT + k.to_u64() * BUILD
+        if (peek32(at + 8) & 1) != 0 { out = "$out${hex((peek64(at) >> 32).to_u32())}${hex((peek64(at) & 0xffffffff).to_u32())}\n" }
+    }
+    out
 }
 /// Begins with the notes again, while the card has nothing to do.
 pub fn card_forget(memory: u64) needs { std.Unsafe } { poke32(memory + NOTED_AT, 0) }
