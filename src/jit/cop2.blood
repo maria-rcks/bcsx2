@@ -51,7 +51,7 @@ fn Work.cop2(mut w: Work, op: u32) {
     if (op >> 26) != 0x12 { return w.cop2_memory(op, rs, rt) }
     if rs >= 16 {
         let state = w.vu0()
-        let made = VuMade { outs: [], calls: [] }
+        let made = VuMade { outs: [], calls: [], divides: [] }
         w.a.vu_macro(op, state, mut made)
         for from in made.outs { w.f_side(from) }
         for from in made.calls { w.vu_losts.push(from) }

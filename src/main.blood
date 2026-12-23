@@ -139,7 +139,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             }
             m.start(entry)
         }
-        if !interpret && !m.jit_open() { std.sys.Stdio.eprintln("bcsx2: no executable memory, so this will be slow") }
+        if !interpret && !m.jit_open(true) { std.sys.Stdio.eprintln("bcsx2: no executable memory, so this will be slow") }
         m.jit.single = single
         if compare {
             let .Some(second) = Mem.open() else { return 1 }
@@ -148,22 +148,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             check.iop_boot()
             let .Some(again) = check.load_elf(file) else { return 1 }
             check.start(again)
-            // Both, so that they stop at the same places.
-            m.vu.checks = true
-            check.vu.checks = true
+            if !check.jit_open(false) { return 1 }
+            check.vu.native.twice = true
             let done: u64 = 0
             let since = std.perf.now_ns()
             // In short pieces, so that the limit is kept.
             while !m.stopped && done < seconds * 600 && !out_of_time(since, within) {
                 let why = m.run_compared(mut check, 492004)
-                if why.is_empty() { why = check.vu.wrong.clone() }
+                if why.is_empty() { why = check.vu.native.wrong.clone() }
                 if !why.is_empty() {
                     std.sys.Stdio.eprintln("DIFFERENT $why")
                     return 4
                 }
                 done += 1
             }
-            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks, ${check.vu.checked} blocks of the vector units as planned")
+            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks, ${check.vu.native.compared} times a vector unit's")
             return 0
         }
         m.jit.count = log
