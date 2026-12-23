@@ -1,7 +1,7 @@
 /// Runs a program file for the console and passes on what it prints.
 namespace bcsx2
 
-const HELP: str = "usage: bcsx2 [--seconds N] [--interpret] [--log] [--trace] FILE.elf"
+const HELP: str = "usage: bcsx2 [--seconds N] [--interpret | --compare] [--log] [--trace] FILE.elf"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
@@ -9,13 +9,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let log = false
     let trace = false
     let interpret = false
+    let compare = false
     let path = ""
     let i: u64 = 0
     while i < args.len() {
         if args[i] == "--seconds" && i + 1 < args.len() {
             seconds = std.num.parse_u64(args[i + 1]) ?? 20
             i += 1
-        } else if args[i] == "--log" { log = true } else if args[i] == "--interpret" { interpret = true } else if args[i] == "--trace" { trace = true } else { path = args[i].clone() }
+        } else if args[i] == "--log" { log = true } else if args[i] == "--compare" { compare = true } else if args[i] == "--interpret" { interpret = true } else if args[i] == "--trace" { trace = true } else { path = args[i].clone() }
         i += 1
     }
     if path.is_empty() {
@@ -36,6 +37,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         m.start(entry)
         if !interpret && !m.jit_open() { std.sys.Stdio.eprintln("bcsx2: no executable memory, so this will be slow") }
+        if compare {
+            let .Some(second) = Mem.open() else { return 1 }
+            let check = Machine.new(second)
+            let _ = check.load_elf(file)
+            check.start(entry)
+            let done: u64 = 0
+            while !m.stopped && done < seconds * 60 {
+                let why = m.run_compared(mut check, 4920038)
+                if !why.is_empty() {
+                    std.sys.Stdio.eprintln("DIFFERENT $why")
+                    return 4
+                }
+                done += 1
+            }
+            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks")
+            return 0
+        }
         let begun = std.perf.now_ns()
         let fields: u64 = 0
         while !m.stopped && fields < seconds * 60 {

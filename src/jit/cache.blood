@@ -243,59 +243,62 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
 }
 
 /// The fast version of `interpret`: runs until `limit`, a little past it at most.
-@overflow(wrap)
 pub fn Machine.run_native(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
-    while m.cpu.cycles < m.limit {
-        let pc = m.cpu.pc
-        let code = if m.cpu.next == pc + 4 { m.code_for(pc) } else { 0 }
-        if code == 0 {
+    while m.cpu.cycles < m.limit { m.native_visit() }
+}
+
+/// Runs translated code until it comes back, and does what it came back for.
+@overflow(wrap)
+fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
+    let pc = m.cpu.pc
+    let code = if m.cpu.next == pc + 4 { m.code_for(pc) } else { 0 }
+    if code == 0 {
+        m.jit.interpreted += 1
+        m.interpret_one()
+        return
+    }
+    let entry = m.jit.table + ((pc >> 2) & 0xffff).to_u64() * 16
+    poke64(entry, pc.to_u64())
+    poke64(entry + 8, code)
+    let answer = Code.visit(m.jit.base, mut m.cpu, m.mem.base, (m.limit - m.cpu.cycles).to_i64(), code)
+    m.cpu.cycles = m.limit - m.cpu.left.to_u64()
+    let n = answer >> 8
+    match answer & 0xff {
+        LINK => {
+            let join = m.jit.joins[n]
+            let resets = m.jit.resets
+            let to = m.code_for(join.pc)
+            if to != 0 && resets == m.jit.resets { m.connect(join.at, to) }
+        }
+        SLOW => {
+            // From now on it goes to its stub at once, without a fault.
+            m.jit.slow += 1
+            let site = m.jit.sites[n]
+            let stub = peek64(m.jit.faults + FAULT_STACK + n * 16 + 8)
+            m.connect(site.at, stub)
+            m.interpret_one()
+        }
+        IDLE => {
+            // One whole round without an event in between shows that the next is the same.
+            // A clock that the loop reads would change by itself.
+            if m.jit.idle_at == m.cpu.pc && m.jit.idle_events == m.events && !m.unsteady {
+                if m.cpu.cycles < m.limit {
+                    m.jit.skipped += m.limit - m.cpu.cycles
+                    m.cpu.cycles = m.limit
+                }
+            } else {
+                m.jit.idle_at = m.cpu.pc
+                m.jit.idle_events = m.events
+                m.unsteady = false
+            }
+        }
+        INTERPRET => {
             m.jit.interpreted += 1
             m.interpret_one()
-            continue
         }
-        let entry = m.jit.table + ((pc >> 2) & 0xffff).to_u64() * 16
-        poke64(entry, pc.to_u64())
-        poke64(entry + 8, code)
-        let answer = Code.visit(m.jit.base, mut m.cpu, m.mem.base, (m.limit - m.cpu.cycles).to_i64(), code)
-        m.cpu.cycles = m.limit - m.cpu.left.to_u64()
-        let n = answer >> 8
-        match answer & 0xff {
-            LINK => {
-                let join = m.jit.joins[n]
-                let resets = m.jit.resets
-                let to = m.code_for(join.pc)
-                if to != 0 && resets == m.jit.resets { m.connect(join.at, to) }
-            }
-            SLOW => {
-                // From now on it goes to its stub at once, without a fault.
-                m.jit.slow += 1
-                let site = m.jit.sites[n]
-                let stub = peek64(m.jit.faults + FAULT_STACK + n * 16 + 8)
-                m.connect(site.at, stub)
-                m.interpret_one()
-            }
-            IDLE => {
-                // One whole round without an event in between shows that the next is the same.
-                // A clock that the loop reads would change by itself.
-                if m.jit.idle_at == m.cpu.pc && m.jit.idle_events == m.events && !m.unsteady {
-                    if m.cpu.cycles < m.limit {
-                        m.jit.skipped += m.limit - m.cpu.cycles
-                        m.cpu.cycles = m.limit
-                    }
-                } else {
-                    m.jit.idle_at = m.cpu.pc
-                    m.jit.idle_events = m.events
-                    m.unsteady = false
-                }
-            }
-            INTERPRET => {
-                m.jit.interpreted += 1
-                m.interpret_one()
-            }
-            _ => {}
-        }
+        _ => {}
     }
-}
+    }
 
 // ---- Faults
 
