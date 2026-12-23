@@ -13,8 +13,7 @@ cd "$(dirname "$0")/.."
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 blood --db "${MAC_STORE:-/tmp/bcsx2-mac-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null
-f=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt")
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "clang -c $f \$1 -o $out/parts/\$(basename \$1 .ll).o" _ {}
+tools/mac-objects.sh "$w/ir" "$out/parts"
 for x in "${files[@]}"; do cp "$x" "$out/programs/$(basename "$(dirname "$x")")-$(basename "$x")"; done
 cat > "$out/run.sh" <<'END'
 #!/bin/bash
@@ -22,7 +21,7 @@ cat > "$out/run.sh" <<'END'
 # The last line is the result.
 cd "$(dirname "$0")"
 renice -n 10 $$ >/dev/null 2>&1
-[ -x bcsx2 ] || clang -O2 -Wl,-dead_strip parts/*.o -o bcsx2 || { echo "RESULT: it could not be linked"; exit 2; }
+[ -x bcsx2 ] || clang -O2 -Wl,-dead_strip parts/*.o -lobjc -framework Foundation -framework Metal -o bcsx2 || { echo "RESULT: it could not be linked"; exit 2; }
 SECONDS=0
 for p in int mem float; do
   for i in 1 2 3; do ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p, translated: /"; done
