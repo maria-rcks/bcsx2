@@ -7,7 +7,14 @@
 set -eu
 f="$(sed -n 's/^cflags: //p' "$1/MANIFEST.txt") -mno-global-merge"
 mkdir -p "$2"
-ls "$1"/*.ll | xargs -P "${JOBS:-$(nproc)}" -I{} sh -c "clang -c $f \$1 -o $2/\$(basename \$1 .ll).o" _ {}
+# All units as one, because Blood compiles them apart: without this, every single read of the console's
+# memory is a call. SEPARATE=1 compiles them apart, which is faster to build.
+link=$(command -v llvm-link || ls /usr/bin/llvm-link-* 2>/dev/null | tail -n 1)
+if [ -n "${SEPARATE:-}" ] || [ -z "$link" ]; then
+  ls "$1"/*.ll | xargs -P "${JOBS:-$(nproc)}" -I{} sh -c "clang -c $f \$1 -o $2/\$(basename \$1 .ll).o" _ {}
+else
+  "$link" "$1"/*.ll -o "$1/all.bc" && clang -c $f "$1/all.bc" -o "$2/all.o"
+fi
 nm=$(command -v llvm-nm || ls /usr/bin/llvm-nm-* 2>/dev/null | tail -n 1)
 [ -n "$nm" ] || { echo "FAIL  llvm-nm is needed to check the objects"; exit 1; }
 "$nm" "$2"/*.o > "$2/names"

@@ -124,24 +124,56 @@ pub fn GsPort.picture(mut g: GsPort) -> Picture needs { std.Unsafe, Host } {
             for i in 0u64..w.to_u64() / 8 { uput(front + i * 32, uget(alone + i * 32) | us(0xff000000)) }
             for i in w.to_u64() / 8 * 8..w.to_u64() { poke32(front + i * 4, peek32(alone + i * 4) | 0xff000000) }
         } else {
-            for i in 0u32..w {
-                let under = if i >= b.0 && i < b.1 { peek32(behind + i.to_u64() * 4) } else { back }
-                let out = under
-                if i >= a.0 && i < a.1 {
-                    let over = peek32(front + i.to_u64() * 4)
-                    let part = if fixed { weight } else { capped((over >> 24) * 2) }
-                    out = 0
-                    for k in 0u32..3u32 {
-                        let s = k * 8
-                        out |= ((((over >> s) & 255) * part + ((under >> s) & 255) * (255 - part) + 127) / 255) << s
-                    }
-                }
-                poke32(front + i.to_u64() * 4, out | 0xff000000)
-            }
+            // Only the first circuit may be a part of the line. Everywhere else, what is under it shows.
+            if b.0 > 0 { for i in 0u32..b.0 { poke32(behind + i.to_u64() * 4, back) } }
+            for i in b.1..w { poke32(behind + i.to_u64() * 4, back) }
+            for i in 0u32..a.0 { poke32(front + i.to_u64() * 4, peek32(behind + i.to_u64() * 4) | 0xff000000) }
+            for i in a.1..w { poke32(front + i.to_u64() * 4, peek32(behind + i.to_u64() * 4) | 0xff000000) }
+            mix_line(front, behind, a.0.to_u64(), a.1.to_u64(), fixed, weight)
         }
         let _ = Host.copy_out(mut rgba.items.slice_mut(j.to_u64() * wide, (j + 1).to_u64() * wide), front, wide)
     }
     Picture { w, h, rgba: move rgba }
+}
+
+/// Pixels `from` to `to` of a line: the one in `front` over the one in `behind`, by `weight` or by
+/// twice its own alpha. Red and blue go through together, 16 bits apart. A sum x of two products is
+/// divided by 255 and rounded as (t + t / 256) / 256 with t = x + 128, which is exact for all x here.
+@overflow(wrap)
+fn mix_line(front: u64, behind: u64, from: u64, to: u64, fixed: bool, weight: u32) needs { std.Unsafe } {
+    let i = from
+    let low = us(0xff00ff)
+    let half = us(0x800080)
+    // Eight at a time need a place that is a multiple of 32 bytes.
+    while i < to && i % 8 != 0 {
+        mix_pixel(front + i * 4, behind + i * 4, fixed, weight)
+        i += 1
+    }
+    while i + 8 <= to {
+        let over = uget(front + i * 4)
+        let under = uget(behind + i * 4)
+        let part = if fixed { us(weight) } else { std.simd.u32x8.min((over >> 24) * us(2), us(255)) }
+        let rest = us(255) - part
+        let rb = (over & low) * part + (under & low) * rest + half
+        let g = ((over >> 8) & us(255)) * part + ((under >> 8) & us(255)) * rest + us(128)
+        let red_blue = ((rb + ((rb >> 8) & low)) >> 8) & low
+        let green = (g + (g >> 8)) & us(0xff00)
+        uput(front + i * 4, red_blue | green | us(0xff000000))
+        i += 8
+    }
+    while i < to {
+        mix_pixel(front + i * 4, behind + i * 4, fixed, weight)
+        i += 1
+    }
+}
+@overflow(wrap)
+fn mix_pixel(front: u64, behind: u64, fixed: bool, weight: u32) needs { std.Unsafe } {
+    let over = peek32(front)
+    let under = peek32(behind)
+    let part = if fixed { weight } else { capped((over >> 24) * 2) }
+    let rb = (over & 0xff00ff) * part + (under & 0xff00ff) * (255 - part) + 0x800080
+    let g = ((over >> 8) & 255) * part + ((under >> 8) & 255) * (255 - part) + 128
+    poke32(front, (((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((g + (g >> 8)) & 0xff00) | 0xff000000)
 }
 
 fn big(mut to: std.bytes.Bytes, x: u32) { to.push_u32_be(x) }

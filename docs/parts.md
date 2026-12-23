@@ -53,7 +53,7 @@ Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 
 | Command | What it does |
 |---|---|
-| `blood build -o BCSX2` | builds for this machine |
+| `blood build -o BCSX2` | builds for this machine. For measuring, `blood build --lto full -o BCSX2`: without it, functions of other files and even single memory accesses aren't inlined. The window's picture takes three times as long then |
 | `tests/hardware.sh BCSX2 [PATTERN]` | runs ps2autotests and compares every line with what a real console printed. 76 of 78 programs match. The others are `cpu/ee_fpu/branchdelay` and `vu/lower/efu` |
 | `tests/compare.sh BCSX2 FILE.elf...` | translated code against the interpreter. All 72 programs tried agree. It can't see a mistake that both make, such as a wrong event, so run the hardware tests too |
 | `BCSX2 --compare --single FILE.elf` | names the block that is wrong |

@@ -50,6 +50,10 @@ pub fn Machine.show(mut m: Machine, mut s: Show) needs { std.Unsafe, Host, Windo
     m.spu_catch_up()
     let waiting = Window.sound(m.iop.spu.out, m.iop.spu.out.len() / 4)
     m.iop.spu.out.clear()
+    // Waiting for what is still being drawn is the graphics' time, not the window's.
+    let _ = m.spend(SPENT_GS)
+    m.gs.catch_up()
+    let _ = m.spend(SPENT_SHOW)
     let p = m.gs.picture()
     if p.w > 0 { Window.show(p.rgba, p.w, p.h) }
     s.pictures += 1
