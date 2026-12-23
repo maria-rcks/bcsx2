@@ -21,6 +21,7 @@ const AT_NEXT: u32 = 696
 pub const AT_LEFT: u32 = 1616
 pub const AT_TABLE: u32 = 1624
 pub const AT_HOST_FLOATS: u32 = 1632
+const AT_SIDE: u32 = 1808
 
 /// Which of the console's registers are in which of ours. A copy of it is a point to go back to.
 @derive(Copy) struct Held {
@@ -37,6 +38,10 @@ pub const AT_HOST_FLOATS: u32 = 1632
     f_used: [u32; 10] = [0; 10]
     f_dirty: u64 = 0
     f_clear: u32 = 0
+    /// And for whole 128-bit registers in vector registers: see quad.blood.
+    q_owner: [u8; 8] = [0; 8]
+    q_used: [u32; 8] = [0; 8]
+    q_dirty: u32 = 0
 }
 
 /// Code that is only reached when something unusual happens, written behind the block.
@@ -89,6 +94,11 @@ struct Work {
     /// The last branch closes a loop that only waits.
     waits: bool
     done: u32 = 0
+    /// 8 while an instruction works on the second pair of HI and LO.
+    upper: u32 = 0
+    /// What the shift amount for QFSRV is, if this block set it.
+    shift_known: bool = false
+    shift_bytes: u32 = 0
     check: Test = Test {}
 }
 
@@ -135,13 +145,18 @@ fn Work.hold(mut w: Work, g: u32, filled: bool) -> u32 {
     w.h.owner[k] = (g + 1).to_u8()
     w.h.used[k] = w.clock
     w.h.host[i] = (host + 1).to_u8()
-    if filled { if (w.h.known >> g) & 1 != 0 { w.a.imm(host, w.h.value[i]) } else { w.a.get64(host, g * 16) } }
+    if filled {
+        let q = w.q_find(g)
+        if (w.h.known >> g) & 1 != 0 { w.a.imm(host, w.h.value[i]) } else if q != Q_MOST { w.a.bits_of_double(host, w.q_host(q)) } else { w.a.get64(host, g * 16) }
+    }
     host
 }
 fn Work.read(mut w: Work, g: u32) -> u32 { w.hold(g, true) }
 /// For a result. Ask for it after the operands were read.
 fn Work.write(mut w: Work, g: u32) -> u32 {
     if g == 0 { return w.a.plan.t0 }
+    // The upper half stays, so the vector copy has to be in memory.
+    w.q_release(g, false)
     let host = w.hold(g, false)
     w.h.dirty |= 1u32 << g
     w.h.known &= ~(1u32 << g)
@@ -149,7 +164,8 @@ fn Work.write(mut w: Work, g: u32) -> u32 {
 }
 fn Work.set_known(mut w: Work, g: u32, x: u64) {
     if g == 0 { return }
-    w.drop(g)
+    w.q_release(g, false)
+    w.forget_low(g)
     w.h.known |= 1u32 << g
     w.h.dirty |= 1u32 << g
     w.h.value[(g & 31).to_u64()] = x
@@ -157,6 +173,14 @@ fn Work.set_known(mut w: Work, g: u32, x: u64) {
 /// Forgets our copy of `g`, because the console's register was written behind its back.
 @overflow(wrap)
 fn Work.drop(mut w: Work, g: u32) {
+    let q = w.q_find(g)
+    if q != Q_MOST { w.h.q_owner[q] = 0 }
+    w.h.q_dirty &= ~(1u32 << g)
+    w.forget_low(g)
+}
+/// Forgets our copy of the low half of `g`.
+@overflow(wrap)
+fn Work.forget_low(mut w: Work, g: u32) {
     let i = (g & 31).to_u64()
     if w.h.host[i] != 0 {
         for k in 0u64..22u64 { if w.h.owner[k].to_u32() == g + 1 { w.h.owner[k] = 0 } }
@@ -172,6 +196,7 @@ fn Work.value(w: Work, g: u32) -> u64 { if g == 0 { 0 } else { w.h.value[(g & 31
 @overflow(wrap)
 fn Work.store_all(mut w: Work) {
     w.f_store_all()
+    w.q_store_all()
     for g in 1u32..32u32 {
         if (w.h.dirty >> g) & 1 == 0 { continue }
         if w.h.host[g.to_u64()] != 0 { w.a.put64((w.h.host[g.to_u64()] - 1).to_u32(), g * 16) } else {
@@ -288,7 +313,7 @@ fn Work.load_into(mut w: Work, d: u32, g: u32) {
 fn can(op: u32) -> bool {
     match op >> 26 {
         0x00 => match op & 63 {
-            0x1a | 0x1b | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x36 => true
+            0x28 | 0x29 | 0x1a | 0x1b | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x36 => true
             0x00 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x0a | 0x0b | 0x0f | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x18 | 0x19
                 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x2a | 0x2b | 0x2c | 0x2d | 0x2e | 0x2f | 0x38 | 0x3a | 0x3b | 0x3c | 0x3e | 0x3f => true
             _ => false
@@ -296,6 +321,8 @@ fn can(op: u32) -> bool {
         0x08 | 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x0e | 0x0f | 0x18 | 0x19 | 0x1e | 0x1f | 0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x28 | 0x29 | 0x2b | 0x2f
             | 0x31 | 0x33 | 0x37 | 0x39 | 0x3f => true
         0x11 => can_float(op)
+        0x01 => ((op >> 16) & 31) == 0x18 || ((op >> 16) & 31) == 0x19
+        0x1c => can_mmi(op, false)
         0x1a | 0x1b | 0x2c | 0x2d => ((op >> 16) & 31) != 0
         _ => false
     }
@@ -312,7 +339,8 @@ pub fn is_branch(op: u32) -> bool {
 /// The register that the instruction writes, or 0.
 fn writes(op: u32) -> u32 {
     match op >> 26 {
-        0x00 => (op >> 11) & 31
+        0x00 | 0x1c => (op >> 11) & 31
+        0x01 => 0
         0x28 | 0x29 | 0x2b | 0x3f | 0x1f | 0x39 | 0x31 | 0x2f | 0x33 | 0x2c | 0x2d => 0
         0x11 => if ((op >> 21) & 31) == 0 { (op >> 16) & 31 } else { 0 }
         _ => (op >> 16) & 31
@@ -359,6 +387,8 @@ fn Work.instruction(mut w: Work, op: u32) {
         0x0f => w.set_known(rt, sx(op << 16))
         0x2f | 0x33 => {}
         0x11 => w.float(op)
+        0x01 => w.shift_amount(op)
+        0x1c => w.mmi(op)
         0x1a | 0x1b | 0x2c | 0x2d => w.part(op)
         _ => w.memory(op, rs, rt, imm)
     }
@@ -373,8 +403,7 @@ fn Work.memory(mut w: Work, op: u32, rs: u32, rt: u32, imm: u32) {
     let which = op >> 26
     // What is stored has to be in place before the address is.
     let from: u32 = match which { 0x28 | 0x29 | 0x2b | 0x3f => w.read(rt), _ => 0 }
-    if which == 0x1f { w.store_one(rt) }
-    if which == 0x1f { w.a.get_quad(rt * 16) }
+    let whole = if which == 0x1f { w.q_read(rt, 0) } else { 0 }
     if w.is_known(rs) {
         let a = w.value(rs).to_u32() + imm
         w.a.address_known(if quad { a & 0xfffffff0 } else { a })
@@ -387,7 +416,10 @@ fn Work.memory(mut w: Work, op: u32, rs: u32, rt: u32, imm: u32) {
         0x29 => w.stored(.Half, from)
         0x2b => w.stored(.Word, from)
         0x3f => w.stored(.Double, from)
-        0x1f => w.stored(.Quad, 0)
+        0x1f => {
+            let at = w.a.q_store(whole)
+            w.may_fault(at)
+        }
         0x39 => {
             let v = w.f_read(rt)
             w.a.f_to_bits(w.a.plan.t1, v)
@@ -400,10 +432,13 @@ fn Work.memory(mut w: Work, op: u32, rs: u32, rt: u32, imm: u32) {
             w.a.f_from_bits(v, w.a.plan.t1)
         }
         0x1e => {
-            let at = w.a.load(.Quad, false, 0)
+            // Into a free one first: if it faults, the register has to be as it was.
+            let at = w.a.q_load(0)
             w.may_fault(at)
-            w.drop(rt)
-            if rt != 0 { w.a.put_quad(rt * 16) }
+            if rt != 0 {
+                let d = w.q_write(rt)
+                w.a.q_mov(d, 0)
+            }
         }
         _ => {
             let size: Size = match which { 0x20 | 0x24 => .Byte, 0x21 | 0x25 => .Half, 0x23 | 0x27 => .Word, _ => .Double }
@@ -428,6 +463,7 @@ fn Work.special(mut w: Work, op: u32, rs: u32, rt: u32, rd: u32) {
     let f = op & 63
     match f {
         0x1a | 0x1b => w.division(op)
+        0x28 | 0x29 => w.shift_amount(op)
         0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x36 => w.trap(op)
         0x00 | 0x02 | 0x03 | 0x38 | 0x3a | 0x3b | 0x3c | 0x3e | 0x3f => {
             if rd == 0 { return }
@@ -460,11 +496,11 @@ fn Work.special(mut w: Work, op: u32, rs: u32, rt: u32, rd: u32) {
         0x10 | 0x12 => {
             if rd == 0 { return }
             let d = w.write(rd)
-            w.a.get64(d, if f == 0x10 { AT_HI } else { AT_LO })
+            w.a.get64(d, w.upper + if f == 0x10 { AT_HI } else { AT_LO })
         }
         0x11 | 0x13 => {
             let s = w.read(rs)
-            w.a.put64(s, if f == 0x11 { AT_HI } else { AT_LO })
+            w.a.put64(s, w.upper + if f == 0x11 { AT_HI } else { AT_LO })
         }
         0x18 | 0x19 => {
             let s = w.read_kept(rs)
@@ -472,9 +508,9 @@ fn Work.special(mut w: Work, op: u32, rs: u32, rt: u32, rd: u32) {
             let x = w.a.plan.t0
             w.a.multiply(f == 0x18, x, s, t)
             w.a.sign32(w.a.plan.t1, x)
-            w.a.put64(w.a.plan.t1, AT_LO)
+            w.a.put64(w.a.plan.t1, AT_LO + w.upper)
             w.a.shift(.Signed, true, x, x, 32)
-            w.a.put64(x, AT_HI)
+            w.a.put64(x, AT_HI + w.upper)
             if rd != 0 {
                 let d = w.write(rd)
                 w.a.mov(d, w.a.plan.t1)
