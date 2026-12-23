@@ -1,0 +1,170 @@
+/// What the numbers of kernel functions are called, for the page about what a game asked for. Names and numbers are from the
+/// headers of ps2sdk (AFL 2.0). A number that isn't here has no name there either.
+namespace bcsx2
+
+/// The main processor's kernel: number in hexadecimal and name.
+const EE_NAMES: str = """
+    01 ResetEE
+    02 SetGsCrt
+    04 KExit
+    05 ResumeIntrDispatch
+    06 _LoadExecPS2
+    07 _ExecPS2
+    08 ResumeT3IntrDispatch
+    09 RFU009
+    0a AddSbusIntcHandler
+    0b RemoveSbusIntcHandler
+    0c Interrupt2Iop
+    0d SetVTLBRefillHandler
+    0e SetVCommonHandler
+    0f SetVInterruptHandler
+    10 AddIntcHandler
+    11 RemoveIntcHandler
+    12 AddDmacHandler
+    13 RemoveDmacHandler
+    14 _EnableIntc
+    15 _DisableIntc
+    16 _EnableDmac
+    17 _DisableDmac
+    18 _SetAlarm
+    19 _ReleaseAlarm
+    1a _iEnableIntc
+    1b _iDisableIntc
+    1c _iEnableDmac
+    1d _iDisableDmac
+    1e _iSetAlarm
+    1f _iReleaseAlarm
+    20 CreateThread
+    21 DeleteThread
+    22 StartThread
+    23 ExitThread
+    24 ExitDeleteThread
+    25 TerminateThread
+    26 iTerminateThread
+    27 DisableDispatchThread
+    28 EnableDispatchThread
+    29 ChangeThreadPriority
+    2a iChangeThreadPriority
+    2b RotateThreadReadyQueue
+    2c _iRotateThreadReadyQueue
+    2d ReleaseWaitThread
+    2e iReleaseWaitThread
+    2f GetThreadId
+    30 ReferThreadStatus
+    31 iReferThreadStatus
+    32 SleepThread
+    33 WakeupThread
+    34 _iWakeupThread
+    35 CancelWakeupThread
+    36 iCancelWakeupThread
+    37 SuspendThread
+    38 _iSuspendThread
+    39 ResumeThread
+    3a iResumeThread
+    3b RFU059
+    3c RFU060
+    3d RFU061
+    3e EndOfHeap
+    40 CreateSema
+    41 DeleteSema
+    42 SignalSema
+    43 iSignalSema
+    44 WaitSema
+    45 PollSema
+    46 iPollSema
+    47 ReferSemaStatus
+    48 iReferSemaStatus
+    49 iDeleteSema
+    4a SetOsdConfigParam
+    4b GetOsdConfigParam
+    4c GetGsHParam
+    4d GetGsVParam
+    4e SetGsHParam
+    4f SetGsVParam
+    50 CreateEventFlag
+    51 DeleteEventFlag
+    52 SetEventFlag
+    53 iSetEventFlag
+    54 xlaunch
+    55 PutTLBEntry
+    56 _SetTLBEntry
+    57 GetTLBEntry
+    58 ProbeTLBEntry
+    59 ExpandScratchPad
+    5a Copy
+    5b GetEntryAddress
+    5c EnableIntcHandler
+    5d DisableIntcHandler
+    5e EnableDmacHandler
+    5f DisableDmacHandler
+    60 KSeg0
+    61 EnableCache
+    62 DisableCache
+    63 GetCop0
+    64 FlushCache
+    66 CpuConfig
+    67 iGetCop0
+    68 iFlushCache
+    69 RFU105
+    6a iCpuConfig
+    6b sceSifStopDma
+    6c SetCPUTimerHandler
+    6d SetCPUTimer
+    6e SetOsdConfigParam2
+    6f GetOsdConfigParam2
+    70 GsGetIMR
+    71 GsPutIMR
+    72 SetPgifHandler
+    73 SetVSyncFlag
+    74 SetSyscall
+    75 _print
+    76 sceSifDmaStat
+    77 sceSifSetDma
+    78 sceSifSetDChain
+    79 sceSifSetReg
+    7a sceSifGetReg
+    7b _ExecOSD
+    7c Deci2Call
+    7d PSMode
+    7e MachineType
+    7f GetMemorySize
+    80 _GetGsDxDyOffset
+    82 _InitTLB
+    83 FindAddress
+    85 SetMemoryMode
+    86 GetMemoryMode
+    87 ExecPSX
+    fc SetAlarm
+    fd iSetAlarm
+    fe ReleaseAlarm
+    ff iReleaseAlarm
+    """
+
+/// The second processor's libraries: name of the library, then number and name of each function.
+const IOP_NAMES: str = """
+    sysmem 4 AllocSysMemory 5 FreeSysMemory 6 QueryMemSize 7 QueryMaxFreeMemSize 8 QueryTotalFreeMemSize 9 QueryBlockTopAddress 10 QueryBlockSize 11 GetSysMemoryInfo 14 Kprintf 15 KprintfSet
+    loadcore 4 FlushIcache 5 FlushDcache 6 RegisterLibraryEntries 7 ReleaseLibraryEntries 8 LinkLibraryEntries 9 UnLinkLibraryEntries 10 RegisterNonAutoLinkEntries 11 QueryLibraryEntryTable 12 QueryBootMode 13 RegisterBootMode 14 LockLibraryClient 15 UnLockLibraryClient 16 RegisterModule 17 ReleaseModule 20 AddRebootNotifyHandler 21 SetCacheCtrl 22 ProbeExecutableObject 23 LoadExecutableObject 24 SearchModuleCBByAddr 25 ApplyElfRelSection 26 CopyModInfo 27 SetRebootTimeLibraryHandlingMode
+    excepman 4 RegisterExceptionHandler 5 RegisterPriorityExceptionHandler 6 RegisterDefaultExceptionHandler 7 ReleaseExceptionHandler 8 ReleaseDefaultExceptionHandler
+    intrman 4 RegisterIntrHandler 5 ReleaseIntrHandler 6 EnableIntr 7 DisableIntr 8 CpuDisableIntr 9 CpuEnableIntr 14 CpuInvokeInKmode 15 DisableDispatchIntr 16 EnableDispatchIntr 17 CpuSuspendIntr 18 CpuResumeIntr 23 QueryIntrContext 24 QueryIntrStack 25 iCatchMultiIntr 28 SetNewCtxCb 30 SetShouldPreemptCb
+    ssbusc 4 SetDelay 5 GetDelay 6 SetBaseAddress 7 GetBaseAddress 8 SetRecoveryTime 9 GetRecoveryTime 10 SetHoldTime 11 GetHoldTime 12 SetFloatTime 13 GetFloatTime 14 SetStrobeTime 15 GetStrobeTime 16 SetCommonDelay 17 GetCommonDelay
+    dmacman 4 dmac_ch_set_madr 5 dmac_ch_get_madr 6 dmac_ch_set_bcr 7 dmac_ch_get_bcr 8 dmac_ch_set_chcr 9 dmac_ch_get_chcr 10 dmac_ch_set_tadr 11 dmac_ch_get_tadr 12 dmac_set_4_9_a 13 dmac_get_4_9_a 14 dmac_set_dpcr 15 dmac_get_dpcr 16 dmac_set_dpcr2 17 dmac_get_dpcr2 18 dmac_set_dpcr3 19 dmac_get_dpcr3 20 dmac_set_dicr 21 dmac_get_dicr 22 dmac_set_dicr2 23 dmac_get_dicr2 24 dmac_set_BF80157C 25 dmac_get_BF80157C 26 dmac_set_BF801578 27 dmac_get_BF801578 28 sceSetSliceDMA 29 dmac_set_dma_chained_spu_sif0 30 dmac_set_dma_sif0 31 dmac_set_dma_sif1 32 sceStartDMA 33 sceSetDMAPriority 34 sceEnableDMAChannel 35 sceDisableDMAChannel
+    timrman 4 AllocHardTimer 5 ReferHardTimer 6 FreeHardTimer 7 SetTimerMode 8 GetTimerStatus 9 SetTimerCounter 10 GetTimerCounter 11 SetTimerCompare 12 GetTimerCompare 13 SetHoldMode 14 GetHoldMode 15 GetHoldReg 16 GetHardTimerIntrCode 17 GetTimerMode 18 GetTimerReadFunc 20 SetTimerHandler 21 SetOverflowHandler 22 SetupHardTimer 23 StartHardTimer 24 StopHardTimer
+    sysclib 4 setjmp 5 longjmp 6 _toupper 7 _tolower 8 look_ctype_table 9 get_ctype_table 10 memchr 11 memcmp 12 memcpy 13 memmove 14 memset 15 bcmp 16 bcopy 17 bzero 18 prnt 19 sprintf 20 strcat 21 strchr 22 strcmp 23 strcpy 24 strcspn 25 index 26 rindex 27 strlen 28 strncat 29 strncmp 30 strncpy 31 strpbrk 32 strrchr 33 strspn 34 strstr 35 strtok 36 strtol 37 atob 38 strtoul 40 _wmemcopy 41 _wmemset 42 vsprintf 43 strtok_r
+    heaplib 4 CreateHeap 5 DeleteHeap 6 AllocHeapMemory 7 FreeHeapMemory 8 HeapTotalFreeSize 11 HeapPrepare 15 HeapChunkSize
+    thbase 4 CreateThread 5 DeleteThread 6 StartThread 7 StartThreadArgs 8 ExitThread 9 ExitDeleteThread 10 TerminateThread 11 iTerminateThread 12 DisableDispatchThread 13 EnableDispatchThread 14 ChangeThreadPriority 15 iChangeThreadPriority 16 RotateThreadReadyQueue 17 iRotateThreadReadyQueue 18 ReleaseWaitThread 19 iReleaseWaitThread 20 GetThreadId 21 CheckThreadStack 22 ReferThreadStatus 23 iReferThreadStatus 24 SleepThread 25 WakeupThread 26 iWakeupThread 27 CancelWakeupThread 28 iCancelWakeupThread 29 SuspendThread 30 iSuspendThread 31 ResumeThread 32 iResumeThread 33 DelayThread 34 GetSystemTime 35 SetAlarm 36 iSetAlarm 37 CancelAlarm 38 iCancelAlarm 39 USec2SysClock 40 SysClock2USec 41 GetSystemStatusFlag 42 GetThreadCurrentPriority 43 GetSystemTimeLow 44 ReferSystemStatus 45 ReferThreadRunStatus 46 GetThreadStackFreeSize 47 GetThreadmanIdList
+    thevent 4 CreateEventFlag 5 DeleteEventFlag 6 SetEventFlag 7 iSetEventFlag 8 ClearEventFlag 9 iClearEventFlag 10 WaitEventFlag 11 PollEventFlag 13 ReferEventFlagStatus 14 iReferEventFlagStatus
+    thsemap 4 CreateSema 5 DeleteSema 6 SignalSema 7 iSignalSema 8 WaitSema 9 PollSema 11 ReferSemaStatus 12 iReferSemaStatus
+    thmsgbx 4 CreateMbx 5 DeleteMbx 6 SendMbx 7 iSendMbx 8 ReceiveMbx 9 PollMbx 11 ReferMbxStatus 12 iReferMbxStatus
+    thfpool 4 CreateFpl 5 DeleteFpl 6 AllocateFpl 7 pAllocateFpl 8 ipAllocateFpl 9 FreeFpl 11 ReferFplStatus 12 iReferFplStatus
+    thvpool 4 CreateVpl 5 DeleteVpl 6 AllocateVpl 7 pAllocateVpl 8 ipAllocateVpl 9 FreeVpl 11 ReferVplStatus 12 iReferVplStatus
+    vblank 4 WaitVblankStart 5 WaitVblankEnd 6 WaitVblank 7 WaitNonVblank 8 RegisterVblankHandler 9 ReleaseVblankHandler
+    ioman 4 open 5 close 6 read 7 write 8 lseek 9 ioctl 10 remove 11 mkdir 12 rmdir 13 dopen 14 dclose 15 dread 16 getstat 17 chstat 18 format 20 AddDrv 21 DelDrv
+    modload 4 ReBootStart 5 LoadModuleAddress 6 LoadModule 7 LoadStartModule 8 StartModule 9 LoadModuleBufferAddress 10 LoadModuleBuffer 11 LoadStartKelfModule 12 SetSecrmanCallbacks 13 SetCheckKelfPathCallback 14 GetLoadfileCallbacks 15 IsIllegalBootDevice 16 GetModuleIdList 17 ReferModuleStatus 18 GetModuleIdListByName 19 LoadModuleWithOption 20 StopModule 21 UnloadModule 22 SearchModuleByName 23 SearchModuleByAddress 26 SelfStopModule 27 SelfUnloadModule 28 AllocLoadMemory 29 FreeLoadMemory 30 SetModuleFlags
+    stdio 4 printf 5 getchar 6 putchar 7 puts 8 gets 9 fdprintf 10 fdgetc 11 fdputc 12 fdputs 13 fdgets 14 vfdprintf
+    sifman 4 sceSifDma2Init 5 sceSifInit 6 sceSifSetDChain 7 sceSifSetDma 8 sceSifDmaStat 9 sceSifSetOneDma 10 sceSifSendSync 11 sceSifIsSending 12 sceSifDma0Transfer 13 sceSifDma0Sync 14 sceSifDma0Sending 15 sceSifDma1Transfer 16 sceSifDma1Sync 17 sceSifDma1Sending 18 sceSifDma2Transfer 19 sceSifDma2Sync 20 sceSifDma2Sending 21 sceSifGetMSFlag 22 sceSifSetMSFlag 23 sceSifGetSMFlag 24 sceSifSetSMFlag 25 sceSifGetMainAddr 26 sceSifGetSubAddr 27 sceSifSetSubAddr 28 sceSifIntrMain 29 sceSifCheckInit 30 sceSifSetDmaIntrHandler 31 sceSifResetDmaIntrHandler 32 sceSifSetDmaIntr
+    sifcmd 4 sceSifInitCmd 5 sceSifExitCmd 6 sceSifGetSreg 7 sceSifSetSreg 8 sceSifSetCmdBuffer 9 sceSifSetSysCmdBuffer 10 sceSifAddCmdHandler 11 sceSifRemoveCmdHandler 12 sceSifSendCmd 13 isceSifSendCmd 14 sceSifInitRpc 15 sceSifBindRpc 16 sceSifCallRpc 17 sceSifRegisterRpc 18 sceSifCheckStatRpc 19 sceSifSetRpcQueue 20 sceSifGetNextRequest 21 sceSifExecRequest 22 sceSifRpcLoop 23 sceSifGetOtherData 24 sceSifRemoveRpc 25 sceSifRemoveRpcQueue 26 sceSifSetSif1CB 27 sceSifClearSif1CB 28 sceSifSendCmdIntr 29 isceSifSendCmdIntr
+    cdvdman 4 sceCdInit 5 sceCdStandby 6 sceCdRead 7 sceCdSeek 8 sceCdGetError 9 sceCdGetToc 10 sceCdSearchFile 11 sceCdSync 12 sceCdGetDiskType 13 sceCdDiskReady 14 sceCdTrayReq 15 sceCdStop 16 sceCdPosToInt 17 sceCdIntToPos 19 sceCdGetToc2 20 sceCdReadDVDV 21 sceCdCheckCmd 22 sceCdRI 23 sceCdWI 24 sceCdReadClock 25 sceCdWriteClock 26 sceCdReadNVM 27 sceCdWriteNVM 28 sceCdStatus 29 sceCdApplySCmd 30 sceCdSetHDMode 31 sceCdOpenConfig 32 sceCdCloseConfig 33 sceCdReadConfig 34 sceCdWriteConfig 35 sceCdReadKey 36 sceCdDecSet 37 sceCdCallback 38 sceCdPause 39 sceCdBreak 40 sceCdReadCDDA 41 sceCdReadConsoleID 42 sceCdWriteConsoleID 43 sceCdMV 44 sceCdGetReadPos 45 sceCdCtrlADout 46 sceCdNop 47 sceGetFsvRbuf 48 sceCdstm0Cb 49 sceCdstm1Cb 50 sceCdSC 51 sceCdRC 52 sceCdForbidDVDP 53 sceCdReadSUBQ 54 sceCdApplyNCmd 55 sceCdAutoAdjustCtrl 56 sceCdStInit 57 sceCdStRead 58 sceCdStSeek 59 sceCdStStart 60 sceCdStStat 61 sceCdStStop 62 sceCdRead0 63 sceCdRV 64 sceCdRM 65 sceCdWM 66 sceCdReadChain 67 sceCdStPause 68 sceCdStResume 69 sceCdForbidRead 70 sceCdBootCertify 71 sceCdSpinCtrlIOP 72 sceCdBlueLEDCtl 73 sceCdCancelPOffRdy 74 sceCdPowerOff 75 sceCdMmode 76 sceCdReadFull 77 sceCdStSeekF 78 sceCdPOffCallback 79 sceCdReadDiskID 80 sceCdReadGUID 81 sceCdSetTimeout 82 sceCdReadModelID 83 sceCdReadDvdDualInfo 84 sceCdLayerSearchFile 90 sceCdStatus2 109 sceCdReadWakeUpTime 110 sceCdWriteWakeUpTime 112 sceCdApplySCmd2 114 sceCdRE 115 sceCdRcBypassCtl 116 sceCdSendSCmd1D 117 sceRemote2_7 120 sceCdSetLEDsMode 125 sceCdApplySCmd3 128 sceRemote2_7Get 148 sceCdReadPS1BootParam 150 sceCdSetFanProfile 152 cdvdman_152_get_temperature 154 sceCdChgSys 156 sceCdNoticeGameStart 161 sceCdDeobfuscateUsingUniqueKey 163 sceCdXLEDCtl 165 sceCdBuzzerCtl 167 cdvdman_167_atapi2dragon 169 cdvdman_169_dragon2atapi 171 sceCdXBSPowerCtl 173 sceCdSetAtapiEjectCallback 175 sceCdSetMediumRemoval 177 sceCdGetMediumRemoval 179 sceCdDoesUniqueKeyExist 181 sceCdXDVRPReset 183 sceCdGetWakeUpReason 189 sceCdReadRegionParams 191 sceCdWriteRegionParams
+    secrman 4 SecrSetMcCommandHandler 5 SecrSetMcDevIDHandler 6 SecrAuthCard 7 SecrResetAuthCard 8 SecrCardBootHeader 9 SecrCardBootBlock 10 SecrCardBootFile 11 SecrDiskBootHeader 12 SecrDiskBootBlock 13 SecrDiskBootFile 14 SecrDownloadHeader 15 SecrDownloadBlock 16 SecrDownloadFile 17 SecrDownloadGetKbit 18 SecrDownloadGetKc 19 SecrDownloadGetICVPS2 20 SecrAuthDongle
+    sio2man 4 sio2_ctrl_set 5 sio2_ctrl_get 6 sio2_stat6c_get 7 sio2_portN_ctrl1_set 8 sio2_portN_ctrl1_get 9 sio2_portN_ctrl2_set 10 sio2_portN_ctrl2_get 11 sio2_stat70_get 12 sio2_regN_set 13 sio2_regN_get 14 sio2_stat74_get 15 sio2_unkn78_set 16 sio2_unkn78_get 17 sio2_unkn7c_set 18 sio2_unkn7c_get 19 sio2_data_out 20 sio2_data_in 21 sio2_stat_set 22 sio2_stat_get 23 sio2_pad_transfer_init 24 sio2_mc_transfer_init 25 sio2_transfer 26 sio2_transfer_reset 27 sio2_ctrl_set2 28 sio2_ctrl_get2 29 sio2_stat6c_get2 30 sio2_portN_ctrl1_set2 31 sio2_portN_ctrl1_get2 32 sio2_portN_ctrl2_set2 33 sio2_portN_ctrl2_get2 34 sio2_stat70_get2 35 sio2_regN_set2 36 sio2_regN_get2 37 sio2_stat74_get2 38 sio2_unkn78_set2 39 sio2_unkn78_get2 40 sio2_unkn7c_set2 41 sio2_unkn7c_get2 42 sio2_data_out2 43 sio2_data_in2 44 sio2_stat_set2 45 sio2_stat_get2 46 sio2_pad_transfer_init2 47 sio2_mc_transfer_init2 48 sio2_mtap_transfer_init 49 sio2_rm_transfer_init 50 sio2_imode_transfer_init 51 sio2_transfer2 52 sio2_transfer_reset2 53 sio2_mtap_change_slot_set 54 sio2_mtap_get_slot_max_set 55 sio2_mtap_get_slot_max2_set 56 sio2_mtap_update_slots_set 57 sio2_mtap_change_slot 58 sio2_mtap_get_slot_max 59 sio2_mtap_get_slot_max2 60 sio2_mtap_update_slots 61 sio2_pad2_transfer_init 62 sio2_transfer_reset3 63 sio2_mc2_transfer_init 64 sio2_set_intr_handler 65 sio2_set_ctrl_c 66 sio2_set_ctrl_1 67 sio2_wait_for_intr
+    libsd 4 sceSdInit 5 sceSdSetParam 6 sceSdGetParam 7 sceSdSetSwitch 8 sceSdGetSwitch 9 sceSdSetAddr 10 sceSdGetAddr 11 sceSdSetCoreAttr 12 sceSdGetCoreAttr 13 sceSdNote2Pitch 14 sceSdPitch2Note 15 sceSdProcBatch 16 sceSdProcBatchEx 17 sceSdVoiceTrans 18 sceSdBlockTrans 19 sceSdVoiceTransStatus 20 sceSdBlockTransStatus 21 sceSdSetTransCallback 22 sceSdSetIRQCallback 23 sceSdSetEffectAttr 24 sceSdGetEffectAttr 25 sceSdClearEffectWorkArea 26 sceSdSetTransIntrHandler 27 sceSdSetSpu2IntrHandler 28 sceSdGetTransIntrHandlerArgument 29 sceSdGetSpu2IntrHandlerArgument 30 sceSdStopTrans 31 sceSdCleanEffectWorkArea 32 sceSdSetEffectMode 33 sceSdSetEffectModeParams
+    """

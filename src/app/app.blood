@@ -17,6 +17,9 @@ pub shareable extern service Window {
     fn set_sharpness(chosen: i32, drawn: i32) = "bcsx2_app_set_sharpness"
     /// Begins without sound. The menu can turn it on.
     fn mute() = "bcsx2_app_mute"
+    /// Whether the menu asked for the page about what is missing, since the last call. And shows the one at `path`.
+    fn page_wanted() -> i32 = "bcsx2_app_page_wanted"
+    fn open_page(path: std.ffi.CStr) = "bcsx2_app_open_page"
     fn end() = "bcsx2_app_end"
     fn show(@ptr rgba: [u8], w: u32, h: u32) = "bcsx2_app_show"
     /// The same for a picture that `commands`, a command buffer of Metal, will have written to `at`.

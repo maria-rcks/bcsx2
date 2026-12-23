@@ -26,6 +26,8 @@ void bcsx2_app_set_card(int32_t on) { atomic_store(&by_card, on > 0); }
 void bcsx2_app_mute(void) {}
 int32_t bcsx2_app_sharpness(void) { return atomic_load(&sharpness); }
 void bcsx2_app_set_sharpness(int32_t chosen, int32_t drawn) { (void)drawn; if (chosen) atomic_store(&sharpness, chosen); }
+int32_t bcsx2_app_page_wanted(void) { return 0; }
+void bcsx2_app_open_page(const char *path) { (void)path; }
 void bcsx2_app_end(void) { atomic_store(&closing, 1); }
 void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) { (void)rgba; if (w && h) atomic_fetch_add(&shown, 1); }
 void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h, uint32_t row) { (void)commands; (void)at; (void)row; if (w && h) atomic_fetch_add(&shown, 1); }
