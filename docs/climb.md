@@ -1,13 +1,16 @@
 # The climb of the software renderer
 
-Every change has to leave all recordings and 40 tapes of random commands bit for bit the same as `bcsx2 play --simple`, which draws one pixel at a time. Times are the fastest of several runs of `bcsx2 play --times N TAPE` on a shared 4-core AMD EPYC machine, old and new in turn. One tape is 61 fields.
+Every change has to leave all recordings and 40 tapes of random commands bit for bit the same as `bcsx2 play --simple`, which draws one pixel at a time. Measured are user cycles (`perf stat -e cycles:u`) of `bcsx2 play --times 3 TAPE`, divided by 3, the lowest of three rounds with old and new in turn, on a 4-core AMD EPYC VM. The first change was still measured in time, which drifts by 60% there. One tape is 61 fields.
 
 No opponent has been measured yet.
+
+On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217 ms, the cube in 219 and the textured cube in 239, every field the same as on Linux.
 
 ## Kept
 
 | Change | Before and after |
 |---|---|
 | Collect a primitive's pixels and run each step over all of them, with 8 at a time in vectors | teapot 415 to 223 ms, textured cube 501 to 143, gsKit `basic` 693 to 178, `fb` 1298 to 401. 1,000 small plain sprites per field got slower: 281 to 412 |
+| Draw in blocks of 4 by 2 pixels, which are eight words in a row, for 32 and 24 bits. Use batches for primitives that end at the buffer's edge | million cycles: teapot 1323 to 1024, cube 1113 to 381, textured cube 1190 to 375, `basic` 1128 to 367, small plain sprites 2709 to 311. `font` +2%, `textures` +6% |
 
 ## Tried and undone
