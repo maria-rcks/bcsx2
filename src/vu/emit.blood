@@ -25,9 +25,34 @@ fn Asm.word_at(mut a: Asm, store: bool, r: u32, base: u32, off: u32) {
     a.out.push_u32_le(off)
 }
 
-/// d = n op one of the numbers in the state, on words. arm64 loads it into register 5 first.
+/// arm64 has registers to spare, so these numbers stay in v8 to v15 while machine code runs: the bits
+/// of the exponent, where a lost carry can show, the largest usual number, and five for `vu_sum` and
+/// `vu_check`.
+const VU_KEPT: [u32; 8] = [0x7f800000, 0x7f0000, 0x7f7ffffd, 0x0c800000, 0x8b000000, 0xf4000000, 0x73000000, 0xf27ffffd]
+const KEPT_EXPONENT: u32 = 8
+const KEPT_CARRY: u32 = 9
+const KEPT_LIMIT: u32 = 10
+/// The exponent 25, and what an exponent is taken from and added to for the two powers of two of a sum.
+const KEPT_LEAST: u32 = 11
+const KEPT_UP: u32 = 12
+const KEPT_DOWN: u32 = 13
+/// Added to the size of a result, everything from exponent 26 up to the largest usual number comes out
+/// at most as large as the second one.
+const KEPT_MOVE: u32 = 14
+const KEPT_USUAL: u32 = 15
+/// Register d = `x` in all four fields, through whole-number register `t`. Only for arm64.
+fn Asm.vu_keep(mut a: Asm, d: u32, t: u32, x: u32) {
+    a.imm(t, x.to_u64())
+    a.i(0x4e040c00 | (t << 5) | d)
+}
+
+/// d = n op one of the numbers in the state, on words. arm64 loads it into register 5 first, or has
+/// it already.
 fn Asm.vu_with(mut a: Asm, op: Vop, d: u32, n: u32, state: u32, off: u32) {
     if a.arm {
+        if off == VU_EXPONENT { return a.q(op, 2, d, n, KEPT_EXPONENT) }
+        if off == VU_CARRY { return a.q(op, 2, d, n, KEPT_CARRY) }
+        if off == VU_LIMIT { return a.q(op, 2, d, n, KEPT_LIMIT) }
         a.q_get_at(5, state, off)
         return a.q(op, 2, d, n, 5)
     }
@@ -58,6 +83,12 @@ fn Asm.vu_test(mut a: Asm, any: bool, n: u32, mask: u32) -> u32 {
     // Four halves in one register: xtn v4.4h, n.4s; fmov x16, d4
     a.i(0x0e612800 | (n << 5) | 4)
     a.i(0x9e660000 | (4u32 << 5) | t0)
+    if mask == 15 {
+        // cbnz x16 or cbz x16
+        let at = a.here()
+        a.i((if any { 0xb5000000u32 } else { 0xb4000000 }) | t0)
+        return at
+    }
     if mask == 0 {
         // tst xzr, xzr
         a.i(0xea1f03ff)
@@ -65,7 +96,6 @@ fn Asm.vu_test(mut a: Asm, any: bool, n: u32, mask: u32) -> u32 {
     }
     // tst x16 with those that count
     a.i(0xf2000000 | match mask {
-        15 => 0
         // One in two, or a run of ones that is turned round to its place.
         5 => 0x00003c00
         10 => 0x00103c00
@@ -76,11 +106,6 @@ fn Asm.vu_test(mut a: Asm, any: bool, n: u32, mask: u32) -> u32 {
             0x400000 | (((64 - first * 16) & 63) << 16) | ((size * 16 - 1) << 10)
         }
     } | (t0 << 5) | 31)
-    // All of them: tst x16, x16
-    if mask == 15 {
-        let at = a.out.len() - 4
-        a.out.put_u32_le(at, 0xea00001f | (t0 << 16) | (t0 << 5))
-    }
     a.jump_if(if any { .Ne } else { .Eq })
 }
 
@@ -92,9 +117,16 @@ fn Asm.vu_product(mut a: Asm, state: u32, mask: u32, round: bool, mut made: VuMa
     // shows when bits 16 to 22 are zero, unless the second factor ends in 16 zeros, for then there is
     // no digit that could carry. Both at once: its low bits are more than those.
     a.q_multiply_words(3, 0, 1)
-    a.vu_with(.And, 3, 3, state, VU_CARRY)
-    a.vu_with(.And, 4, 1, state, VU_LOW)
-    a.q(.Greater, 2, 3, 4, 3)
+    if a.arm {
+        // cmtst: all ones where a bit from 16 to 22 is set. Then the second factor without those fields,
+        // of which the test only sees the low 16 bits.
+        a.rrr(0x4ea08c00, 3, 3, KEPT_CARRY)
+        a.q(.AndNot, 2, 3, 1, 3)
+    } else {
+        a.vu_with(.And, 3, 3, state, VU_CARRY)
+        a.vu_with(.And, 4, 1, state, VU_LOW)
+        a.q(.Greater, 2, 3, 4, 3)
+    }
     let on = a.vu_test(false, 3, mask)
     a.mov(a.plan.t1, state)
     made.calls.push(a.here())
@@ -104,9 +136,11 @@ fn Asm.vu_product(mut a: Asm, state: u32, mask: u32, round: bool, mut made: VuMa
 }
 
 /// v2 = v0 + v1. First each loses the bits that the console's adder doesn't see: those more than one
-/// place below the last one of the other, if that is larger. Adding and taking away a power of two
-/// does it, one place below the larger number's own and with the sign of the smaller.
-/// x86-64 has it sooner with a mask.
+/// place below the last one of the other, if that is larger. x86-64 does it with a mask.
+///
+/// arm64 moves both by the same power of two, so that the larger one's last bit is worth 2. Then what
+/// has to go is what stands behind the point, `frintz` drops it, and the sum is moved back. Only for
+/// exponents from 25 on: below, the powers don't exist. `vu_check` sends such results out.
 fn Asm.vu_sum(mut a: Asm, state: u32) {
     if !a.arm {
         a.vu_with(.And, 2, 0, state, VU_EXPONENT)
@@ -121,19 +155,21 @@ fn Asm.vu_sum(mut a: Asm, state: u32) {
         a.vu_mask(0, 2, state)
         return a.q(.FAdd, 2, 2, 0, 1)
     }
-    a.vu_with(.And, 2, 0, state, VU_EXPONENT)
-    a.vu_with(.And, 3, 1, state, VU_EXPONENT)
-    // For v1, where the exponent of v0 is at least 2 more, and else nothing is added.
-    a.q(.Sub, 2, 4, 2, 3)
-    a.vu_with(.Greater, 4, 4, state, VU_FAR)
-    a.vu_with(.Add, 5, 2, state, VU_MINUS)
-    a.vu_cut(1, state)
-    a.q(.Sub, 2, 4, 3, 2)
-    a.vu_with(.Greater, 4, 4, state, VU_FAR)
-    a.vu_with(.Add, 5, 3, state, VU_MINUS)
-    a.vu_cut(0, state)
-    a.q(.FAdd, 2, 2, 0, 1)
+    a.q(.And, 2, 3, 0, KEPT_EXPONENT)
+    a.q(.And, 2, 4, 1, KEPT_EXPONENT)
+    a.q(.Max, 2, 3, 3, 4)
+    a.q(.Max, 2, 3, 3, KEPT_LEAST)
+    a.q(.Sub, 2, 4, KEPT_UP, 3)
+    a.q(.Add, 2, 5, 3, KEPT_DOWN)
+    a.q(.FMul, 2, 2, 0, 4)
+    a.q(.FMul, 2, 4, 1, 4)
+    a.q_cut(2, 2)
+    a.q_cut(4, 4)
+    a.q(.FAdd, 2, 2, 2, 4)
+    a.q(.FMul, 2, 2, 2, 5)
 }
+/// d = n without what stands behind the point. Only for arm64: frintz.
+fn Asm.q_cut(mut a: Asm, d: u32, n: u32) { a.i(0x4ea19800 | (n << 5) | d) }
 /// Clears the lowest `by` bits of `v`: none for a negative number, and all from 24 on.
 fn Asm.vu_mask(mut a: Asm, v: u32, by: u32, state: u32) {
     a.vu_with(.Greater, 4, by, state, VU_23)
@@ -145,24 +181,27 @@ fn Asm.vu_mask(mut a: Asm, v: u32, by: u32, state: u32) {
     a.q_shift_each(.Left, 4, 4, 5)
     a.q(.And, 2, v, v, 4)
 }
-/// Cuts `v` with the powers of two in register 5 where register 4 is set.
-fn Asm.vu_cut(mut a: Asm, v: u32, state: u32) {
-    a.q(.And, 2, 4, 4, 5)
-    a.vu_with(.And, 5, v, state, VU_SIGNS)
-    a.q(.Or, 2, 4, 4, 5)
-    a.q(.FAdd, 2, v, v, 4)
-    a.q(.FSub, 2, v, v, 4)
-    // Zero has lost its sign on the way.
-    a.q(.Or, 2, v, v, 5)
-}
-
 /// Turns the sign of all fields of `v` round. Uses register 5.
-fn Asm.vu_negate(mut a: Asm, v: u32, state: u32) { a.vu_with(.Xor, v, v, state, VU_SIGNS) }
+fn Asm.vu_negate(mut a: Asm, v: u32, state: u32) { if a.arm { a.i(0x6ea0f800 | (v << 5) | v) } else { a.vu_with(.Xor, v, v, state, VU_SIGNS) } }
 
+/// d = n without its sign.
+fn Asm.vu_size(mut a: Asm, d: u32, n: u32, state: u32) { if a.arm { a.i(0x4ea0f800 | (n << 5) | d) } else { a.vu_with(.And, d, n, state, VU_ABS) } }
 /// Register 3 = where the size of v2 is above the largest usual number.
 fn Asm.vu_large(mut a: Asm, state: u32) {
-    a.vu_with(.And, 3, 2, state, VU_ABS)
+    a.vu_size(3, 2, state)
     a.vu_with(.Greater, 3, 3, state, VU_LIMIT)
+}
+
+/// Register 3 = where v2 is above the largest usual number or too small: zero, and on arm64 all that
+/// `vu_sum` can't be trusted with.
+fn Asm.vu_unusual(mut a: Asm, state: u32) {
+    a.vu_size(3, 2, state)
+    if a.arm {
+        a.q(.Add, 2, 3, 3, KEPT_MOVE)
+        return a.q(.Greater, 2, 3, 3, KEPT_USUAL)
+    }
+    a.vu_with(.Add, 3, 3, state, VU_EXPONENT)
+    a.vu_with(.Greater, 3, 3, state, VU_USUAL)
 }
 
 /// Leaves when a field of v2 is at the limit of the host's numbers, because the console's go further,
@@ -171,9 +210,7 @@ fn Asm.vu_large(mut a: Asm, state: u32) {
 /// leave too, or 0 for none.
 fn Asm.vu_check(mut a: Asm, state: u32, mask: u32, sum: bool, also: u32, mut made: VuMade) {
     // One comparison finds both: less the smallest normal number, what is below it wraps round.
-    a.vu_with(.And, 3, 2, state, VU_ABS)
-    a.vu_with(.Add, 3, 3, state, VU_EXPONENT)
-    a.vu_with(.Greater, 3, 3, state, VU_USUAL)
+    a.vu_unusual(state)
     if also != 0 { a.q(.Or, 2, 3, 3, also) }
     let fine = a.vu_test(false, 3, mask)
     a.vu_large(state)
@@ -191,10 +228,12 @@ fn Asm.vu_check(mut a: Asm, state: u32, mask: u32, sum: bool, also: u32, mut mad
         a.q(.FEqual, 2, 5, 1, 5)
         a.q(.Or, 2, 4, 4, 5)
     }
-    // Those with an exponent aren't zeros.
-    a.vu_with(.And, 3, 2, state, VU_EXPONENT)
-    a.q_zero(5)
-    a.q(.Equal, 2, 3, 3, 5)
+    // Those with an exponent aren't zeros. For a sum on arm64 they have to leave too.
+    if sum && a.arm { a.vu_unusual(state) } else {
+        a.vu_with(.And, 3, 2, state, VU_EXPONENT)
+        a.q_zero(5)
+        a.q(.Equal, 2, 3, 3, 5)
+    }
     a.q(.AndNot, 2, 3, 3, 4)
     let under = a.vu_test(true, 3, mask)
     if made.slots && !sum { made.unders.push(under) } else { made.outs.push(under) }
@@ -436,8 +475,12 @@ fn Asm.vu_larger(mut a: Asm, larger: bool) {
 }
 
 /// The routine for lost carries: v0 and v1 are the factors and v2 their product cut off, which comes
-/// back one lower where the console loses a carry that shows. The state is in t1. All else is kept,
-/// except for registers 3 to 5.
+/// back one lower where the console loses a carry that shows. Register 3 has all ones where that is
+/// possible, and other numbers on arm64. The state is in t1. All else is kept, except for registers 3 to 5 and t0.
+///
+/// A first factor without its low 16 bits, such as 0, 1.0 and 0.5, has rows of only zeros or only ones,
+/// and loses a carry whenever a digit is negative: when the second one has a bit at an odd place there.
+/// Matrices are full of those, so they have a way of their own.
 @overflow(wrap)
 pub fn Asm.vu_carry_routine(mut a: Asm) {
     let state = a.plan.t1
@@ -446,6 +489,23 @@ pub fn Asm.vu_carry_routine(mut a: Asm) {
         r[i.to_u64()] = i + if a.arm { 16 } else { 6 }
         a.q_put_at(r[i.to_u64()], state, VU_SPARE + i * 16)
     }
+    // On arm64 it has the low bits of the second factor there: cmtst with themselves.
+    if a.arm {
+        a.q_shift(.Left, 2, 3, 3, 16)
+        a.rrr(0x4ea08c00, 3, 3, 3)
+    }
+    a.vu_with(.And, 4, 0, state, VU_LOW)
+    a.q_zero(5)
+    a.q(.Greater, 2, 4, 4, 5)
+    a.q(.And, 2, 4, 4, 3)
+    let usual = a.vu_test(true, 4, 15)
+    a.vu_from(4, 0xaaaa)
+    a.q(.And, 2, r[2], 1, 4)
+    a.q(.Greater, 2, r[2], r[2], 5)
+    a.q_shift(.Right, 2, r[2], r[2], 31)
+    let quick = a.jump()
+    let tree = a.here()
+    a.aim(usual, tree)
     // Only the low 16 bits of everything count, so each word holds two rows. Row i is the first factor
     // times digit i, moved up by 2i. Digit i, moved like that, is the bits 2i and 2i - 1 of the second
     // factor less bit 2i + 1, each in its place. A negative row is one less, and the ones for it are
@@ -505,6 +565,8 @@ pub fn Asm.vu_carry_routine(mut a: Asm) {
     a.vu_with(.And, s4, s4, state, VU_LOW)
     a.q(.Add, 2, r[2], r[0], s4)
     a.q_shift(.Right, 2, r[2], r[2], 16)
+    let shows = a.here()
+    a.aim(quick, shows)
     // It shows when all bits below the result are zero down to bit 16: 16 to 22, and 23 as well
     // when the product has 48 bits. Then the exponents of the factors add up to 126 more.
     let ma = r[3]
@@ -565,34 +627,30 @@ fn Asm.vu_clip(mut a: Asm, op: u32, state: u32) {
 /// The same for x, y and z in register 0 and w in all fields of register 1.
 @overflow(wrap)
 fn Asm.vu_clip_of(mut a: Asm, state: u32) {
-    let t0 = a.plan.t0
     let t2 = a.plan.t2
     // Sizes as whole numbers. What is too small for a normal number counts as zero, and zero is
     // beyond nothing.
-    for (d, n) in [(2u32, 0u32), (1u32, 1u32)] {
-        a.q_shift(.Left, 2, d, n, 1)
-        a.q_shift(.Right, 2, d, d, 1)
-    }
+    a.vu_size(2, 0, state)
+    a.vu_size(1, 1, state)
     a.q_get_at(3, state, VU_MANTISSA)
     a.q(.Max, 2, 1, 1, 3)
     a.q(.Greater, 2, 2, 2, 1)
-    // The negative ones first, then the others.
-    for negative in [true, false] {
-        a.q(if negative { .And } else { .AndNot }, 2, 3, 2, 0)
-        a.q_signs(t2, 3)
-        a.alu_imm(.And, t2, t2, 7)
-        a.shift(.Left, true, t2, t2, 3)
-        // Bits 0, 1 and 2 go to 0, 2 and 4: a table of bytes.
-        a.imm(t0, 0x1514111005040100)
-        a.shift_by(.Right, true, t2, t0, t2)
-        a.alu_imm(.And, t2, t2, 0x15)
-        if negative {
-            a.shift(.Left, true, t2, t2, 1)
-            a.word_at(true, t2, state, VU_SPARE)
-        }
+    // Each field has its bit, and twice that when it is negative.
+    a.q_get_at(4, state, VU_CLIP_BITS)
+    a.q_shift(.Signed, 2, 3, 0, 31)
+    a.q(.And, 2, 3, 3, 4)
+    a.q(.Add, 2, 3, 3, 4)
+    a.q(.And, 2, 3, 3, 2)
+    if a.arm {
+        // addv s3, v3.4s; fmov w, s3
+        a.i(0x4eb1b800 | (3u32 << 5) | 3)
+        return a.i(0x1e260000 | (3u32 << 5) | t2)
     }
-    a.word_at(false, t0, state, VU_SPARE)
-    a.alu(.Or, t2, t2, t0)
+    a.q_words(4, 3, [2, 3, 0, 1])
+    a.q(.Or, 2, 3, 3, 4)
+    a.q_words(4, 3, [1, 0, 3, 2])
+    a.q(.Or, 2, 3, 3, 4)
+    a.vu_field(t2, 3, 0)
 }
 /// t0 = the clip results in t0 moved up, with the six bits in t2 below.
 fn Asm.vu_push_clip(mut a: Asm) {

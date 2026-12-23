@@ -39,12 +39,14 @@ pub shareable extern service Host {
 @target(os: "linux")
 pub shareable extern service HostLinux {
     fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn error_at() -> u64 = "__errno_location"
 }
 
 @target(os: "macos")
 pub shareable extern service HostMac {
     fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "shm_open"
     fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+    fn error_at() -> u64 = "__error"
 }
 
 /// Where each part of the memory begins, in the host's addresses.
@@ -57,17 +59,39 @@ pub shareable extern service HostMac {
     pub vram: u64
 }
 
-/// Maps everything. `.None` when the system refuses.
-pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
+/// The number of the system's last error.
+pub fn last_error() -> u32 needs { std.Unsafe, HostLinux, HostMac } { peek32(if std.os.target() is .MacOs { HostMac.error_at() } else { HostLinux.error_at() }) }
+
+/// Memory of a Mac that several places can show. It needs a name for a moment. Each start takes one of
+/// its own: with one name for all, two that began at the same time got in each other's way, and one of
+/// them had no memory.
+fn mac_memory() -> i32 needs { HostMac } {
+    if std.os.target() is .MacOs { provide { std.mem.Arena } {
+        for _i in 0u32..100u32 {
+            let name = try { std.ffi.CStr.from_str("/bcsx2-${std.perf.now_ns()}")? } catch { _ => return -1 }
+            // To read and write, new, and only if the name is free.
+            let fd = HostMac.shm_open(name, 0xa02, 0o600u32)
+            if fd >= 0 {
+                let _ = HostMac.shm_unlink(name)
+                return fd
+            }
+        }
+    } }
+    -1
+}
+
+/// Maps everything. When the system refuses, `why` says what.
+pub fn Mem.open(mut why: str) -> Option<Mem> needs { std.Unsafe, Host, HostLinux, HostMac } {
     let mac = std.os.target() is .MacOs
     let quiet: i32 = if mac { 0x1002 } else { 0x4022 }
     let base = Host.map(0, 0x100010000, 0, quiet, -1, 0)
-    if base == 0 || base == std.u64.MAX { return .None }
+    if base == 0 || base == std.u64.MAX {
+        why = "no 4 GB of addresses, error ${last_error()}"
+        return .None
+    }
     let fd: i32 = -1
     if std.os.target() is .MacOs {
-        let _ = HostMac.shm_unlink(c"/bcsx2-memory")
-        fd = HostMac.shm_open(c"/bcsx2-memory", 0xa02, 0o600u32)
-        let _ = HostMac.shm_unlink(c"/bcsx2-memory")
+        fd = mac_memory()
     } else {
         fd = HostLinux.memfd(c"bcsx2", 0)
     }
@@ -77,7 +101,11 @@ pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
     let vu_at = iop_at + IOP_RAM_SIZE
     let vram_at = vu_at + 0x10000
     let whole = vram_at + 0x440000
-    if fd < 0 || Host.truncate(fd, whole.to_i64()) != 0 { return .None }
+    if fd < 0 || Host.truncate(fd, whole.to_i64()) != 0 {
+        why = "no shared memory, error ${last_error()}"
+        return .None
+    }
+    why = "the memory couldn't be shown at its places"
     for place in [0u64, 0x20000000u64, 0x30000000u64, 0x80000000u64, 0xa0000000u64] {
         if Host.map(base + place, RAM_SIZE, 3, 0x11, fd, 0) != base + place { return .None }
     }
@@ -87,6 +115,7 @@ pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
     }
     let rest = Host.map(0, 0x450000, 3, 1, fd, vu_at.to_i64())
     if rest == std.u64.MAX { return .None }
+    why = ""
     .Some(Mem { base, ram: base, pad: base + 0x70000000, iop: base + 0x1c000000, vu: rest, vram: rest + 0x10000 })
 }
 

@@ -160,8 +160,9 @@ fn begin(mut m: Machine, o: Options, disc: str, cards: Vec<str>) -> str needs { 
 fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, Metal, std.tasks.Tasks } {
     let disc = if o.window && o.path.is_empty() { chosen_disc() } else { o.disc.clone() }
     if o.window && o.path.is_empty() && disc.is_empty() { return 0 }
-    let .Some(mem) = Mem.open() else {
-        std.sys.Stdio.eprintln("bcsx2: the system gave no memory")
+    let why = ""
+    let .Some(mem) = Mem.open(mut why) else {
+        std.sys.Stdio.eprintln("bcsx2: the system gave no memory: $why")
         return 1
     }
     let m = Machine.new(mem)
@@ -176,14 +177,20 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let _ = std.sys.Stdio.write_out(m.disc_listing()) ?? ()
         return 0
     }
-    if !o.interpret && !m.jit_open(true) { std.sys.Stdio.eprintln("bcsx2: no executable memory, so this will be slow") }
+    if !o.interpret && !m.jit_open(true) { std.sys.Stdio.eprintln("bcsx2: ${m.jit.refused}, error ${last_error()}, so this will be slow") }
     m.jit.single = o.single
     if o.compare {
-        let .Some(second) = Mem.open() else { return 1 }
+        let .Some(second) = Mem.open(mut why) else {
+            std.sys.Stdio.eprintln("bcsx2: the system gave no memory for the second console: $why")
+            return 1
+        }
         let check = Machine.new(second)
         // Two consoles can't share a memory card.
         let _ = begin(mut check, o, disc, [])
-        if !check.jit_open(false) { return 1 }
+        if !check.jit_open(false) {
+            std.sys.Stdio.eprintln("bcsx2: the second console: ${check.jit.refused}, error ${last_error()}")
+            return 1
+        }
         check.vu.native.twice = true
         let done: u64 = 0
         let since = std.perf.now_ns()
