@@ -37,7 +37,8 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 | Triangles and sprites cover the pixels whose upper left corner is inside, with the left and upper edge and without the right and lower | assumed (program 1) |
 | Lines take the nearest pixel in each step along the longer direction and leave out the last | assumed (1) |
 | Points take the nearest pixel | assumed (1) |
-| AA1 adds the pixels just outside, with their coverage as alpha, always blended and without writing depth | assumed (1) |
+| AA1 adds the pixels just outside, always blended and without writing depth. They count with their coverage, or, when the primitive is blended anyway, with their own alpha times the coverage | assumed (1). The dungeon game of glampert's ps2-homebrew draws its flames like that: with the coverage in place of the alpha, black lines surround every particle |
+| The alpha test looks at the pixel's own alpha, not at its coverage | assumed (1), for the same reason: the clear edges of those particles have to fail |
 
 ## Values inside a primitive
 

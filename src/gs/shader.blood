@@ -114,11 +114,13 @@ static uint mixed(constant State &d, uint texel, uint rgba) {
   for (uint s = 0; s < 24; s += 8) out |= capped((((texel >> s) & 255) * ((rgba >> s) & 255) >> 7) + add) << s;
   return out;
 }
-static uint blended(constant State &d, uint now, uint old, int x, int y, bool soft) {
-  bool blend = ((d.mode & 64) || soft) && (!d.only_high || (now >> 31));
+static uint blended(constant State &d, uint now, uint old, int x, int y, uint cover) {
+  bool blend = ((d.mode & 64) || cover) && (!d.only_high || (now >> 31));
   uint out = (now & 0xff000000) | d.force;
   if (!blend && !d.dither) return (now & 0xffffff) | out;
-  int c = d.c == 0 ? int(now >> 24) : d.c == 1 ? int(old >> 24) : d.fix;
+  // A soft edge is mixed in as far as it is covered. Its own alpha still counts if it is blended anyway.
+  uint weight = !cover ? now >> 24 : d.mode & 64 ? (now >> 24) * cover >> 7 : cover;
+  int c = d.c == 0 ? int(weight) : d.c == 1 ? int(old >> 24) : d.fix;
   int more = d.dither ? d.dither_by[(y & 3) * 4 + (x & 3)] : 0;
   for (uint i = 0; i < 24; i += 8) {
     int s = int((now >> i) & 255), t = int((old >> i) & 255), n = s;
@@ -194,7 +196,6 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
     for (uint i = 0; i < 3; i++) out |= ((f * ((rgba >> (i * 8)) & 255) >> 8) + ((255 - f) * d.fog[i] >> 8)) << (i * 8);
     rgba = out;
   }
-  if (soft) rgba = (rgba & 0xffffff) | (p.cover << 24);
   uint a = rgba >> 24, r = d.alpha_ref, keep = d.keep; bool write_z = d.z_write && !soft, write_c = true;
   bool ok = d.alpha_test == 0 ? false : d.alpha_test == 1 ? true : d.alpha_test == 2 ? a < r : d.alpha_test == 3 ? a <= r :
     d.alpha_test == 4 ? a == r : d.alpha_test == 5 ? a >= r : d.alpha_test == 6 ? a > r : a != r;
@@ -206,7 +207,7 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
   uint old = pass.fb.bits == 24 ? (color & 0xffffff) | 0x80000000 : color;
   if (d.there != 0 && pass.fb.bits != 24 && (old >> 31) + 1 != d.there) return o;
   if (write_c) {
-    uint n = (blended(d, rgba, old, x, y, soft) & ~keep) | (old & keep);
+    uint n = (blended(d, rgba, old, x, y, p.cover) & ~keep) | (old & keep);
     o.color = pass.fb.bits == 16 ? n & 0x80f8f8f8 : pass.fb.bits == 24 ? (n & 0xffffff) | (color & 0xff000000) : n;
   }
   if (write_z) o.depth = z | (depth & (pass.zb.bits == 24 ? 0xff000000 : 0));
