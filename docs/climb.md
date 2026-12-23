@@ -1,6 +1,6 @@
 # The climb of the software renderer
 
-Every change has to leave all recordings and 40 tapes of random commands bit for bit the same as `bcsx2 play --simple`, which draws one pixel at a time. Measured are user cycles (`perf stat -e cycles:u`) of `bcsx2 play --times 3 TAPE`, divided by 3, the lowest of three rounds with old and new in turn, on a 4-core AMD EPYC VM. The first change was still measured in time, which drifts by 60% there. One tape is 61 fields.
+Every change has to leave all recordings and 40 tapes of random commands bit for bit the same as `bcsx2 play --simple`, which draws one pixel at a time. Measured are user cycles (`perf stat -e cycles:u`) on a 4-core AMD EPYC VM, old and new in turn. The first change was still measured in time, which drifts by 60% there. The same program differs from itself by up to 9% in the lowest of 3 rounds, and by 2 to 7% in the mean of the fastest quarter of 16 to 20 short runs, because every process gets other memory pages. A win has to be larger than that. One tape is 61 fields.
 
 No opponent has been measured yet.
 
@@ -15,3 +15,7 @@ On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217
 | The same blocks for 16-bit pictures and depth, whose words hold two blocks each, so the row path is gone. Mipmaps with a single level count as none | `clut` 3771 to 764, `textures` 1479 to 544, `font` 393 to 172, `fb` 1283 to 803, others 1 to 10% less |
 
 ## Tried and undone
+
+| Change | What happened |
+|---|---|
+| Test the depth first, drop blocks without visible pixels, and work out color, texture place and fog in a loop each, only for the rest | 2 to 6% fewer instructions in most tapes, but no difference in cycles beyond the noise: small sprites -5.6%, then -0.1%. Copying every block even when none was dropped cost 10 to 25% in flat pictures. Worth another try with scenes that hide much more |
