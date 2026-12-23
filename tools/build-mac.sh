@@ -74,8 +74,11 @@ if [ -f game.iso ]; then
   nice -n 10 ./bcsx2 --press 1500:64 --press 1506:0 --press 1600:16384 --press 1606:0 --press 1680:16384 --press 1686:0 \
     --press 4900:64 --press 4920:0 --press 5000:16384 --press 5006:0 --seconds 90 --within 14000 --log \
     --part title:901:1490 --part map:4301:4890 --part level:5061:9999 --disc game.iso 2>&1 | grep -E "^(ms,|title|map|level)|thousand instr|^bcsx2:" || echo "FAIL the game didn't run"
-  echo "== the same at its own speed, in a window without focus, for 15 s"
-  ./bcsx2 --background --seconds 15 --part start:120:900 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+  echo "== the same at its own speed, in a window without focus or sound, for 5 s"
+  # Without sound. The first five seconds are as somebody sees them who starts it, with the graphics card.
+  ./bcsx2 --background --mute --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+  echo "== and with the processor's cores"
+  ./bcsx2 --background --mute --hands 3 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" || echo "FAIL the window didn't run"
 fi
 for p in int mem float; do
   [ -f programs/bench-ee-$p.elf ] && nice -n 10 ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p: /"
