@@ -7,8 +7,6 @@ pub struct VuPort {
     pub vif: [Vif; 2] = [Vif {}, Vif {}]
     /// Where the next VCALLMSR starts.
     pub start_at: u32 = 0
-    /// VIF1 holds back path 3.
-    pub path3_masked: bool = false
     /// The packet that VU1 sends on path 1: its next quadword and how many are left.
     pub kick_at: u32 = 0
     pub kick_left: u32 = 0
@@ -16,7 +14,7 @@ pub struct VuPort {
 }
 
 /// How long a unit runs at a time, in cycles, while nobody asks for its state.
-const SLICE: u64 = 256
+pub const SLICE: u64 = 256
 
 /// Starts unit `which` at instruction `pc`.
 pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
@@ -29,7 +27,11 @@ pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
 pub fn Machine.vu_due(mut m: Machine) needs { std.Unsafe, Host } {
     m.vu_catch_up(0)
     m.vu_catch_up(1)
-    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.kick_left > 0 { m.plan(.Vu, SLICE) }
+    for which in 0u32..2u32 {
+        let w = which.to_u64()
+        if m.vu.vif[w].waits && !m.vu.unit[w].running { m.vif_wake(which) }
+    }
+    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.kick_left > 0 || m.vu.vif[0].waits || m.vu.vif[1].waits { m.plan(.Vu, SLICE) }
 }
 
 /// Runs unit `which` up to now.

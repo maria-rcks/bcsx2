@@ -164,6 +164,7 @@ fn vif_room(which: u32) -> u32 { if which == 0 { 32 } else { 64 } }
 pub fn Machine.vif_feed(mut m: Machine, which: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
     let took: u32 = 0
+    if m.vu.vif[w].waits { m.vif_run(which) }
     while took < n {
         // A packet for the graphics chip goes there straight from memory.
         if w == 1 && m.vu.vif[1].direct() && m.vu.vif[1].count == 0 && !m.vu.vif[1].stalled() {
@@ -238,7 +239,7 @@ fn Machine.vif_run(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
 
 /// What a command does at once, or prepares.
 @overflow(wrap)
-fn Machine.vif_begin(mut m: Machine, which: u32, code: u32) {
+fn Machine.vif_begin(mut m: Machine, which: u32, code: u32) needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
     let imm = code & 0xffff
     let num = (code >> 16) & 0xff
@@ -263,7 +264,7 @@ fn Machine.vif_begin(mut m: Machine, which: u32, code: u32) {
         0x03 if one => m.vu.vif[w].base = imm & 0x3ff
         0x04 => m.vu.vif[w].itops = imm & 0x3ff
         0x05 => m.vu.vif[w].mode = imm & 3
-        0x06 if one => m.vu.path3_masked = (imm & 0x8000) != 0
+        0x06 if one => m.gif_mask((imm & 0x8000) != 0)
         0x07 => {
             m.vu.vif[w].mark = imm
             m.vu.vif[w].stat |= VIF_MARKED
@@ -297,10 +298,12 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
     match cmd {
         0x10 | 0x11 | 0x13 | 0x14 | 0x15 | 0x17 => {
             // They wait for the program, and some also for packets that are on their way.
-            let packets = cmd == 0x11 || cmd == 0x13 || cmd == 0x15
             m.vu_catch_up(which)
-            if m.vu.unit[w].running || (packets && m.vu.kick_left > 0) {
-                m.vu.vif[w].waits = true
+            let packets = cmd == 0x11 || cmd == 0x13 || cmd == 0x15
+            let sending = m.vu.kick_left > 0 || m.gs.gif.paths[0].open || m.gs.gif.paths[1].open
+            let third = m.gs.gif.paths[2].open || (m.dmac.ch[GIF].chcr & 0x100) != 0
+            if m.vu.unit[w].running || (packets && sending) || (cmd == 0x13 && third && !m.gs.gif.holds_path3()) {
+                m.vif_waits(which)
                 return false
             }
             if cmd == 0x14 || cmd == 0x15 { m.vif_start(which, code & 0xffff) } else if cmd == 0x17 { m.vif_start(which, m.vu.unit[w].pc) }
@@ -325,7 +328,7 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
         0x4a => {
             m.vu_catch_up(which)
             if m.vu.unit[w].running {
-                m.vu.vif[w].waits = true
+                m.vif_waits(which)
                 return false
             }
             let code_at = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
@@ -346,7 +349,7 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
             while m.vu.vif[w].num > 0 && m.vu.vif[w].count >= 4 {
                 for i in 0u32..4u32 { poke32(at + (i * 4).to_u64(), m.vu.vif[w].queue[((m.vu.vif[w].first + i) & 255).to_u64()]) }
                 if m.gif_feed(2, at, 1) == 0 {
-                    m.vu.vif[w].waits = true
+                    m.vif_waits(which)
                     return false
                 }
                 m.vu.vif[w].first = m.vu.vif[w].first + 4
@@ -357,6 +360,12 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
         }
         _ => true
     }
+}
+
+/// The command can't go on now. It is tried again when the program ends, and from time to time.
+fn Machine.vif_waits(mut m: Machine, which: u32) {
+    m.vu.vif[(which & 1).to_u64()].waits = true
+    if !m.planned(.Vu) { m.plan(.Vu, SLICE) }
 }
 
 /// Starts a program with the data that was unpacked for it. VIF1 then turns to its other buffer.

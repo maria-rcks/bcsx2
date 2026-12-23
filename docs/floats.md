@@ -33,7 +33,7 @@ The rest is kept as a sum and its carries, doubled before each digit, and compar
 
 **Not solved:** 1 / 0x4096cbe4, 1 / 0x410297f3 and 1 / 0x5eadbeef are one too small. They are the three lines of `vu/lower/efu` that differ. Other widths, starts, signs of the rest, limits that depend on the divisor's upper bits, a last correction, and digits picked in groups of 2 to 4 were tried and don't give all 49 either. Rounding to the nearest is right for about 38.
 
-The main processor's `f_div` and `f_sqrt` still round to the nearest, because its translated code does. All its recorded results agree with that, but one quotient that was measured on a console doesn't (0x3ecccccd / 0x40400000 = 0x3e088888), so they should change together.
+The main processor's `f_div` and `f_sqrt` still round to the nearest, as its translated code does. All its recorded results agree with that, but one quotient that was measured on a console doesn't (0x3ecccccd / 0x40400000 = 0x3e088888), so they should change together.
 
 ## The elementary functions
 
