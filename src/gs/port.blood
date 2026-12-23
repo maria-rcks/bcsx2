@@ -47,6 +47,9 @@ pub struct GsPort {
     pub any_touched: bool = false
     /// Nanoseconds in which the main thread waited for the card.
     pub waited: u64 = 0
+    /// Pictures that weren't shown because the card was still busy, in all and in a row.
+    pub left_out: u64 = 0
+    pub behind: u32 = 0
     pub simple: bool = false
     /// How the texture is read (`Texture.way`), and whose rows are listed, up to which.
     pub how_sampled: u32 = 2
@@ -94,6 +97,20 @@ pub struct GsPort {
     pub upload_order: [u32; 64] = [0; 64]
     pub upload_start: [u64; 64] = [0; 64]
 
+    /// The chip's clock (clock.blood): whether there is one, what time it is on the console, when the newest data
+    /// is there, when everything is drawn, and when the newest primitive began.
+    pub timed: bool = false
+    pub time: u64 = 0
+    pub arrived: u64 = 0
+    pub clock: u64 = 0
+    pub begun: u64 = 0
+    /// How many quadwords came, and for the newest 16 when the chip got to them.
+    pub arrivals: u64 = 0
+    pub passed: [u64; 16] = [0; 16]
+    /// When each path is free again.
+    pub free_at: [u64; 3] = [0; 3]
+    pub coming: Vec<Saying> = []
+
     pub move_: Transfer = Transfer {}
     pub count: Count = Count {}
     pub tape: Tape = Tape {}
@@ -131,6 +148,11 @@ pub fn GsPort.reset(mut g: GsPort) {
     g.now = Vertex {}
     g.csr = CSR_START | (g.csr & 0x3000)
     g.imr = 0xff00
+    g.coming.clear()
+    g.clock = 0
+    g.begun = 0
+    g.passed = [0; 16]
+    g.free_at = [0; 3]
     g.stale = true
 }
 
@@ -162,8 +184,9 @@ pub fn Machine.gs_read(mut m: Machine, address: u32) -> u64 {
     m.gs.read(address)
 }
 pub fn Machine.gs_write(mut m: Machine, address: u32, x: u64) needs { std.Unsafe, Host } {
+    m.gs.at_time(m.cpu.cycles)
     m.gs.write_display(address, x)
-    if m.gs.gif.stalled && (m.gs.csr & CSR_SIGNAL) == 0 {
+    if m.gs.gif.stalled && !m.gs.signal_pending() {
         // The second SIGNAL was only waiting for the first to be seen.
         m.gs.gif.stalled = false
         m.gs.let_go()
@@ -174,6 +197,7 @@ pub fn Machine.gs_write(mut m: Machine, address: u32, x: u64) needs { std.Unsafe
 /// Raises the interrupt when something new happened that isn't masked, and wakes the channels that
 /// had to wait.
 pub fn Machine.gs_news(mut m: Machine) {
+    m.plan_at(.Gs, if m.gs.coming.len() > 0 { m.gs.coming[0].at } else { NEVER })
     if (m.gs.news & ~(m.gs.imr >> 8) & 0x1f) != 0 { m.raise(0) }
     m.gs.news = 0
     if m.gs.gif.come_again {
@@ -192,8 +216,12 @@ pub fn Machine.gif_feed(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs
     out
 }
 fn Machine.gif_feed_work(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    // Vector unit 1 runs in slices, so it may be a little ahead of the main processor.
+    let ahead = path == 1 && m.vu.unit[1].running && m.vu.unit[1].time > m.cpu.cycles
+    m.gs.at_time(if ahead { m.vu.unit[1].time } else { m.cpu.cycles })
+    let before = m.gs.coming.len()
     let took = m.gs.feed(path, at, n)
-    if m.gs.news != 0 || m.gs.gif.come_again { m.gs_news() }
+    if m.gs.news != 0 || m.gs.gif.come_again || m.gs.coming.len() != before { m.gs_news() }
     took
 }
 /// `n` times 16 bytes from the graphics chip's memory to `at`.
@@ -209,8 +237,19 @@ fn Machine.gs_download_work(mut m: Machine, at: u64, n: u32) -> u32 needs { std.
     n
 }
 /// The interface's own registers, 0x10003000 to 0x100030a0.
-pub fn Machine.gif_read(mut m: Machine, address: u32) -> u32 { m.gs.gif.read(address) }
+pub fn Machine.gif_read(mut m: Machine, address: u32) -> u32 {
+    let x = m.gs.gif.read(address)
+    if (address & 0xff) == 0x20 && (x & 0x200) == 0 {
+        // A path whose data the chip hasn't got to yet is still busy.
+        for i in 0u32..3u32 { if m.gs.free_at[i.to_u64()] > m.cpu.cycles && (x & 0x200) == 0 {
+            x |= 0x200 | ((i + 1) << 10)
+            m.unsteady = true
+        } }
+    }
+    x
+}
 pub fn Machine.gif_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe, Host } {
+    m.gs.at_time(m.cpu.cycles)
     m.gs.gif.write(address, x)
     if (address & 0xff) == 0 && (x & 1) != 0 { m.gs.kicked = [] }
     if m.gs.tape.on { m.gs.tape.interface(address, x) }
@@ -219,10 +258,14 @@ pub fn Machine.gif_write(mut m: Machine, address: u32, x: u32) needs { std.Unsaf
 }
 /// Masks path 3 for the vector interface (MSKPATH3), or lets it go on.
 pub fn Machine.gif_mask(mut m: Machine, on: bool) needs { std.Unsafe, Host } {
+    m.gs.at_time(m.cpu.cycles)
     m.gs.gif.vif_mask = on
     m.gs.let_go()
     m.gs_news()
 }
 
-/// The time that was planned with `Event.Gs` has come.
-pub fn Machine.gs_due(mut m: Machine) needs { std.Unsafe, Host } { m.miss("gs.event") }
+/// The time that was planned with `Event.Gs` has come: the chip got to a FINISH, SIGNAL or LABEL.
+pub fn Machine.gs_due(mut m: Machine) needs { std.Unsafe, Host } {
+    let _ = m.gs.speak(m.cpu.cycles)
+    m.gs_news()
+}

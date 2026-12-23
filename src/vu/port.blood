@@ -108,6 +108,9 @@ fn Machine.vu_kick(mut m: Machine) needs { std.Unsafe, Host } {
     if busy > m.vu.unit[1].time { m.vu.unit[1].time = busy }
     m.vu.unit[1].kick_until = m.vu.unit[1].time + size.to_u64() * 2
     m.vu_kick_on()
+    // The graphics chip may need longer to draw it.
+    let through = m.gs_until(1)
+    if through > m.vu.unit[1].kick_until { m.vu.unit[1].kick_until = through }
 }
 
 /// Hands on what is left of the packet.

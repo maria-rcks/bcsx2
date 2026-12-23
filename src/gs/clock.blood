@@ -1,0 +1,167 @@
+/// How long the chip takes to draw, on the console's clock. Without this a program that draws until
+/// the next picture begins would get many times the work done that a console does.
+///
+/// Only registers and corners decide, never who draws here and how fast. So a program runs the same
+/// with the processor, with a graphics card, and at every resolution.
+///
+/// No table of the chip's timing is public. These numbers come from peak rates and from one chart:
+///
+/// - Sony's rates: 16 pixels per cycle without a texture and 8 with one. 75 million small triangles in a
+///   second, 37.5 million with texture and shading. 30 million triangles of 50 pixels with depth and blending,
+///   16 million of 75 pixels with texture and fog, 18.75 million sprites of 8 by 8, 150 million points.
+/// - G. Bain, "PS2 Programming Optimisations" (Sony Computer Entertainment Europe, AGDC 2002): page 27 shows the
+///   fill rate by the size of a triangle, page 16 how fast textures of each format get in.
+///
+/// **An estimate is never slower than any of them.** What is left out, because no number was found, makes a console
+/// slower than this: leaving a page of memory, textures drawn smaller than they are, and copies inside memory
+/// that have to turn around between reading and writing.
+namespace bcsx2
+
+/// The clock counts in eighths of the main processor's cycles. The chip's own cycle is two of those.
+const EIGHTHS: u64 = 8
+const GS_CYCLE: u64 = 16
+/// 16 pixels in a cycle, or 8 with a texture.
+const PIXEL: u64 = 1
+const TEXTURED_PIXEL: u64 = 2
+/// 150 million triangles would be one cycle each, 75 million are two, 37.5 million four.
+const TRIANGLE: u64 = 32
+const TEXTURED_TRIANGLE: u64 = 64
+/// For each row of a triangle, as its edges leave parts of the 16 pixels unused. A quarter of what the chart shows
+/// for 8 by 8, and just little enough for 30 million triangles of 50 pixels.
+const TRIANGLE_ROW: u64 = 2
+/// 150 million points. For small sprites nothing else is known.
+const SMALLEST: u64 = 16
+/// 16 bytes of an image. The bus to the chip carries 8 bytes in a cycle, 1.2 GB/s. Page 16 has 1090 MB/s for 32 bits,
+/// 1075 for 16, 800 for 8 and 385 for 4 on the faster path, read as MiB, which is the faster reading.
+const IMAGE: u64 = 32
+const IMAGE_8: u64 = 45
+const IMAGE_4: u64 = 93
+/// Quadwords that the chip's side takes in advance. A path is free again when all but these are through.
+const AHEAD: u64 = 16
+
+/// Something that the chip says when its clock gets there: 0 FINISH, 1 SIGNAL, 2 LABEL.
+@derive(Copy) pub struct Saying { at: u64, what: u32, x: u64 }
+
+/// Sets the time that it is now on the console, before the chip gets anything.
+@inline @overflow(wrap)
+pub fn GsPort.at_time(mut g: GsPort, cycles: u64) {
+    g.timed = true
+    g.time = cycles
+    if g.arrived < cycles * EIGHTHS { g.arrived = cycles * EIGHTHS }
+}
+/// Another 16 bytes that hold registers arrive: `cost` is one cycle for each register.
+@inline @overflow(wrap)
+fn GsPort.arrive(mut g: GsPort, cost: u64) {
+    g.arrived += cost
+    if g.clock < g.arrived { g.clock = g.arrived }
+    g.passed[g.arrivals & (AHEAD - 1)] = g.clock
+    g.arrivals += 1
+}
+/// `n` times 16 bytes of an image arrive and go into memory. Nothing is drawn meanwhile.
+@overflow(wrap)
+fn GsPort.arrive_image(mut g: GsPort, n: u64) {
+    let cost = if g.move_.way != 0 { IMAGE } else { match g.move_.l.bits { 8 => IMAGE_8, 4 => IMAGE_4, _ => IMAGE } }
+    if g.clock < g.arrived { g.clock = g.arrived }
+    g.arrived += n * IMAGE
+    g.clock += n * cost
+    g.begun = g.clock
+    let some = if n < AHEAD { n } else { AHEAD }
+    for i in 0u64..some { g.passed[(g.arrivals + n - 1 - i) & (AHEAD - 1)] = g.clock - i * cost }
+    g.arrivals += n
+}
+/// A path is free when the chip gets to what came AHEAD quadwords ago.
+@inline @overflow(wrap)
+fn GsPort.free_path(mut g: GsPort, path: u32) { g.free_at[((path - 1) % 3).to_u64()] = (g.passed[g.arrivals & (AHEAD - 1)] + EIGHTHS - 1) / EIGHTHS }
+
+@inline @overflow(wrap)
+fn GsPort.takes(mut g: GsPort, time: u64) {
+    g.begun = g.clock
+    g.clock += time
+}
+/// A triangle with twice its area in 1/256 of a pixel, between these corners in sixteenths.
+@overflow(wrap)
+fn GsPort.triangle_takes(mut g: GsPort, area: i64, left: i32, right: i32, top: i32, bottom: i32) {
+    let textured = (g.draw.mode & TEXTURED) != 0
+    let pixels = (if area < 0 { 0 - area } else { area }).to_u64() >> 9
+    let wide = up(right) - up(left)
+    let high = up(bottom) - up(top)
+    let d = g.draw
+    let across = (if up(right) - 1 < d.right { up(right) - 1 } else { d.right }) - (if up(left) > d.left { up(left) } else { d.left }) + 1
+    let rows = (if up(bottom) - 1 < d.bottom { up(bottom) - 1 } else { d.bottom }) - (if up(top) > d.top { up(top) } else { d.top }) + 1
+    if across <= 0 || rows <= 0 {
+        pixels = 0
+        rows = 0
+    } else if across < wide || rows < high {
+        // The scissor cuts off a part. The rest has about the same share of the pixels as of the rectangle around it.
+        pixels = (pixels * ((across.to_u64() << 8) / wide.to_u64())) >> 8
+        pixels = (pixels * ((rows.to_u64() << 8) / high.to_u64())) >> 8
+    }
+    let time = if textured { pixels * TEXTURED_PIXEL } else { pixels * PIXEL + rows.to_u64() * TRIANGLE_ROW }
+    let least = if textured { TEXTURED_TRIANGLE } else { TRIANGLE }
+    g.takes(if time < least { least } else { time })
+}
+/// A sprite, line or point with so many pixels inside the scissor.
+@inline @overflow(wrap)
+fn GsPort.pixels_take(mut g: GsPort, pixels: u64) {
+    let time = pixels * if (g.draw.mode & TEXTURED) != 0 { TEXTURED_PIXEL } else { PIXEL }
+    g.takes(if time < SMALLEST { SMALLEST } else { time })
+}
+/// A copy inside graphics memory. No rate was found, so it goes as fast as drawing with a texture.
+fn GsPort.copy_takes(mut g: GsPort, t: Transfer) { g.takes(t.w.to_u64() * t.h.to_u64() * TEXTURED_PIXEL) }
+
+/// FINISH, SIGNAL or LABEL is in the stream. FINISH waits until everything is drawn, the others only until
+/// the chip gets to them. A tape has no clock, so there they count at once.
+@overflow(wrap)
+fn GsPort.say_later(mut g: GsPort, what: u32, x: u64) {
+    if !g.timed {
+        g.say_now(what, x)
+        return
+    }
+    let at = ((if what == 0 || g.begun < g.arrived { g.clock } else { g.begun }) + EIGHTHS - 1) / EIGHTHS
+    if g.coming.len() > 0 && g.coming[g.coming.len() - 1].at > at { at = g.coming[g.coming.len() - 1].at }
+    g.coming.push(Saying { at, what, x })
+}
+fn GsPort.say_now(mut g: GsPort, what: u32, x: u64) {
+    match what {
+        0 => {
+            g.csr |= CSR_FINISH
+            g.news |= CSR_FINISH
+        }
+        1 => {
+            let mask = x >> 32
+            g.siglblid = (g.siglblid & ~mask) | (x & mask)
+            g.csr |= CSR_SIGNAL
+            g.news |= CSR_SIGNAL
+        }
+        _ => {
+            let mask = x & 0xffffffff00000000
+            g.siglblid = (g.siglblid & ~mask) | ((x << 32) & mask)
+        }
+    }
+}
+/// Whether a SIGNAL is there that the program hasn't taken away, or will be before the next one.
+fn GsPort.signal_pending(g: GsPort) -> bool {
+    if (g.csr & CSR_SIGNAL) != 0 { return true }
+    for c in g.coming { if c.what == 1 { return true } }
+    false
+}
+/// Says everything whose time has come, and when the next is due, or NEVER.
+fn GsPort.speak(mut g: GsPort, cycles: u64) -> u64 {
+    let n: u64 = 0
+    while n < g.coming.len() && g.coming[n].at <= cycles {
+        g.say_now(g.coming[n].what, g.coming[n].x)
+        n += 1
+    }
+    if n > 0 { g.coming = g.coming.slice(n, g.coming.len()) }
+    if g.coming.len() > 0 { g.coming[0].at } else { NEVER }
+}
+
+/// For `dma_step`: the cycles until the chip takes more from channel `i`. The vector unit's own packets don't stop VIF1,
+/// as the unit goes on while they are drawn.
+@overflow(wrap)
+pub fn Machine.gs_wait(m: Machine, i: u64) -> u64 {
+    let until = if i == GIF { m.gs.free_at[2] } else if i == VIF1 { m.gs.free_at[1] } else { return 0 }
+    if until > m.cpu.cycles { until - m.cpu.cycles } else { 0 }
+}
+/// When the last packet on `path` is through, on the main processor's clock.
+pub fn Machine.gs_until(m: Machine, path: u32) -> u64 { m.gs.free_at[((path - 1) % 3).to_u64()] }

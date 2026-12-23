@@ -64,7 +64,11 @@ fn build_entry(memory: u64, name: u64, why: u32) -> u64 needs { std.Unsafe, Host
 /// The pipeline for primitives of `kind` with `key`, or 0 as long as the general one has to draw them.
 fn pipeline_now(memory: u64, key: u64, kind: u32) -> u64 needs { std.Unsafe, Host } {
     if key == 0 { return 0 }
+    let known = peek32(memory + B_COUNT)
     let at = build_entry(memory, name_of(key, kind), 1)
+    // A new one at a higher resolution: the next step down may be needed suddenly.
+    let scale = (key >> 60) & 3
+    if scale > 0 && peek32(memory + B_COUNT) != known { let _ = build_entry(memory, name_of((key & ~(3u64 << 60)) | ((scale - 1) << 60), kind), 0) }
     if at != 0 && seen(at + 12) == 1 { return peek64(at + 16) }
     poke32(memory + B_WITHOUT, peek32(memory + B_WITHOUT) + 1)
     0

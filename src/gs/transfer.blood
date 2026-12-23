@@ -37,6 +37,7 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
     }
     if t.w == 0 || t.h == 0 { t.way = 3 }
     if way == 2 {
+        g.copy_takes(t)
         if !g.send_copy(t) {
             g.catch_up()
             g.copy_inside(t)

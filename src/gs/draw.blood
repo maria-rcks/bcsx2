@@ -278,6 +278,7 @@ fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.U
     let x2 = (pc.0 - pa.0).to_i64()
     let y2 = (pc.1 - pa.1).to_i64()
     let area = x1 * y2 - x2 * y1
+    g.triangle_takes(area, least(pa.0, pb.0, pc.0), greatest(pa.0, pb.0, pc.0), least(pa.1, pb.1, pc.1), greatest(pa.1, pb.1, pc.1))
     if area == 0 { return }
     // From top to bottom.
     let p = pa
@@ -394,6 +395,7 @@ fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe, Host }
     if right > g.draw.right { right = g.draw.right }
     if top < g.draw.top { top = g.draw.top }
     if bottom > g.draw.bottom { bottom = g.draw.bottom }
+    g.pixels_take(if left > right || top > bottom { 0 } else { (right - left + 1).to_u64() * (bottom - top + 1).to_u64() })
     if left > right || top > bottom { return }
     let s = Shape { x0: p.0.to_f32() / 16.0, y0: p.1.to_f32() / 16.0, z: even(b.z.to_i64()), f: even(b.f.to_i64()) }
     s.color(b.rgba)
@@ -481,11 +483,25 @@ fn GsPort.sprite_row(g: GsPort, top: i32, bottom: i32, left: i32, right: i32, y:
     (left, right)
 }
 
+/// How many pixels of a line lie inside the scissor in its longer direction. The other isn't looked at.
+@overflow(wrap)
+fn GsPort.seen_of(g: GsPort, p: (i32, i32), q: (i32, i32), flat: bool) -> u64 {
+    let a = (if flat { p.0 } else { p.1 }) >> 4
+    let b = (if flat { q.0 } else { q.1 }) >> 4
+    let from = if a < b { a } else { b }
+    let to = if a < b { b } else { a }
+    let first = if flat { g.draw.left } else { g.draw.top }
+    let last = if flat { g.draw.right } else { g.draw.bottom }
+    if from < first { from = first }
+    if to > last { to = last }
+    if to < from { 0 } else { (to - from + 1).to_u64() }
+}
 @overflow(wrap)
 fn GsPort.point(mut g: GsPort, a: Vertex) needs { std.Unsafe, Host } {
     let p = g.place(a)
     let x = (p.0 + 8) >> 4
     let y = (p.1 + 8) >> 4
+    g.pixels_take(1)
     if x < g.draw.left || x > g.draw.right || y < g.draw.top || y > g.draw.bottom { return }
     let still = Span { x: p.0, y: p.1, x1: 1.0, y1: 0.0, x2: 0.0, y2: 1.0, scale: 0.0 }
     g.order(Order { kind: 4, first: y, last: y, p: (x, y), shape: g.shape(still, a, a, a) }, g.fits(x * 16 + 16, y))
@@ -500,6 +516,7 @@ fn GsPort.line(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe, Host } {
     let dy = q.1 - p.1
     let flat = size(dx) >= size(dy)
     let long = if flat { dx } else { dy }
+    g.pixels_take(g.seen_of(p, q, flat))
     if long == 0 { return }
     let size = long.to_f64()
     // Values change along the longer direction only.

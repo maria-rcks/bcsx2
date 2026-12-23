@@ -293,7 +293,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
             if show.on {
                 m.follow_menu(team, hands, desk, memory)
                 m.follow_sharpness(mut show, memory)
-                m.await_picture(mut show, o.background)
+                m.await_picture(mut show, o.background, memory)
             }
             if show.on { Window.work_begins() }
             m.run(4920038)
@@ -344,7 +344,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let _ = std.sys.Fs.write(o.wav, wave_file(m.iop.spu.out)) ?? ()
     }
     if show.on && (o.background || o.log) {
-        let _ = std.sys.Stdio.write_out("${show.pictures} pictures in ${(std.perf.now_ns() - shown_since) / 1000000} ms: ${show.late} not ready in time, ${missed_line()}, ${Window.silent() * 1000 / 48} us of missing sound${slow_line()}, drawn by ${if by_card { if scale > 1 { "the graphics card at ${scale}x" } else { "the graphics card" } } else { "the processor" }} at the end\n") ?? ()
+        let _ = std.sys.Stdio.write_out("${show.pictures} pictures in ${(std.perf.now_ns() - shown_since) / 1000000} ms: ${show.late} not ready in time, ${m.gs.left_out} left out as the card was behind, ${missed_line()}, ${Window.silent() * 1000 / 48} us of missing sound${slow_line()}, drawn by ${if by_card { if scale > 1 { "the graphics card at ${scale}x" } else { "the graphics card" } } else { "the processor" }} at the end\n") ?? ()
     }
     if o.log {
         if memory != 0 { std.sys.Stdio.eprintln(card_built(memory)) }
