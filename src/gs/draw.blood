@@ -76,7 +76,8 @@ fn GsPort.settle(mut g: GsPort) {
         keep: (frame >> 32).to_u32()
         zb
         z_base: field(zbuf, 0, 9) * 32
-        z_write: field(zbuf, 32, 1) == 0
+        // Programs turn the test off without giving a depth buffer, so nothing may be written either.
+        z_write: field(zbuf, 32, 1) == 0 && field(tests, 16, 1) != 0
         z_test
         z_max: if zb.bits == 32 { 0xffffffff } else { (1u32 << zb.bits) - 1 }
         left: field(scissor, 0, 11).to_i32()
@@ -185,6 +186,8 @@ fn GsPort.settle_texture(mut g: GsPort, c: u64) -> Texture {
     pub q: Slope = Slope {}
     pub x0: f32 = 0.0
     pub y0: f32 = 0.0
+    /// How much of a pixel on the edge is covered, up to 128. 256 is any other pixel.
+    pub cover: u32 = 256
 }
 
 /// The steps from the first vertex to the other two, or to one in one direction, and the factor
@@ -307,7 +310,52 @@ fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.U
         if to > g.draw.right { to = g.draw.right }
         if from <= to { g.row(s, y, from, to) }
     }
+    if (g.draw.mode & EDGES) != 0 {
+        for e in [(pa, pb, pc), (pb, pc, pa), (pc, pa, pb)] { g.soften(s, e.0, e.1, e.2) }
+    }
 }
+
+/// Draws the pixels just outside of the edge from `p` to `q`, as strong as they are covered. The
+/// triangle is on the side of `r`.
+@overflow(wrap)
+fn GsPort.soften(mut g: GsPort, s: Shape, p: (i32, i32), q: (i32, i32), r: (i32, i32)) needs { std.Unsafe } {
+    let dx = q.0 - p.0
+    let dy = q.1 - p.1
+    if dx == 0 && dy == 0 { return }
+    let flat = size(dx) >= size(dy)
+    // `a` runs along the longer direction, `b` along the other.
+    let from = if flat { (p.0, p.1) } else { (p.1, p.0) }
+    let to = if flat { (q.0, q.1) } else { (q.1, q.0) }
+    let third = if flat { (r.0, r.1) } else { (r.1, r.0) }
+    if to.0 < from.0 {
+        let t = from
+        from = to
+        to = t
+    }
+    let long = (to.0 - from.0).to_i64()
+    let rise = (to.1 - from.1).to_i64()
+    let after = (third.1 - from.1).to_i64() * long > (third.0 - from.0).to_i64() * rise
+    let soft = s
+    for i in up(from.0)..up(to.0) {
+        // Where the edge is in this column or row, in 1/128 of a pixel.
+        let at = floor((from.1.to_i64() * long + (i * 16 - from.0).to_i64() * rise) * 8, long)
+        let first = (at + 127) >> 7
+        let j = if after { first - 1 } else { first }
+        soft.cover = (128 - (if after { at - (j << 7) } else { (j << 7) - at })).to_u32()
+        if soft.cover == 0 { continue }
+        if flat { g.dot(soft, i, j.to_i32()) } else { g.dot(soft, j.to_i32(), i) }
+    }
+}
+@inline @overflow(wrap) fn size(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }
+/// `a` divided by `b`, rounded down. `b` is above 0.
+@inline @overflow(wrap) fn floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if q * b > a { q - 1 } else { q }
+}
+@inline fn GsPort.dot(mut g: GsPort, s: Shape, x: i32, y: i32) needs { std.Unsafe } {
+    if x >= g.draw.left && x <= g.draw.right && y >= g.draw.top && y <= g.draw.bottom { g.row(s, y, x, x) }
+}
+
 /// The first pixel right of the edge from `p` down to `q`, or on it, in the row at `y` sixteenths.
 @inline @overflow(wrap) fn edge(p: (i32, i32), q: (i32, i32), y: i32) -> i32 {
     let high = (q.1 - p.1).to_i64()
@@ -365,7 +413,7 @@ fn GsPort.line(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
     let q = g.place(b)
     let dx = q.0 - p.0
     let dy = q.1 - p.1
-    let flat = (if dx < 0 { 0 - dx } else { dx }) >= (if dy < 0 { 0 - dy } else { dy })
+    let flat = size(dx) >= size(dy)
     let long = if flat { dx } else { dy }
     if long == 0 { return }
     let size = long.to_f64()
@@ -382,17 +430,25 @@ fn GsPort.line(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
     let other = if flat { p.1 } else { p.0 }
     let rise = (if flat { dy } else { dx }).to_i64()
     for i in first..=last {
-        // The nearest row or column.
         let at = other.to_i64() * long.to_i64() + (i * 16 - from).to_i64() * rise
-        let whole = long.to_i64() * 16
+        let whole = long.to_i64()
         if whole < 0 {
             at = 0 - at
             whole = 0 - whole
         }
-        let near = (at + whole / 2)
-        let j = (if near >= 0 { near / whole } else { 0 - over(0 - near, whole) }).to_i32()
-        let x = if flat { i } else { j }
-        let y = if flat { j } else { i }
-        if x >= g.draw.left && x <= g.draw.right && y >= g.draw.top && y <= g.draw.bottom { g.row(s, y, x, x) }
+        if (g.draw.mode & EDGES) != 0 {
+            // The line lies between two pixels, and each gets its part.
+            let near = floor(at * 8, whole)
+            let j = near >> 7
+            for k in 0i64..2i64 {
+                s.cover = (if k == 0 { 128 - (near & 127) } else { near & 127 }).to_u32()
+                if s.cover == 0 { continue }
+                if flat { g.dot(s, i, (j + k).to_i32()) } else { g.dot(s, (j + k).to_i32(), i) }
+            }
+            continue
+        }
+        // The nearest row or column.
+        let j = floor(at + whole * 8, whole * 16).to_i32()
+        if flat { g.dot(s, i, j) } else { g.dot(s, j, i) }
     }
 }

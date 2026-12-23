@@ -4,6 +4,14 @@ namespace bcsx2
 @inline @overflow(wrap) fn Plane.of(p: Plane, x: i32, y: i32) -> i64 { p.at + p.dx * x.to_i64() + p.dy * y.to_i64() }
 @inline fn Slope.of(p: Slope, x: f32, y: f32) -> f32 { p.at + p.dy * y + p.dx * x }
 
+/// A plane's whole number at a pixel. Just outside of the primitive it is held between 0 and `most`.
+@inline @overflow(wrap) fn Plane.whole(p: Plane, x: i32, y: i32, most: i64, outside: bool) -> u32 {
+    let v = p.of(x, y)
+    if !outside { return ((v >> 24) & most).to_u32() }
+    let n = (v << 4) >> 28
+    (if n < 0 { 0 } else if n > most { most } else { n }).to_u32()
+}
+
 @inline @overflow(wrap) fn capped(x: u32) -> u32 { if x > 255 { 255 } else { x } }
 
 /// Puts the texture's color and the vertices' together.
@@ -52,9 +60,11 @@ fn GsPort.row(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.U
     let deep = d.zb.row(d.z_base, d.bw, y.to_u32())
     g.count.pixels += (to - from + 1).to_u64()
     let down = y.to_f32() - s.y0
+    let soft = s.cover != 256
+    if soft { d.mode |= BLENDED }
     for x in from..=to {
         // Depth first: it doesn't depend on the color.
-        let z = (s.z.of(x, y) >> 24).to_u32()
+        let z = s.z.whole(x, y, 0xffffffff, soft)
         if z > d.z_max { z = d.z_max }
         let z_at: u32 = 0
         if d.z_test != 1 || d.z_write {
@@ -64,8 +74,8 @@ fn GsPort.row(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.U
                 if d.z_test == 0 || (d.z_test == 2 && z < old) || (d.z_test == 3 && z <= old) { continue }
             }
         }
-        let rgba = ((s.r.of(x, y) >> 24) & 255).to_u32() | (((s.g.of(x, y) >> 24) & 255).to_u32() << 8) |
-            (((s.b.of(x, y) >> 24) & 255).to_u32() << 16) | (((s.a.of(x, y) >> 24) & 255).to_u32() << 24)
+        let rgba = s.r.whole(x, y, 255, soft) | (s.g.whole(x, y, 255, soft) << 8) |
+            (s.b.whole(x, y, 255, soft) << 16) | (s.a.whole(x, y, 255, soft) << 24)
         if (d.mode & TEXTURED) != 0 {
             let u: i32 = 0
             let v: i32 = 0
@@ -82,16 +92,17 @@ fn GsPort.row(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.U
             rgba = d.tex.mix(g.sample(d.tex, u, v, d.tex.lod(q)), rgba)
         }
         if (d.mode & FOGGED) != 0 {
-            let f = ((s.f.of(x, y) >> 24) & 255).to_u32()
+            let f = s.f.whole(x, y, 255, soft)
             let out = rgba & 0xff000000
             for i in 0u32..3u32 {
                 out |= ((f * ((rgba >> (i * 8)) & 255) >> 8) + ((255 - f) * d.fog[i.to_u64()] >> 8)) << (i * 8)
             }
             rgba = out
         }
+        if soft { rgba = (rgba & 0xffffff) | (s.cover << 24) }
         let a = rgba >> 24
         let keep = d.keep
-        let write_z = d.z_write
+        let write_z = d.z_write && !soft
         let write_c = true
         let pass = match d.alpha_test {
             0 => false, 1 => true, 2 => a < d.alpha_ref, 3 => a <= d.alpha_ref
