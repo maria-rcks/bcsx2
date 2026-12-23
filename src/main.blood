@@ -303,6 +303,8 @@ fn equip(mut m: Machine, disc: str, path: str) -> bool needs { std.Unsafe, std.s
 
 /// Maps a file and puts it into port `where` for memory cards, or into the disc drive (2).
 fn insert(mut m: Machine, path: str, where: u64) -> bool needs { std.Unsafe, std.sys.Fs, Host, HostFile } {
+    // A link stands for the file that it leads to.
+    let path = std.path.resolve(path) ?? path.clone()
     let size = try { std.sys.Fs.stat(path)?.len } catch { _ => 0 }
     provide { std.mem.Arena } {
         let name = try { std.ffi.CStr.from_str(path)? } catch { _ => return false }
