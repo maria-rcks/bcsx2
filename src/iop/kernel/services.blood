@@ -136,7 +136,7 @@ fn Machine.rom_module(mut m: Machine, name: str) needs { std.Unsafe, Host } {
 @overflow(wrap)
 fn Machine.library_once(mut m: Machine, i: u64) needs { std.Unsafe } {
     let at = m.iop.k.tables[i]
-    if m.library_find(at + 12, LIBRARY_VERSIONS[i] >> 8) == 0 { m.library_add(at) }
+    if m.library_find(at + 12, LIBRARY_VERSIONS[i] >> 8, false) == 0 { m.library_add(at) }
 }
 
 /// Function `n` of a server: the number of the call, its data and their size.
@@ -298,7 +298,7 @@ fn Machine.serve_modules(mut m: Machine, number: u32, b: u32) needs { std.Unsafe
         0 | 4 => {
             let size = if first > 252 { 252 } else { first }
             m.iop_then(Frame { after: .FileDone })
-            m.module_by_name(m.iop_text(b + 8, 252), m.iop_bytes(b + 260, size), reply + 4, true)
+            m.module_by_name(m.iop_text(b + 8, 252), m.iop_bytes(b + 260, size), reply + 4, true, Place {})
         }
         1 | 5 => {
             let path = m.iop_text(b + 8, 252)
@@ -320,17 +320,18 @@ fn Machine.serve_modules(mut m: Machine, number: u32, b: u32) needs { std.Unsafe
         6 => {
             let at = first & 0x1fffff
             let data = m.iop_bytes(at, IOP_RAM_SIZE.to_u32() - at)
-            let id = m.module_load(data, 0)
+            let id = m.module_load(data, Place {})
             if id.to_i32() < 0 { return m.reply_word(id) }
             let size = m.iop_word(b + 4)
             m.iop_then(Frame { after: .FileDone })
             m.module_start(id, "", m.iop_bytes(b + 260, if size > 252 { 252 } else { size }), reply + 4)
         }
-        7 => m.reply_word(m.module_stop(first))
-        8 => {
-            m.module_drop(first)
-            m.reply_word(first)
+        7 => {
+            let size = m.iop_word(b + 4)
+            m.iop_then(Frame { after: .FileDone })
+            m.module_stop(first, false, m.iop_bytes(b + 260, if size > 252 { 252 } else { size }), reply + 4)
         }
+        8 => m.reply_word(m.module_unload(first))
         9 => m.reply_word(m.module_named(m.iop_text(b + 8, 252)))
         10 => m.reply_word(m.module_at(first))
         255 => m.reply_word(0x104)

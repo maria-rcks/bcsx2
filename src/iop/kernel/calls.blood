@@ -70,7 +70,7 @@ const CALL_THREAD_END: u32 = 2
 @derive(Copy, Eq) pub enum After {
     /// Its answer is the answer.
     Answer
-    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded, Opened
+    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded, Opened, Stopped
 }
 /// One function of a module that we called, or a pause of ours, and where the thread goes on.
 @derive(Copy) pub struct Frame { pub after: After, pub ra: u32 = 0, pub sp: u32 = 0, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0 }
@@ -105,6 +105,9 @@ pub struct IopKernel {
     heaps: Vec<Heap>
     pub modules: Vec<IopModule>
     next_module: u32 = 1
+    areas: Vec<LoadArea>
+    /// What the encrypted modules would need: three functions for opening them, and one that looks at a path.
+    boot_calls: [u32; 4] = [0; 4]
     tables: [u32; 30] = [0; 30]
     devices: Vec<Device>
     files: Vec<OpenFile>
@@ -124,7 +127,7 @@ pub const SOFT_DISC: u32 = 4
 pub fn IopKernel.new() -> IopKernel {
     IopKernel {
         threads: [IopThread { frames: [] }], calls: std.VecDeque.new(), irq_frames: [],
-        semas: [], flags: [], boxes: [], pools: [], alarms: [], vblanks: [], blocks: [], heaps: [], modules: [],
+        semas: [], flags: [], boxes: [], pools: [], alarms: [], vblanks: [], blocks: [], heaps: [], modules: [], areas: [],
         devices: [], files: [], services: Services.new(),
     }
 }
@@ -283,11 +286,13 @@ pub fn Machine.iop_our_call(mut m: Machine, op: u32) needs { std.Unsafe, Host } 
     }
 }
 
-/// A function that isn't there yet: noted by library and number, and answered with 0.
+/// A function that isn't there yet: noted by library and number, and answered with an error. That is 0 for the disc
+/// and the serial port, and a number below 0 for the rest.
 pub fn Machine.iop_unknown(mut m: Machine, i: u64, n: u32) {
     if n >= 4 {
         let name = LIBRARY_NAMES[i % LIBRARIES]
         m.miss("iop.$name.$n")
+        return m.iop_ret(if i == 22 || i == 24 { 0 } else { err(1) })
     }
     m.iop_ret(0)
 }
@@ -337,6 +342,7 @@ fn Machine.frame_end(mut m: Machine) needs { std.Unsafe, Host } {
     match f.after {
         .Answer => {}
         .Module => m.module_started(f, x)
+        .Stopped => m.module_stopped(f, x)
         .Serve => m.rpc_served(f, x)
         .Print => m.print_next(f)
         .Driver => m.driver_answered(f, x)

@@ -46,7 +46,7 @@ fn Machine.device_show(mut m: Machine, name: str, kind: DeviceKind) needs { std.
 /// of their own, others write their functions into ours. So what counts is where "open" leads.
 @overflow(wrap)
 fn Machine.other_manager(m: Machine) -> u32 needs { std.Unsafe } {
-    let at = m.library_find(m.iop.k.tables[17] + 12, 1)
+    let at = m.library_find(m.iop.k.tables[17] + 12, 1, false)
     if at == 0 || m.iop_word(m.iop_word(at + 20 + 4 * 4)) == (OUR_CALL | (17 << 8) | 4) { 0 } else { at }
 }
 
