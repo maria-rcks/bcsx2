@@ -386,6 +386,128 @@ fn Machine.random_macros(mut m: Machine, mut check: Machine, seed: u64, count: u
     true
 }
 
+/// Packets of VU1 whose way is blocked: `count` times, up to six programs send one sprite each, while path 3 is
+/// in the middle of a packet of its own or the interface is paused, and VIF1 has FLUSH and MARK behind each
+/// program. Nobody may get to MARK before the packet has left and is drawn, and when nothing
+/// is in the way any more, it takes a slice of time at most.
+@overflow(wrap)
+fn Machine.random_kicks(mut m: Machine, seed: u64, count: u64) -> bool needs { std.Unsafe, Host, std.sys.Stdio } {
+    let d = Dice.of(seed)
+    let code = m.mem.vu + 0x8000
+    let data = m.mem.vu + 0xc000
+    let ram = m.mem.ram + 0x100000
+    let third = ram + 0x10000
+    let blocked: u64 = 0
+    let marks: u64 = 0
+    // A few pairs of nothing, then XGKICK of VI01 with the end.
+    for i in 0u64..2048u64 { poke64(code + i * 8, 0x000002ff8000033c) }
+    for i in 0u64..32u64 {
+        poke64(code + i * 64 + 48, 0x400002ff80000efc)
+    }
+    m.vu.native.changed[1] = true
+    for round in 0..count {
+        let programs = 1 + d.below(6)
+        for i in 0u32..programs {
+            // Address and data: where to draw, no depth, then a sprite from the upper left corner on.
+            let at = data + (i * 16 * 16).to_u64()
+            poke64(at, 0x1000000000008000 | 8)
+            poke64(at + 8, 0xe)
+            let w = (1 + d.below(640)).to_u64()
+            let h = (1 + d.below(if d.below(3) == 0 { 400 } else { 20 })).to_u64()
+            let sends: [(u64, u64); 8] = [(0x4c, 10 << 16), (0x40, (639 << 16) | (447 << 48)), (0x18, 0), (0x47, 0x30000), (0, 6), (1, 0x80808080), (5, 0), (5, (w << 4) | (h << 20))]
+            for k in 0u64..8u64 {
+                poke64(at + 16 + k * 16, sends[k].1)
+                poke64(at + 24 + k * 16, sends[k].0)
+            }
+        }
+        // MSCAL, FLUSH, MARK and nothing, for each program.
+        for i in 0u32..programs {
+            poke32(ram + (i * 16).to_u64(), 0x14000000 | (i * 8))
+            poke32(ram + (i * 16 + 4).to_u64(), 0x11000000)
+            poke32(ram + (i * 16 + 8).to_u64(), 0x07000000 | (i + 1))
+            poke32(ram + (i * 16 + 12).to_u64(), 0)
+        }
+        // Path 3 writes nothing, for a while.
+        let long = 2 + d.below(60)
+        poke64(third, 0x1000000000008000 | (long - 1).to_u64())
+        poke64(third + 8, 0xe)
+        for i in 1u32..long {
+            poke64(third + (i * 16).to_u64(), 0)
+            poke64(third + (i * 16 + 8).to_u64(), 0xf)
+        }
+        let sent: u32 = 0
+        let paused = false
+        let given: u32 = 0
+        let before = m.vu.unit[1].kick_until
+        let steps: u64 = 0
+        let seen: u32 = 0
+        // Since when nothing has been in the way of the next MARK, or 0.
+        let free: u64 = 0
+        m.vu.vif[1].mark = 0
+        while seen < programs {
+            steps += 1
+            if steps > 20000 {
+                vu_say("WRONG in round $round of seed $seed: FLUSH $seen of $programs never ends")
+                return false
+            }
+            if sent < long && d.below(4) == 0 {
+                let n = 1 + d.below(8)
+                if n > long - sent { n = long - sent }
+                sent += m.gif_feed(3, third + (sent * 16).to_u64(), n)
+            }
+            if d.below(12) == 0 || (paused && steps > 400) {
+                paused = !paused
+                m.gif_write(0x10003000, if paused { 8 } else { 0 })
+            }
+            if given < programs { given += m.vif_feed(1, ram + (given * 16).to_u64(), programs - given) }
+            // The packet's address, before the program gets to it.
+            m.vu.unit[1].vi[1] = (((m.vu.unit[1].pc / 8) % 32) * 16) & 0xffff
+            // From one thing that happens to the next. It stops at a MARK, because the next program begins right
+            // behind it and soon has a packet of its own.
+            let end = m.cpu.cycles + 1 + d.below(300).to_u64()
+            while m.cpu.cycles < end && m.vu.vif[1].mark == seen {
+                if m.queue.first > m.cpu.cycles { m.cpu.cycles = if m.queue.first < end { m.queue.first } else { end } }
+                let _ = m.prepare(m.cpu.cycles)
+            }
+            if m.vu.unit[1].kick_until < before {
+                vu_say("WRONG in round $round of seed $seed: the end of the packet went back")
+                return false
+            }
+            before = m.vu.unit[1].kick_until
+            if m.gs.kicked.len() > 0 { blocked += 1 }
+            let now = m.vu.vif[1].mark
+            // What MARK `seen + 1` waits for: that VIF1 got to it, the unit, the packet's way, and the drawing.
+            let clear = given > seen && !m.vu.unit[1].running && m.gs.kicked.len() == 0 && m.kick_through() <= m.cpu.cycles && m.vu.vif[1].waits
+            if now != seen || !clear { free = 0 } else if free == 0 { free = m.cpu.cycles } else if m.cpu.cycles - free > SLICE * 2 {
+                vu_say("WRONG in round $round of seed $seed: FLUSH ${seen + 1} still waits ${m.cpu.cycles - free} cycles after everything was through")
+                return false
+            }
+            if now != seen {
+                marks += 1
+                seen = now
+                if m.gs.kicked.len() > 0 {
+                    vu_say("WRONG in round $round of seed $seed: FLUSH $now didn't wait for a packet that hadn't left yet")
+                    return false
+                }
+                if m.gs_until(1) > m.cpu.cycles {
+                    vu_say("WRONG in round $round of seed $seed: FLUSH $now ended ${m.gs_until(1) - m.cpu.cycles} cycles before its packet was drawn")
+                    return false
+                }
+            }
+        }
+        // The next round begins with nothing on its way.
+        if paused { m.gif_write(0x10003000, 0) }
+        while sent < long { sent += m.gif_feed(3, third + (sent * 16).to_u64(), long - sent) }
+        let end = m.cpu.cycles + 20000
+        while m.cpu.cycles < end {
+            m.cpu.cycles = if m.queue.first > m.cpu.cycles && m.queue.first < end { m.queue.first } else { end }
+            let _ = m.prepare(m.cpu.cycles)
+        }
+    }
+    vu_say("kicks, seed $seed: $count rounds with $marks packets, $blocked times one was held up: no difference")
+    true
+}
+
 /// What the added line in `main` calls: a seed and how many, or a file and how many rounds, and then
 /// the seconds that it may take.
 fn by_chance(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac } {
@@ -412,6 +534,7 @@ fn by_chance(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs
         check.pad_input(0, 0xffff, [0x80; 4])
         return if m.random_macros(mut check, first, count, seconds) { 0 } else { 1 }
     }
+    if args[0] == "kicks" { return if m.random_kicks(first, count) { 0 } else { 1 } }
     let good = if args[0] == "programs" { m.random_programs(first, count, seconds) } else if args[0] == "instructions" { m.random_instructions(first, count, seconds) } else { m.full_load(std.sys.Fs.read(args[1]) ?? [], count) }
     if good { 0 } else { 1 }
 }
