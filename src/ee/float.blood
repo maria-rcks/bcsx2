@@ -1,4 +1,4 @@
-/// The console's floats, computed with whole numbers. There is no infinity and no NaN, numbers too
+/// The console's floats, computed with whole numbers, for the main processor and the vector units. There is no infinity and no NaN, numbers too
 /// small for a normal exponent are zero, and results are cut off instead of rounded.
 namespace bcsx2
 
@@ -54,13 +54,49 @@ pub fn f_add(a: u32, b: u32) -> F {
 
 @inline pub fn f_sub(a: u32, b: u32) -> F { f_add(a, b ^ 0x80000000) }
 
+/// One row of adders without carry chains: three numbers become a sum and its carries, here only
+/// their low 16 bits.
+@inline fn rows(a: u32, b: u32, c: u32) -> (u32, u32) { (a ^ b ^ c, (((a & b) | (a & c) | (b & c)) << 1) & 0xffff) }
+
+/// The carry out of the low 16 bits that the console's multiplier loses: 0 or 1. The second number
+/// is recoded into digits from -2 to 2, each digit gives a row, and a tree of adders brings the rows
+/// down to two numbers. The last adder leaves out the low 16 bits of both, and with them their
+/// carry. docs/floats.md says how this was found.
+@overflow(wrap)
+fn lost_carry(a: u32, b: u32) -> u32 {
+    let row: [u32; 8] = [0; 8]
+    let ones: u32 = 0
+    let digits = b << 1
+    for i in 0u32..8u32 {
+        let d = (digits >> (i * 2)) & 7
+        let size = if d == 0 || d == 7 { 0 } else if d == 3 || d == 4 { a << 1 } else { a }
+        let minus = d >= 4 && d != 7
+        row[i.to_u64()] = ((if minus { ~size } else { size }) << (i * 2)) & 0xffff
+        if minus { ones |= 1u32 << (i * 2) }
+    }
+    let (s1, c1) = rows(row[1], row[2], row[3])
+    let (s2, c2) = rows(row[4], row[5], row[6])
+    let (s3, c3) = rows(row[0], s1, c1)
+    let (s4, c4) = rows(s2, c2, row[7])
+    let (s5, c5) = rows(s3, c3, s4)
+    let (s6, c6) = rows(c5, c4, 0)
+    let (s7, c7) = rows(s6, c6, ones)
+    let (s, c) = rows(s5, s7, c7)
+    (s + c) >> 16
+}
+
+/// `a` times `b`. The order matters: 1.0 × 0x3fffffff loses the last bit, and 0x3fffffff × 1.0 doesn't.
 @overflow(wrap)
 pub fn f_mul(a: u32, b: u32) -> F {
     let sign = (a ^ b) & 0x80000000
     let ea = exponent(a)
     let eb = exponent(b)
     if ea == 0 || eb == 0 { return F { bits: sign } }
-    let product = mantissa(a).to_u64() * mantissa(b).to_u64()
+    let ma = mantissa(a)
+    let mb = mantissa(b)
+    let product = ma.to_u64() * mb.to_u64()
+    // The lost carry only shows when it takes more than the bits that are cut off anyway.
+    if (product & 0x7f0000) == 0 { product -= lost_carry(ma, mb).to_u64() << 16 }
     if (product >> 47) != 0 { return join(sign, ea + eb - 126, (product >> 24).to_u32()) }
     join(sign, ea + eb - 127, (product >> 23).to_u32())
 }
