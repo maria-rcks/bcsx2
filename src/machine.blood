@@ -35,6 +35,7 @@ pub struct Machine {
     pub vu: VuPort = VuPort {}
     pub kernel: Kernel
     pub sif: Sif
+    pub iop: Iop
     pub frames: u64 = 0
     pub stopped: bool = false
     pub exit_code: u32 = 0
@@ -51,7 +52,7 @@ pub fn Machine.new(mem: Mem) -> Machine {
     let io: Vec<u32> = []
     for _i in 0..16384 { io.push(0) }
     Machine {
-        mem, io: move io, kernel: Kernel.new(), sif: Sif { waiting: [], open: [] },
+        mem, io: move io, kernel: Kernel.new(), sif: Sif.new(), iop: Iop.new(),
         missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
     }
 }

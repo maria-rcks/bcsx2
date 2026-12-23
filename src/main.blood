@@ -1,7 +1,7 @@
 /// Runs a program file for the console and passes on what it prints.
 namespace bcsx2
 
-const HELP: str = "usage: bcsx2 [--seconds N] [--log] [--trace] FILE.elf"
+const HELP: str = "usage: bcsx2 [--seconds N] [--log] [--trace] FILE.elf|FILE.irx"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
@@ -29,11 +29,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         let m = Machine.new(mem)
         m.trace = trace
-        let .Some(entry) = m.load_elf(file) else {
-            std.sys.Stdio.eprintln("bcsx2: $path isn't a program for this console")
-            return 1
+        m.iop_boot()
+        if is_module(file) {
+            if !m.iop_start_alone(file, path) {
+                std.sys.Stdio.eprintln("bcsx2: $path can't be loaded by the second processor")
+                return 1
+            }
+        } else {
+            let .Some(entry) = m.load_elf(file) else {
+                std.sys.Stdio.eprintln("bcsx2: $path isn't a program for this console")
+                return 1
+            }
+            m.start(entry)
         }
-        m.start(entry)
         let begun = std.perf.now_ns()
         let fields: u64 = 0
         while !m.stopped && fields < seconds * 60 {
