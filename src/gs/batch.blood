@@ -90,13 +90,17 @@ fn GsPort.fill_tables(g: GsPort) needs { std.Unsafe } {
     let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
     (base >> 5, ((base + 31) >> 5) + ((last >> l.high) + 1) * (if across == 0 { 1 } else { across }))
 }
+/// The same for the first `w` columns only, which may be more or fewer than the buffer has.
+@inline @overflow(wrap) fn Layout.pages_of(l: Layout, base: u32, bw: u32, w: u32, last: u32) -> (u32, u32) {
+    let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
+    (base >> 5, ((base + 31) >> 5) + (last >> l.high) * across + ((w - 1) >> l.wide) + 1)
+}
 /// The blocks that the first `w` by `h` pixels of a buffer may reach. Fairly exact inside a page, and
 /// otherwise all of the pages'.
 @overflow(wrap) fn Layout.blocks(l: Layout, base: u32, bw: u32, w: u32, h: u32) -> (u32, u32) {
     if w == 0 || h == 0 { return (base, base) }
     if w > 1u32 << l.wide || h > 1u32 << l.high || l.flip != 0 {
-        let p = l.pages(base, bw, h - 1)
-        return (base, (p.1 + (w >> l.wide)) * 32)
+        return (base, l.pages_of(base, bw, w, h - 1).1 * 32)
     }
     // Inside a page, no block of a rectangle has a higher number than its last, if its sides are powers
     // of two.
@@ -159,8 +163,7 @@ fn Texture.pages(t: Texture, k: u32) -> (u32, u32) {
     let rows = if t.wrap_v >= 2 { 1023u32 } else { (1u32 << t.th) - 1 }
     // A texture wider than its buffer goes on in the next pages.
     let columns = if t.wrap_u >= 2 { 1024u32 } else { 1u32 << t.tw }
-    let q = t.l.pages(t.base[i], t.bw[i], rows)
-    (q.0, q.1 + (columns >> t.l.wide))
+    t.l.pages_of(t.base[i], t.bw[i], columns, rows)
 }
 /// The blocks of size `k`.
 fn Texture.blocks(t: Texture, k: u32) -> (u32, u32) {

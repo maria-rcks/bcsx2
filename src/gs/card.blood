@@ -86,8 +86,7 @@ fn Waiting.blocks(i: Waiting) -> (u32, u32) { layout(i.psm).blocks(i.base, i.bw,
 @overflow(wrap)
 fn Waiting.pages(i: Waiting) -> (u32, u32) {
     let l = layout(i.psm)
-    let p = l.pages(i.base, i.bw, i.y + i.h - 1)
-    (p.0, p.1 + ((i.x + i.w) >> l.wide))
+    l.pages_of(i.base, i.bw, i.x + i.w, i.y + i.h - 1)
 }
 const NOWHERE: i32 = 4096
 /// `n` primitives of one kind (0 any, 1 plain rectangles, 2 triangles), the state's key, and its
