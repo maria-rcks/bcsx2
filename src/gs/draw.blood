@@ -303,7 +303,8 @@ fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.U
     let last = up(r.1) - 1
     if first < g.draw.top { first = g.draw.top }
     if last > g.draw.bottom { last = g.draw.bottom }
-    if first > last { return }
+    // One that lies between two rows shows only at a higher resolution, but there it would leave a crack.
+    if first > last + (if g.scale > 1 { 1 } else { 0 }) { return }
     let span = Span {
         x: pa.0, y: pa.1, x1: x1.to_f64(), y1: y1.to_f64(), x2: x2.to_f64(), y2: y2.to_f64(), scale: 16.0 / area.to_f64()
     }

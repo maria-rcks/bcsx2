@@ -4,7 +4,7 @@ The card can draw 2 or 3 times as fine in each direction. 1x stays the default, 
 
 In a window the menu has it as "Sharpness: Original, 2x, 3x", at any time while a game runs. `--scale 2` or `3` begins with it, in the emulator and in `bcsx2 play --card`.
 
-When pictures come late for a second only because of the card, it goes down one step by itself, and the menu says so at the chosen entry. It stays there until something else is chosen. Late means: at least 10 of 60 pictures, and each would have been in time without waiting for the card. A second in which the general shader had to stand in for a pipeline doesn't count, since that one is slower.
+When pictures come late only because of the card, it goes down one step by itself, and the menu says so at the chosen entry. It stays there until something else is chosen. That happens after 6 late pictures within a second, or after 30 if the general shader had to stand in for a pipeline, since that one is slower. What the lower step needs is built beforehand. While the card is behind, pictures are left out, up to 8 in a row, so that the console and its sound go on.
 
 ## The idea: more graphics memories, not larger pictures
 
@@ -69,14 +69,14 @@ Everything else gets finer: triangles, scaled sprites, smooth edges.
 
 - **Memory:** 16 MB at 2x and 36 at 3x. The finished picture at 3x is 1920 by 1344 and needs 10.3 MB, more than the 9.4 that a page has now.
 - **Pixels:** 4 and 9 times as many. On an M2, microseconds per picture at 1x, 2x and 3x, before uploads were saved: dungeon 2335, 4940, 18978. SuperTux 127, 744, 2982. tricked_out 109, 615, 2146. Freedoom 135, 457, 1658. A picture has 16,683. So 2x is the target, and 3x is for light games.
-- **Loading and storing:** 9 times at 3x for each pass. This makes passes count again, which hardly mattered at 1x.
+- **Writing into all planes:** with every pass this cost more than most drawing. On an M2, gsKit `basic` took 111 microseconds per picture at 1x and 943 at 2x, nearly all of it for that. So the card keeps the last six surfaces, colors or depths, as textures of its own. A pass goes on in them, and the window gets its picture straight from them. Only the console's plane is written after each pass. The others get a surface when something reads it there, uploads over it, copies it, or draws there in another way. 1x doesn't do any of this.
 - **Uploads:** most textures are never drawn into, so writing them into every plane would be work for nothing. Each block of memory has a mark: all planes hold the same, each holds its own, or only the console's is up to date. An upload goes into the console's plane alone, and textures that nobody drew are read from there. The others get a copy of a block only when something draws into it, shows it, or reads it together with drawn blocks. Only an upload over a part of a drawn block goes into all planes at once.
 - **1x** must not get slower. N is a constant of the pipelines, like the state's answers.
 
 ## How it is tested
 
 - Plane (0, 0) against `--simple`, for all tapes at 1x, 2x and 3x, and with a scale that changes every other field (`--scale turns`).
-- The marks against a version without them, which writes everything into all planes at once: a checksum over all planes, taken whenever the main thread waits for the card.
+- The marks and the kept surfaces against a version without either, which writes everything into all planes at once: a checksum over all planes, taken whenever the main thread waits for the card.
 - `tests/graphics/reuse_tape.py`, see below.
 
 ## What our tests can't show

@@ -97,6 +97,32 @@ fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe, Host } {
     g.move_ = t
 }
 
+/// The words of small uploads through register HWREG are collected and sent together. One by one, each
+/// would have to wait for everything that is still being drawn.
+const WORDS_AT_ONCE: u64 = 512
+/// Where they wait: 4 KiB behind the graphics memory.
+const HELD_WORDS: u64 = 0x401000
+@overflow(wrap)
+fn GsPort.keep_word(mut g: GsPort, x: u64) needs { std.Unsafe, Host } {
+    if g.simple || g.move_.way != 0 || g.move_.l.bits == 24 {
+        g.upload_word(x)
+        return
+    }
+    poke64(g.vram + HELD_WORDS + g.words * 8, x)
+    g.words += 1
+    // Until the transfer is complete, or there is no more room.
+    let t = g.move_
+    let left = (t.h - t.at_y).to_u64() * t.w.to_u64() - t.at_x.to_u64()
+    if g.words == WORDS_AT_ONCE || g.words * 64 >= left * t.l.bits.to_u64() { g.send_words() }
+}
+/// Anything else that the chip does needs them first.
+fn GsPort.send_words(mut g: GsPort) needs { std.Unsafe, Host } {
+    let n = g.words
+    if n == 0 { return }
+    g.words = 0
+    g.upload(g.vram + HELD_WORDS, n * 8)
+}
+
 /// `size` bytes at host address `at`, a row at a time.
 @overflow(wrap)
 fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe, Host } {

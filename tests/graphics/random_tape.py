@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Makes a tape of random graphics commands. The same seed always gives the same tape.
 
-usage: random_tape.py [--races] SEED TAPE [FIELDS]
+usage: random_tape.py [--races] [--words] SEED TAPE [FIELDS]
 
 Without --races it goes through every format, blend, test, wrap mode, primitive and transfer. With it,
 each step draws much into one place and at once uses that place in another way: as a texture, for an
 upload, for a copy, or as a picture with another width. A renderer that works on several things at a
-time and forgets to wait gets those wrong. Compare `bcsx2 play --sums TAPE` with `--simple`.
+time and forgets to wait gets those wrong. With --words, half of the uploads come word by word through register
+HWREG: complete, broken off, with other registers in between, or longer than they should be. Compare `bcsx2 play --sums TAPE` with `--simple`.
 """
 import random,struct,sys
 races='--races' in sys.argv
-args=[a for a in sys.argv[1:] if a!='--races']
+words='--words' in sys.argv
+args=[a for a in sys.argv[1:] if not a.startswith('--')]
 if len(args)<2: sys.exit(__doc__)
 seed=int(args[0]); out=args[1]; fields=int(args[2]) if len(args)>2 else 3 if races else 6
 R=random.Random(seed); d=bytearray(b'GSTAPE1\n')
@@ -66,12 +68,21 @@ def draw():
     ox,oy=OF[ctx]; size=C([40,300,300,1000,3000]); cx,cy=R.randrange(5000)-200,R.randrange(4000)-200
     for _ in range(C([3,6,6,12])):
         vert(fst,(ox+cx+R.randrange(size))&0xffff,(oy+cy+R.randrange(size))&0xffff,1)
+def by_word(bits):
+    n=(bits+63)//64; kind=R.randrange(5)
+    if kind==0: n=R.randrange(n+1)
+    if kind==1: n+=R.randrange(1,40)
+    for i in range(min(n,3000)):
+        S(0x54,R.getrandbits(64))
+        if kind==2 and R.randrange(20)==0: S(*C([(0x3f,0),(0x3d,R.getrandbits(24)),(0x46,1)]))
+    if kind==3: draw()
 def move():
     s=C(TP); same=[k for k in bpp if bpp[k]==bpp[s]]; t=C(same); W=C([8,16,32,33,64,128,R.randrange(1,200)]); H=R.randrange(1,40); way=C([0,0,0,2])
     if way==0: s=t
     S(0x50,R.randrange(16384)|C([1,2,8,16])<<16|s<<24|R.randrange(16384)<<32|C([1,2,8,16])<<48|t<<56)
     S(0x51,C([0,8,R.randrange(2048)])|C([0,R.randrange(2048)])<<16|C([0,8,16,R.randrange(2048)])<<32|C([0,4,R.randrange(2048)])<<48|R.randrange(4)<<59); S(0x52,W|H<<32); S(0x53,way)
     if way==0:
+        if words and R.randrange(2): by_word(W*H*bpp[t]); return
         flush(); n=(W*H*bpp[t]+127)//128; data=R.randbytes(n*16)
         while n:
             k=min(n,C([n,n,1,3,17])); d.extend(b'\1\3'+w(k+1)+q(k|1<<15|2<<58,0)+data[:k*16]); data=data[k*16:]; n-=k
@@ -97,7 +108,9 @@ def many_uses():
             S(0,6|(0x110 if textured else 0)|(0 if same else C([0,0x40]))); x,y=R.randrange(W//2),R.randrange(H//2)
             S(1,R.getrandbits(32)|0x3f800000<<32); S(3,0); S(5,x*16|y*16<<16|R.getrandbits(30)<<32); S(1,R.getrandbits(32)|0x3f800000<<32); S(3,R.randrange(256)*16|R.randrange(256)*16<<16); S(5,(x+W//2)*16|(y+H//2)*16<<16|R.getrandbits(30)<<32)
     def up(area,psm,bw,W,H,same=0):
-        S(0x50,(area*64*32)<<32|bw<<48|psm<<56); S(0x51,0 if same else C([0,16])<<32|C([0,8])<<48); S(0x52,W|H<<32); S(0x53,0); flush()
+        S(0x50,(area*64*32)<<32|bw<<48|psm<<56); S(0x51,0 if same else C([0,16])<<32|C([0,8])<<48); S(0x52,W|H<<32); S(0x53,0)
+        if words and R.randrange(2): by_word(W*H*bpp[psm]); return
+        flush()
         n=(W*H*bpp[psm]+127)//128; d.extend(b'\1\3'+w(n+1)+q(n|1<<15|2<<58,0)+R.randbytes(n*16))
     for f in range(fields):
         S(0x1a,1); S(0x46,1); S(0x45,0); S(0x49,0); S(0x22,0); S(0x3b,0x80|0x40<<32); last=0

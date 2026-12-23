@@ -1,0 +1,98 @@
+/// Decides how fine the graphics card draws: at most what was chosen, and less while the card can't keep up.
+/// It counts pictures, so it knows no clock and no window.
+namespace bcsx2
+
+/// Down one step after so many pictures of a second that were late or left out because of the card. Fewer are enough
+/// when the card itself says that its pictures take too long, and more are needed while the general
+/// shader helps, since that is over soon.
+const TOO_SLOW: u32 = 6
+const TOO_SLOW_SURELY: u32 = 3
+const TOO_SLOW_GENERAL: u32 = 30
+/// The card's own time for a picture: too long, and so short that the next step up fits surely (it takes up to four times
+/// as long on an M2), or probably.
+const LONG_NS: u64 = 15500000
+const SHORT_NS: u64 = 3500000
+const FAIR_NS: u64 = 7000000
+/// So many pictures with room before a step up. The card saves power when it has little to do, and is slow then, so after
+/// a long time without trouble a fair chance is enough.
+const ROOM: u32 = 60
+const QUIET: u32 = 1200
+/// Pictures between a step down and the next try. Each try that fails doubles it, and one that lasts resets it.
+const PATIENCE: u32 = 300
+const PATIENCE_MOST: u32 = 9600
+const LASTED: u32 = 1800
+
+pub struct Pace {
+    /// What was chosen, and what is drawn.
+    pub chosen: u32 = 0
+    pub fine: u32 = 1
+    count: u32 = 0
+    slow: u32 = 0
+    slow_general: u32 = 0
+    long: u32 = 0
+    room: u32 = 0
+    quiet: u32 = 0
+    patience: u32 = 300
+    rest: u32 = 0
+    /// Pictures since the last step up, 0 without one.
+    tried: u32 = 0
+}
+
+/// What is known about a picture: it came late or was left out because of the card, the general shader helped, and the card's
+/// own time for a newly finished one, or 0.
+@derive(Copy) pub struct Pictured { behind: bool = false, general: bool = false, ns: u64 = 0 }
+
+pub fn Pace.choose(mut p: Pace, chosen: u32) { p = Pace { chosen, fine: chosen } }
+fn Pace.begin_again(mut p: Pace) {
+    p.count = 0
+    p.slow = 0
+    p.slow_general = 0
+    p.long = 0
+    p.room = 0
+    p.quiet = 0
+}
+/// Counts a picture that was drawn as fine as `fine` says. True when `fine` changed.
+pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
+    p.count += 1
+    p.quiet += 1
+    if x.behind {
+        p.quiet = 0
+        p.room = 0
+        if x.general { p.slow_general += 1 } else { p.slow += 1 }
+    }
+    if x.ns > LONG_NS { p.long += 1 } else if x.ns > 0 { p.long = 0 }
+    if x.ns > SHORT_NS { p.room = 0 } else if x.ns > 0 { p.room += 1 }
+    if p.tried > 0 {
+        p.tried += 1
+        if p.tried > LASTED {
+            p.tried = 0
+            p.patience = PATIENCE
+        }
+    }
+    let surely = p.slow >= TOO_SLOW_SURELY && p.long >= 2 && !x.general
+    if p.fine > 1 && (p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || surely) {
+        p.fine -= 1
+        if p.tried > 0 && p.patience < PATIENCE_MOST { p.patience = p.patience * 2 }
+        p.tried = 0
+        p.rest = p.patience
+        p.begin_again()
+        return true
+    }
+    if p.count >= 60 {
+        p.count = 0
+        p.slow = 0
+        p.slow_general = 0
+    }
+    if p.fine >= p.chosen { return false }
+    if p.rest > 0 {
+        p.rest -= 1
+        return false
+    }
+    if p.room >= ROOM || (p.quiet >= QUIET && x.ns > 0 && x.ns <= FAIR_NS) {
+        p.fine += 1
+        p.tried = 1
+        p.begin_again()
+        return true
+    }
+    false
+}
