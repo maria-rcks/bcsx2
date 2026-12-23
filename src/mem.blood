@@ -19,6 +19,8 @@ pub extern service Host {
     fn read_into(fd: i32, @ptr mut to: [u8], len: u64, off: i64) -> i64 = "pread"
     fn seek(fd: i32, off: i64, from: i32) -> i64 = "lseek"
     fn close(fd: i32) -> i32 = "close"
+    /// The address of a vector unit's state, for machine code. Copies nothing when `len` is 0.
+    fn vu_address(mut vu: Vu, from: u64, len: u64) -> u64 = "memcpy"
 }
 
 @target(os: "linux")

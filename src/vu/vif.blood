@@ -333,6 +333,7 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
             }
             let code_at = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
             let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
+            if m.vu.checks { m.vu.seen[w] = [0; 1024] }
             while m.vu.vif[w].num > 0 {
                 if m.vu.vif[w].count < 2 { return false }
                 let to = code_at + (m.vu.vif[w].to & pairs).to_u64() * 8

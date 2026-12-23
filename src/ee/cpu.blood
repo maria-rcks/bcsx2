@@ -31,6 +31,8 @@ pub struct Cpu {
     pub spare: [u64; 21] = [0; 21]
     /// Two registers side by side, for QFSRV.
     pub side: [u64; 4] = [0; 4]
+    /// The address of VU0's state in the host.
+    pub vu0: u64 = 0
 }
 
 @inline pub fn Cpu.r(c: Cpu, i: u32) -> u64 { c.gpr[((i & 31) * 2).to_u64()] }

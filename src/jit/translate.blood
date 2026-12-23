@@ -73,6 +73,7 @@ pub struct Translated {
     pub finds: Vec<u32>
     /// Calls of the routine for the multiplier's lost carry.
     pub losts: Vec<u32>
+    pub vu_losts: Vec<u32>
     pub words: u32
 }
 
@@ -86,6 +87,9 @@ struct Work {
     ends: Vec<u32>
     finds: Vec<u32>
     losts: Vec<u32>
+    vu_losts: Vec<u32>
+    /// This block has looked whether VU0 runs.
+    vu0_seen: bool = false
     /// Numbers for the first join and site of this block.
     first_join: u32
     first_site: u32
@@ -116,6 +120,10 @@ fn Work.place(mut w: Work) -> u64 {
         }
     }
     let g = (w.h.owner[best] - 1).to_u32()
+    if w.h.owner[best] == VU0_HERE {
+        w.h.owner[best] = 0
+        return best
+    }
     if (w.h.dirty >> g) & 1 != 0 {
         w.a.put64(w.a.pool(best.to_u32()), g * 16)
         w.h.dirty &= ~(1u32 << g)
@@ -322,6 +330,7 @@ fn can(op: u32) -> bool {
         0x11 => can_float(op)
         0x01 => ((op >> 16) & 31) == 0x18 || ((op >> 16) & 31) == 0x19
         0x1c => can_mmi(op, false)
+        0x12 | 0x36 | 0x3e => can_cop2(op)
         // MFC0 of a register that doesn't move with time.
         0x10 => ((op >> 21) & 31) == 0 && !(match (op >> 11) & 31 { 1 | 9 | 15 | 25 => true, _ => false })
         0x1a | 0x1b | 0x2c | 0x2d => ((op >> 16) & 31) != 0
@@ -389,6 +398,7 @@ fn Work.instruction(mut w: Work, op: u32) {
         0x2f | 0x33 => {}
         0x11 => w.float(op)
         0x01 => w.shift_amount(op)
+        0x12 | 0x36 | 0x3e => w.cop2(op)
         0x10 => {
             if rt == 0 { return }
             let d = w.write(rt)
@@ -767,7 +777,7 @@ const LONGEST: u32 = 128
 /// Translates the instructions from `pc` on. `.None` when the first one can't be.
 @overflow(wrap)
 pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: u32, waits: bool) -> Option<Translated> {
-    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], first_join, first_site, pc, waits }
+    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], vu_losts: [], first_join, first_site, pc, waits }
     let n = words.len().to_u32()
     let i: u32 = 0
     while true {
@@ -813,6 +823,6 @@ pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: 
     w.write_sides()
     .Some(Translated {
         code: std.mem.take(mut w.a.out), joins: std.mem.take(mut w.joins), sites: std.mem.take(mut w.sites),
-        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), losts: std.mem.take(mut w.losts), words: i,
+        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), losts: std.mem.take(mut w.losts), vu_losts: std.mem.take(mut w.vu_losts), words: i,
     })
 }

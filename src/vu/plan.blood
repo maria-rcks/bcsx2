@@ -1,0 +1,386 @@
+/// Works out in advance what a run of a vector unit's instructions does to its pipelines: how long
+/// each one waits, and which flags, Q and P it sees. That depends on the instructions and on what
+/// was still on its way before them, never on numbers. So machine code for a block can have it
+/// built in. `Vu.run_checked` compares it with the interpreter.
+namespace bcsx2
+
+/// What is on its way when an instruction begins, counted in cycles from its earliest moment.
+/// Two equal ones lead to the same waits, so blocks are kept by address and `VuShape`.
+@derive(Copy, Eq) pub struct VuShape {
+    /// For 1, 2 and 3 more cycles, 18 bits each: two registers with the fields that can't be read.
+    pub floats: u64 = 0
+    /// Loaded whole-number registers (3 times 4 bits), flags (3 bits), clip flags (3 bits), Q
+    /// (4 bits), P (6 bits), and the register that a branch still sees the old value of (4 bits).
+    pub rest: u32 = 0
+}
+
+/// What an instruction reads and writes. Register 0 stands for none.
+@derive(Copy) struct VuUse {
+    /// Vector registers with the fields that are read.
+    a: u32 = 0
+    a_dest: u32 = 0
+    b: u32 = 0
+    b_dest: u32 = 0
+    /// Whole-number registers.
+    i: u32 = 0
+    j: u32 = 0
+    /// It uses the divider or the elementary functions, and for how many cycles.
+    divider: bool = false
+    divides: u32 = 0
+    functions: bool = false
+    computes: u32 = 0
+    /// Vector register that is written, and its fields.
+    to: u32 = 0
+    to_dest: u32 = 0
+    /// Whole-number register that is calculated, loaded, or set in some other way.
+    late: u32 = 0
+    loads: u32 = 0
+    /// It makes new flags.
+    mac: bool = false
+    clip: bool = false
+    /// FCSET: what is on its way doesn't count any more.
+    clears: bool = false
+}
+
+fn use_of_upper(op: u32) -> VuUse {
+    let dest = (op >> 21) & 15
+    let fs = (op >> 11) & 31
+    let ft = (op >> 16) & 31
+    let fd = (op >> 6) & 31
+    let plan = upper_plan(op)
+    if plan.math != .None {
+        let second = if plan.from < 4 { one(plan.from) } else if plan.from == 4 { dest } else { 0 }
+        let flags = plan.math != .Max && plan.math != .Min
+        return VuUse { a: fs, a_dest: dest, b: ft, b_dest: second, to: if plan.acc { 0 } else { fd }, to_dest: dest, mac: flags }
+    }
+    let low = op & 63
+    let id = special(op)
+    if low == 0x2e { return VuUse { a: fs, a_dest: 14, b: ft, b_dest: 14, to: fd, to_dest: 14, mac: true } }
+    if low < 0x3c { return VuUse {} }
+    if id == 0x2e { return VuUse { a: fs, a_dest: 14, b: ft, b_dest: 14, mac: true } }
+    if (id >= 0x10 && id < 0x18) || id == 0x1d { return VuUse { a: fs, a_dest: dest, to: ft, to_dest: dest } }
+    if id == 0x1f { return VuUse { a: fs, a_dest: 14, b: ft, b_dest: 1, clip: true } }
+    VuUse {}
+}
+
+fn use_of_lower(op: u32, which: u32) -> VuUse {
+    let dest = (op >> 21) & 15
+    let fs = (op >> 11) & 31
+    let ft = (op >> 16) & 31
+    let fd = (op >> 6) & 31
+    if (op >> 31) == 0 {
+        return match op >> 25 {
+            0x00 => VuUse { i: fs, to: ft, to_dest: dest }
+            0x01 => VuUse { a: fs, a_dest: dest, i: ft }
+            0x04 => VuUse { i: fs, loads: ft }
+            0x05 | 0x28 | 0x29 => VuUse { i: fs, j: ft }
+            0x08 | 0x09 => VuUse { i: fs, late: ft }
+            0x11 => VuUse { clears: true }
+            0x18 | 0x1a | 0x1b | 0x24 | 0x25 | 0x2c | 0x2d | 0x2e | 0x2f => VuUse { i: fs }
+            _ => VuUse {}
+        }
+    }
+    match op & 63 {
+        0x30 | 0x31 | 0x34 | 0x35 => return VuUse { i: fs, j: ft, late: fd }
+        0x32 => return VuUse { i: fs, late: ft }
+        0x3c | 0x3d | 0x3e | 0x3f => {}
+        // Not an instruction. The interpreter still waits for its registers.
+        _ => return VuUse { i: fs, j: ft }
+    }
+    let id = special(op)
+    let single = one(dest & 3)
+    let busy = which == 1
+    match id {
+        0x30 => VuUse { a: fs, a_dest: dest, to: ft, to_dest: dest }
+        0x31 => VuUse { a: fs, a_dest: ((dest >> 1) | (dest << 3)) & 15, to: ft, to_dest: dest }
+        0x34 | 0x36 => VuUse { i: fs, to: ft, to_dest: dest, late: fs }
+        0x35 | 0x37 => VuUse { a: fs, a_dest: dest, i: ft, late: ft }
+        0x38 => VuUse { a: fs, a_dest: single, b: ft, b_dest: one(dest >> 2), divider: true, divides: 7 }
+        0x39 => VuUse { b: ft, b_dest: one(dest >> 2), divider: true, divides: 7 }
+        0x3a => VuUse { a: fs, a_dest: single, b: ft, b_dest: one(dest >> 2), divider: true, divides: 13 }
+        0x3b => VuUse { divider: true }
+        0x3c => VuUse { a: fs, a_dest: single, late: ft }
+        0x3d => VuUse { i: fs, to: ft, to_dest: dest }
+        0x3e => VuUse { i: fs, loads: ft }
+        0x3f => VuUse { i: fs, j: ft }
+        0x40 | 0x41 | 0x64 => VuUse { to: ft, to_dest: dest }
+        0x42 | 0x43 => VuUse { a: fs, a_dest: single }
+        0x68 | 0x69 => VuUse { late: ft }
+        0x6c => VuUse { i: fs }
+        0x70 => VuUse { a: fs, a_dest: 14, functions: true, computes: if busy { 11 } else { 0 } }
+        0x71 | 0x72 => VuUse { a: fs, a_dest: 14, functions: true, computes: if busy { 18 } else { 0 } }
+        0x73 => VuUse { a: fs, a_dest: 14, functions: true, computes: if busy { 24 } else { 0 } }
+        0x74 => VuUse { a: fs, a_dest: 12, functions: true, computes: if busy { 54 } else { 0 } }
+        0x75 => VuUse { a: fs, a_dest: 10, functions: true, computes: if busy { 54 } else { 0 } }
+        0x76 => VuUse { a: fs, a_dest: 15, functions: true, computes: if busy { 12 } else { 0 } }
+        0x78 | 0x7a => VuUse { a: fs, a_dest: single, functions: true, computes: if busy { 12 } else { 0 } }
+        0x79 => VuUse { a: fs, a_dest: single, functions: true, computes: if busy { 18 } else { 0 } }
+        0x7c => VuUse { a: fs, a_dest: single, functions: true, computes: if busy { 29 } else { 0 } }
+        0x7d => VuUse { a: fs, a_dest: single, functions: true, computes: if busy { 54 } else { 0 } }
+        0x7e => VuUse { a: fs, a_dest: single, functions: true, computes: if busy { 44 } else { 0 } }
+        0x7b => VuUse { functions: true }
+        _ => VuUse {}
+    }
+}
+
+/// The pipelines while a block is planned. Times are cycles since the block began.
+struct VuPipes {
+    now: u32 = 0
+    ready: [u32; 128] = [0; 128]
+    ready_i: [u32; 16] = [0; 16]
+    /// When the flags on their way arrive, oldest first, and how many have.
+    macs: Vec<u32>
+    macs_in: u64 = 0
+    clips: Vec<u32>
+    clips_in: u64 = 0
+    /// When Q and P arrive, or 0.
+    q: u32 = 0
+    p: u32 = 0
+    late: u32 = 0
+    late_at: u32 = 0
+}
+
+/// Time 0 is one cycle before the first instruction, so that 0 can stand for "long ago".
+@overflow(wrap)
+fn VuPipes.from(s: VuShape) -> VuPipes {
+    let p = VuPipes { now: 1, macs: [], clips: [] }
+    for level in 0u32..3u32 {
+        let two = (s.floats >> (level * 18).to_u64()).to_u32() & 0x3ffff
+        for x in [two & 0x1ff, two >> 9] {
+            for f in 0u32..4u32 { if (x & (8u32 >> f)) != 0 { p.ready[((x >> 4) * 4 + f).to_u64()] = level + 2 } }
+        }
+        let i = (s.rest >> (level * 4)) & 15
+        if i != 0 { p.ready_i[i.to_u64()] = level + 2 }
+        if ((s.rest >> (12 + level)) & 1) != 0 { p.macs.push(level + 2) }
+        if ((s.rest >> (15 + level)) & 1) != 0 { p.clips.push(level + 2) }
+    }
+    let q = (s.rest >> 18) & 15
+    if q != 0 { p.q = q + 1 }
+    let e = (s.rest >> 22) & 63
+    if e != 0 { p.p = e + 1 }
+    p.late = s.rest >> 28
+    p
+}
+
+@overflow(wrap)
+fn VuPipes.shape(p: VuPipes) -> VuShape {
+    let floats: u64 = 0
+    let rest: u32 = 0
+    for level in 0u32..3u32 {
+        let at = p.now + level + 1
+        let place: u32 = 0
+        for r in 1u32..32u32 {
+            let dest: u32 = 0
+            for f in 0u32..4u32 { if p.ready[(r * 4 + f).to_u64()] == at { dest |= 8u32 >> f } }
+            if dest != 0 && place < 2 {
+                floats |= ((r << 4) | dest).to_u64() << (level * 18 + place * 9).to_u64()
+                place += 1
+            }
+        }
+        for r in 1u32..16u32 { if p.ready_i[r.to_u64()] == at { rest |= r << (level * 4) } }
+        for i in p.macs_in..p.macs.len() { if p.macs[i] == at { rest |= 1u32 << (12 + level) } }
+        for i in p.clips_in..p.clips.len() { if p.clips[i] == at { rest |= 1u32 << (15 + level) } }
+    }
+    if p.q > p.now { rest |= (p.q - p.now) << 18 }
+    if p.p > p.now { rest |= (p.p - p.now) << 22 }
+    if p.late != 0 && p.late_at + 1 == p.now { rest |= p.late << 28 }
+    VuShape { floats, rest }
+}
+
+/// One pair of instructions of a block.
+@derive(Copy) pub struct VuStep {
+    pub pc: u32
+    pub upper: u32
+    pub lower: u32
+    /// When it runs, in cycles since the block began.
+    pub at: u32
+    /// How many results of flags and of clip flags, counted from the oldest that was on its way at
+    /// the beginning, have arrived by then.
+    pub macs: u32
+    pub clips: u32
+    /// Q and P arrive with this instruction.
+    pub q: bool
+    pub p: bool
+    /// A branch reads the old value of this register, because the instruction right before it
+    /// calculated the new one.
+    pub late: u32
+}
+
+/// Why a block ends.
+@derive(Copy, Eq) pub enum VuExit { Full, Branch, Ends, Kick, Odd }
+
+pub struct VuPlan {
+    pub steps: Vec<VuStep>
+    /// All cycles of the block, and the pipelines behind it.
+    pub cycles: u32
+    pub shape: VuShape
+    pub exit: VuExit
+}
+
+fn is_vu_branch(op: u32) -> bool {
+    let id = op >> 25
+    (id >= 0x20 && id < 0x22) || id == 0x24 || id == 0x25 || id == 0x28 || id == 0x29 || (id >= 0x2c && id < 0x30)
+}
+
+const VU_BLOCK: u64 = 128
+
+@overflow(wrap)
+fn VuPipes.need(mut p: VuPipes, r: u32, dest: u32) {
+    if r == 0 { return }
+    for f in 0u32..4u32 {
+        if (dest & (8u32 >> f)) != 0 && p.ready[(r * 4 + f).to_u64()] > p.now { p.now = p.ready[(r * 4 + f).to_u64()] }
+    }
+}
+@inline fn VuPipes.need_i(mut p: VuPipes, r: u32) { if p.ready_i[(r & 15).to_u64()] > p.now { p.now = p.ready_i[(r & 15).to_u64()] } }
+
+/// Waits for what `u` needs.
+@overflow(wrap)
+fn VuPipes.wait(mut p: VuPipes, u: VuUse) {
+    p.need(u.a, u.a_dest)
+    p.need(u.b, u.b_dest)
+    p.need_i(u.i)
+    p.need_i(u.j)
+    if u.divider && p.q > p.now { p.now = p.q }
+    if u.functions && p.p > p.now + 1 { p.now = p.p - 1 }
+}
+@overflow(wrap)
+fn VuPipes.give(mut p: VuPipes, u: VuUse) {
+    if u.to != 0 { for f in 0u32..4u32 { if (u.to_dest & (8u32 >> f)) != 0 { p.ready[(u.to * 4 + f).to_u64()] = p.now + 4 } } }
+    if (u.loads & 15) != 0 { p.ready_i[(u.loads & 15).to_u64()] = p.now + 4 }
+    if u.mac { p.macs.push(p.now + 4) }
+    if u.clip { p.clips.push(p.now + 4) }
+    if u.divides != 0 { p.q = p.now + u.divides }
+    if u.computes != 0 { p.p = p.now + u.computes }
+    if u.late != 0 {
+        p.late = u.late & 15
+        p.late_at = p.now
+    }
+}
+
+/// Plans the block that begins at pair `pc` in the state `shape`. It goes up to a branch or the end
+/// of the program with the instruction after it, or up to the instruction after XGKICK. An
+/// instruction that needs the interpreter, such as a branch right after a branch, isn't in it.
+@overflow(wrap)
+pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape) -> VuPlan needs { std.Unsafe } {
+    let pairs: u32 = if which == 0 { 0x1ff } else { 0x7ff }
+    let p = VuPipes.from(shape)
+    let steps: Vec<VuStep> = []
+    let exit: VuExit = .Full
+    // The block ends after the next instruction.
+    let last = false
+    let at = pc & pairs
+    while steps.len() < VU_BLOCK {
+        let lower = peek32(code + at.to_u64() * 8)
+        let upper = peek32(code + at.to_u64() * 8 + 4)
+        let immediate = (upper >> 31) != 0
+        let branches = !immediate && is_vu_branch(lower)
+        let kicks = !immediate && (lower >> 31) != 0 && (lower & 63) >= 0x3c && special(lower) == 0x6c && which == 1
+        let ends = (upper & 0x40000000) != 0
+        // The bits D, T and M, and two things at once that both reach into the next instruction.
+        let odd = (upper & 0x38000000) != 0 || (branches && ends) || (kicks && (branches || ends)) || (last && (branches || kicks || ends))
+        if odd {
+            // Before the instruction that has to stay with this one, or not at all.
+            if last && steps.len() > 0 { let _ = steps.pop() ?? steps[0] }
+            return VuPlan { cycles: 0, shape, exit: .Odd, steps: move steps }
+        }
+        let u = use_of_upper(upper)
+        let l = if immediate { VuUse {} } else { use_of_lower(lower, which) }
+        p.wait(u)
+        p.wait(l)
+        while p.macs_in < p.macs.len() && p.macs[p.macs_in] <= p.now { p.macs_in += 1 }
+        while p.clips_in < p.clips.len() && p.clips[p.clips_in] <= p.now { p.clips_in += 1 }
+        let q = p.q != 0 && p.q <= p.now
+        if q { p.q = 0 }
+        let e = p.p != 0 && p.p <= p.now
+        if e { p.p = 0 }
+        let late = if branches && (lower >> 25) >= 0x28 && p.late != 0 && p.late_at + 1 == p.now { p.late } else { 0 }
+        steps.push(VuStep { pc: at, upper, lower, at: p.now - 1, macs: p.macs_in.to_u32(), clips: p.clips_in.to_u32(), q, p: e, late })
+        // The upper half writes last, so its time counts where both write.
+        if l.clears { p.clips_in = p.clips.len() }
+        p.give(l)
+        p.give(u)
+        p.now += 1
+        at = (at + 1) & pairs
+        if last { return VuPlan { cycles: p.now - 1, shape: p.shape(), exit, steps: move steps } }
+        if branches || ends || kicks {
+            last = true
+            exit = if branches { .Branch } else if ends { .Ends } else { .Kick }
+        }
+    }
+    VuPlan { cycles: p.now - 1, shape: p.shape(), exit: .Full, steps: move steps }
+}
+
+/// The state of the pipelines as the interpreter has it.
+@overflow(wrap)
+pub fn Vu.shape(v: Vu) -> VuShape {
+    let p = VuPipes { now: 1, macs: [], clips: [] }
+    // In the plan's time, `v.time` is 1.
+    for i in 0u64..128u64 { if v.ready[i] > v.time { p.ready[i] = (v.ready[i] - v.time + 1).to_u32() } }
+    for i in 0u64..16u64 { if v.ready_i[i] > v.time { p.ready_i[i] = (v.ready_i[i] - v.time + 1).to_u32() } }
+    for i in v.mac_first..v.mac_end { if v.mac_at[i & 7] > v.time { p.macs.push((v.mac_at[i & 7] - v.time + 1).to_u32()) } }
+    for i in v.clip_first..v.clip_end { if v.clip_at[i & 7] > v.time { p.clips.push((v.clip_at[i & 7] - v.time + 1).to_u32()) } }
+    if v.q_at > v.time { p.q = (v.q_at - v.time + 1).to_u32() }
+    if v.p_at > v.time { p.p = (v.p_at - v.time + 1).to_u32() }
+    if v.late != 0 && v.late_at + 1 == v.time { p.late = v.late }
+    p.shape()
+}
+
+/// Interprets like `run`, one block at a time, and compares each with its plan. An empty text means
+/// that everything came out as planned.
+@overflow(wrap)
+pub fn Vu.run_checked(mut v: Vu, mem: Mem, until: u64, mut why: str, mut blocks: u64, mut seen: [u8; 1024]) -> Halt needs { std.Unsafe } {
+    while v.time < until {
+        if v.ending || v.kick_in != 0 || v.next != ((v.pc + 1) & v.pairs()) {
+            let halt = v.run(mem, v.time + 1)
+            if halt != .Time { return halt }
+            continue
+        }
+        // What has arrived by now isn't on its way any more.
+        let shape = v.shape()
+        let mark = (v.pc.to_u64() * 0x9e3779b1 ^ shape.floats * 0x100000001b3 ^ shape.rest.to_u64() * 0x85ebca77) * 0x9e3779b97f4a7c15 >> 54
+        if seen[mark] == 200 {
+            // It came out right so often that it is only run on.
+            let halt = v.run(mem, v.time + 1)
+            if halt != .Time { return halt }
+            continue
+        }
+        seen[mark] += 1
+        let plan = plan_block(v.code(mem), v.which, v.pc, shape)
+        let begun = v.time
+        let halt: Halt = .Time
+        // Flags that have arrived already count as seen.
+        let macs = v.mac_first
+        while macs != v.mac_end && v.mac_at[macs & 7] <= begun { macs += 1 }
+        let clips = v.clip_first
+        while clips != v.clip_end && v.clip_at[clips & 7] <= begun { clips += 1 }
+        if plan.steps.len() == 0 { halt = v.run(mem, v.time + 1) }
+        for i in 0..plan.steps.len() {
+            let s = plan.steps[i]
+            let q_at = if v.q_at > begun { v.q_at } else { 0 }
+            let p_at = if v.p_at > begun { v.p_at } else { 0 }
+            if v.pc != s.pc { why = "vu${v.which} is at ${hex(v.pc)} and the plan at ${hex(s.pc)}" }
+            halt = v.run(mem, v.time + 1)
+            // The interpreter has gone one cycle past the instruction.
+            if v.time - 1 - begun != s.at.to_u64() { why = "vu${v.which} ran ${hex(s.pc)} after ${v.time - 1 - begun} cycles, planned ${s.at}" }
+            let ran = v.time - 1
+            // FCSET sweeps away what is on its way, after the instruction has seen what had arrived.
+            let clears = (s.upper >> 31) == 0 && (s.lower >> 25) == 0x11
+            let looks = (s.upper >> 31) == 0 && (s.lower >> 25) >= 0x28 && (s.lower >> 25) < 0x30
+            let old = if looks && v.late_at + 1 == ran { v.late } else { 0 }
+            if v.mac_first - macs != s.macs.to_u64() { why = "vu${v.which} at ${hex(s.pc)} saw ${v.mac_first - macs} flags, planned ${s.macs}" }
+            if !clears && v.clip_first - clips != s.clips.to_u64() { why = "vu${v.which} at ${hex(s.pc)} saw ${v.clip_first - clips} clip flags, planned ${s.clips}" }
+            if (q_at != 0 && q_at <= ran) != s.q || (p_at != 0 && p_at <= ran) != s.p { why = "vu${v.which} at ${hex(s.pc)}: Q or P at another time than planned" }
+            if old != s.late { why = "vu${v.which} at ${hex(s.pc)}: a branch saw the old value of $old, planned ${s.late}" }
+            if halt != .Time && i + 1 < plan.steps.len() { why = "vu${v.which} stopped inside a block at ${hex(s.pc)}" }
+            if halt != .Time || !why.is_empty() { break }
+        }
+        blocks += 1
+        if plan.exit != .Odd && plan.steps.len() > 0 && why.is_empty() && v.shape() != plan.shape {
+            let a = v.shape()
+            why = "vu${v.which} leaves the block at ${hex(plan.steps[0].pc)} with ${hex(a.floats.to_u32())} ${hex(a.rest)}, planned ${hex(plan.shape.floats.to_u32())} ${hex(plan.shape.rest)}"
+        }
+        if halt != .Time { return halt }
+        if !why.is_empty() { return .Time }
+    }
+    .Time
+}

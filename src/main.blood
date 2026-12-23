@@ -83,9 +83,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         let m = Machine.new(mem)
         m.trace = trace
-        m.pad_input(0, 0xffff, [0x80; 4])
         m.iop.spu.keep = !wav.is_empty()
-        if !disc.is_empty() && !insert(mut m, disc, 2) {
+        if !equip(mut m, disc, path) {
             std.sys.Stdio.eprintln("bcsx2: $disc isn't a disc image that can be read")
             return 1
         }
@@ -99,9 +98,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 return 1
             }
         }
-        if !path.is_empty() { m.iop.host_folder = folder_of(path) }
         m.iop_boot()
+        let host_path = path.clone()
         if path.is_empty() {
+            host_path = ""
             let program = m.disc_program() ?? ""
             let .Some((data, _)) = m.file_whole(program) else {
                 std.sys.Stdio.eprintln("bcsx2: $disc has no program to start")
@@ -127,24 +127,26 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         if compare {
             let .Some(second) = Mem.open() else { return 1 }
             let check = Machine.new(second)
-            // The same things are plugged in, except for memory cards: two consoles can't share one.
-            check.pad_input(0, 0xffff, [0x80; 4])
-            if !disc.is_empty() { let _ = insert(mut check, disc, 2) }
+            let _ = equip(mut check, disc, host_path)
             check.iop_boot()
             let .Some(again) = check.load_elf(file) else { return 1 }
             check.start(again)
+            // Both, so that they stop at the same places.
+            m.vu.checks = true
+            check.vu.checks = true
             let done: u64 = 0
             let since = std.perf.now_ns()
             // In short pieces, so that the limit is kept.
             while !m.stopped && done < seconds * 600 && !out_of_time(since, within) {
                 let why = m.run_compared(mut check, 492004)
+                if why.is_empty() { why = check.vu.wrong.clone() }
                 if !why.is_empty() {
                     std.sys.Stdio.eprintln("DIFFERENT $why")
                     return 4
                 }
                 done += 1
             }
-            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks")
+            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks, ${check.vu.checked} blocks of the vector units as planned")
             return 0
         }
         m.jit.count = log
@@ -203,6 +205,14 @@ fn folder_of(path: str) -> i32 needs { HostFile } {
         let name = try { std.ffi.CStr.from_str(if folder.is_empty() { "." } else { folder })? } catch { _ => return -1 }
         HostFile.open_file(name, 0)
     }
+}
+
+/// Plugs in what belongs to a run. Both consoles of `--compare` get it, so everything that can change
+/// what a program does goes here. Memory cards are the exception: two consoles can't share one.
+fn equip(mut m: Machine, disc: str, path: str) -> bool needs { std.Unsafe, std.sys.Fs, Host, HostFile } {
+    m.pad_input(0, 0xffff, [0x80; 4])
+    if !path.is_empty() { m.iop.host_folder = folder_of(path) }
+    disc.is_empty() || insert(mut m, disc, 2)
 }
 
 /// Maps a file and puts it into port `where` for memory cards, or into the disc drive (2).

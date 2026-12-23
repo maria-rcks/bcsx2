@@ -1,0 +1,419 @@
+/// Machine code for the console's arithmetic on four floats, exact to the bit: `f_add`, `f_mul` and
+/// `f_madd` of `src/ee/float.blood` for four fields at once. It stands on the operations in
+/// `src/jit/vector.blood`. Vector registers 0 to 5 are free here, and so are t0 to t2.
+namespace bcsx2
+
+/// Places in the code that somebody else has to aim: jumps to the way out, on which nothing of the
+/// instruction is written yet, and calls of the routine for lost carries.
+pub struct VuMade { pub outs: Vec<u32>, pub calls: Vec<u32> }
+
+/// The order in which machine code sees the fields: x is bit 0, not bit 3.
+@inline fn lanes(dest: u32) -> u32 { ((dest >> 3) & 1) | ((dest >> 1) & 2) | ((dest << 1) & 4) | ((dest << 3) & 8) }
+
+/// A word between whole-number register `r` and memory at `base` plus `off`.
+@overflow(wrap)
+fn Asm.word_at(mut a: Asm, store: bool, r: u32, base: u32, off: u32) {
+    if a.arm { return a.i((if store { 0xb9000000u32 } else { 0xb9400000 }) | ((off / 4) << 10) | (base << 5) | r) }
+    let rex = 0x40 | ((r >> 3) << 2) | (base >> 3)
+    if rex != 0x40 { a.b(rex) }
+    a.b(if store { 0x89 } else { 0x8b })
+    a.b(0x80 | ((r & 7) << 3) | (base & 7))
+    if (base & 7) == 4 { a.b(0x24) }
+    a.out.push_u32_le(off)
+}
+
+/// Jumps when any field in `mask` (x lowest) of `n` has its sign bit set.
+fn Asm.jump_any(mut a: Asm, n: u32, mask: u32) -> u32 {
+    let t0 = a.plan.t0
+    a.q_signs(t0, n)
+    a.alu_imm(.And, t0, t0, mask)
+    a.compare_imm(t0, 0)
+    a.jump_if(.Ne)
+}
+
+/// v2 = v0 * v1. `round` says that the second factor surely ends in 16 zeros, so nothing can be lost.
+fn Asm.vu_product(mut a: Asm, state: u32, mask: u32, round: bool, mut made: VuMade) {
+    a.q(.FMul, 2, 2, 0, 1)
+    if round { return }
+    // The low bits of the exact product. Exponents and hidden bits only add from bit 23 on.
+    a.q_multiply_words(3, 0, 1)
+    a.q_shift(.Left, 2, 3, 3, 9)
+    a.q_shift(.Right, 2, 3, 3, 25)
+    a.q_zero(5)
+    a.q(.Equal, 2, 3, 3, 5)
+    // There is no digit that could carry when the second factor ends in 16 zeros.
+    a.q_shift(.Left, 2, 4, 1, 16)
+    a.q(.Equal, 2, 4, 4, 5)
+    a.q(.AndNot, 2, 3, 3, 4)
+    let look = a.jump_any(3, mask)
+    let on = a.jump()
+    let here = a.here()
+    a.aim(look, here)
+    a.mov(a.plan.t1, state)
+    made.calls.push(a.here())
+    let _ = a.subroutine()
+    let there = a.here()
+    a.aim(on, there)
+}
+
+/// v2 = v0 + v1. First each loses the bits that the console's adder doesn't see: those more than one
+/// place below the last one of the other, if that is larger.
+fn Asm.vu_sum(mut a: Asm, state: u32) {
+    a.q_shift(.Left, 2, 3, 0, 1)
+    a.q_shift(.Right, 2, 3, 3, 24)
+    a.q_shift(.Left, 2, 4, 1, 1)
+    a.q_shift(.Right, 2, 4, 4, 24)
+    a.q(.Sub, 2, 3, 3, 4)
+    // By how many places v1 has to be cut: the distance less one.
+    a.q(.Equal, 2, 4, 4, 4)
+    a.q(.Add, 2, 2, 3, 4)
+    a.vu_cut(1, 2, state)
+    // For v0 the distance is the other way round, and its complement is already one less.
+    a.q(.Equal, 2, 4, 4, 4)
+    a.q(.Xor, 2, 3, 3, 4)
+    a.vu_cut(0, 3, state)
+    a.q(.FAdd, 2, 2, 0, 1)
+}
+/// Clears the lowest `by` bits of the fields of `v`, none for a negative number and all from 24 on.
+fn Asm.vu_cut(mut a: Asm, v: u32, by: u32, state: u32) {
+    a.q_zero(5)
+    a.q(.Max, 2, by, by, 5)
+    a.q_get_at(5, state, VU_23)
+    a.q(.Greater, 2, 5, by, 5)
+    a.q(.Or, 2, by, by, 5)
+    a.q_shift_each(.Right, v, v, by)
+    a.q_shift_each(.Left, v, v, by)
+}
+
+/// Turns the sign of all fields of `v` round. Uses register 4.
+fn Asm.vu_negate(mut a: Asm, v: u32) {
+    a.q(.Equal, 2, 4, 4, 4)
+    a.q_shift(.Left, 2, 4, 4, 31)
+    a.q(.Xor, 2, v, v, 4)
+}
+
+/// Leaves when a field of v2 is at the limit of the host's numbers: the console's go further. A lost
+/// carry may have taken one off the largest.
+fn Asm.vu_check_limit(mut a: Asm, state: u32, mask: u32, mut made: VuMade) {
+    a.q_shift(.Left, 2, 3, 2, 1)
+    a.q_shift(.Right, 2, 3, 3, 1)
+    a.q_get_at(5, state, VU_LIMIT)
+    a.q(.Greater, 2, 3, 3, 5)
+    made.outs.push(a.jump_any(3, mask))
+}
+
+/// Sets the flags for the result in v2 and leaves for an underflow. `sum` says that v2 is the sum of
+/// v0 and v1, and else it is their product.
+@overflow(wrap)
+fn Asm.vu_flags(mut a: Asm, state: u32, dest: u32, sum: bool, mut made: VuMade) {
+    let t0 = a.plan.t0
+    let t2 = a.plan.t2
+    // Zeros, with the fields turned round so that x comes to bit 3 as in the flags.
+    a.q_shift(.Left, 2, 3, 2, 1)
+    a.q_shift(.Right, 2, 3, 3, 24)
+    a.q_zero(5)
+    a.q(.Equal, 2, 3, 3, 5)
+    a.q_words(4, 3, [3, 2, 1, 0])
+    a.q_signs(t2, 4)
+    a.alu_imm(.And, t2, t2, dest)
+    a.compare_imm(t2, 0)
+    let none = a.jump_if(.Eq)
+    // Which of the zeros aren't exact?
+    if sum {
+        a.vu_negate(1)
+        a.q(.FEqual, 2, 4, 0, 1)
+        a.q(.AndNot, 2, 4, 3, 4)
+    } else {
+        a.q_zero(5)
+        a.q(.FEqual, 2, 4, 0, 5)
+        a.q(.FEqual, 2, 5, 1, 5)
+        a.q(.Or, 2, 4, 4, 5)
+        a.q(.AndNot, 2, 4, 3, 4)
+    }
+    made.outs.push(a.jump_any(4, lanes(dest)))
+    let here = a.here()
+    a.aim(none, here)
+    a.q_words(3, 2, [3, 2, 1, 0])
+    a.q_signs(t0, 3)
+    a.alu_imm(.And, t0, t0, dest)
+    a.shift(.Left, true, t0, t0, 4)
+    a.alu(.Or, t0, t0, t2)
+    a.word_at(true, t0, state, VU_MAC)
+    // Any zero, any sign, now and ever since.
+    a.alu_imm(.Add, t2, t2, 15)
+    a.shift(.Right, true, t2, t2, 4)
+    a.shift(.Right, true, t0, t0, 4)
+    a.alu_imm(.Add, t0, t0, 15)
+    a.shift(.Right, true, t0, t0, 4)
+    a.shift(.Left, true, t0, t0, 1)
+    a.alu(.Or, t2, t2, t0)
+    a.shift(.Left, true, t0, t2, 6)
+    a.alu(.Or, t2, t2, t0)
+    a.word_at(false, t0, state, VU_STATUS)
+    a.alu_imm(.And, t0, t0, 0xff0)
+    a.alu(.Or, t0, t0, t2)
+    a.word_at(true, t0, state, VU_STATUS)
+}
+
+/// Writes the fields `dest` of v2 at `off` in the state. Uses register 3.
+fn Asm.vu_write(mut a: Asm, state: u32, off: u32, dest: u32) {
+    if dest == 0 { return }
+    if dest == 15 { return a.q_put_at(2, state, off) }
+    a.q_get_at(3, state, off)
+    a.q_blend_words(3, 2, lanes(dest))
+    a.q_put_at(3, state, off)
+}
+
+/// Whether `vu_macro` can write code for COP2 instruction `op`.
+pub fn vu_can(op: u32) -> bool {
+    let low = op & 63
+    if (op >> 25) != 0x25 { return false }
+    if upper_plan(op).math != .None { return low < 0x30 || low >= 0x3c }
+    if low == 0x2e { return true }
+    if low < 0x3c { return false }
+    let id = special(op)
+    (id >= 0x10 && id < 0x18) || id == 0x1d || id == 0x2e || id == 0x2f || id == 0x30 || id == 0x31
+}
+
+/// Code for one COP2 instruction, with the address of VU0's state in register `state`, which isn't
+/// t0, t1 or t2. It reads and writes that state only.
+@overflow(wrap)
+pub fn Asm.vu_macro(mut a: Asm, op: u32, state: u32, mut made: VuMade) {
+    let dest = (op >> 21) & 15
+    let ft = (op >> 16) & 31
+    let fs = (op >> 11) & 31
+    let fd = (op >> 6) & 31
+    let mask = lanes(dest)
+    let plan = upper_plan(op)
+    if plan.math != .None {
+        if plan.from == 5 {
+            // Q may still be on its way.
+            let t0 = a.plan.t0
+            a.word_at(false, t0, state, VU_Q_AT)
+            a.compare_word(t0, 0)
+            made.outs.push(a.jump_if(.Ne))
+        }
+        a.q_get_at(0, state, fs * 16)
+        if plan.from < 4 { a.q_get_all(1, state, ft * 16 + plan.from * 4) } else if plan.from == 4 { a.q_get_at(1, state, ft * 16) } else { a.q_get_all(1, state, if plan.from == 5 { VU_Q } else { VU_I }) }
+        let round = plan.from <= 4 && ft == 0
+        match plan.math {
+            .Max | .Min => {
+                a.vu_larger(plan.math == .Max)
+                if fd != 0 { a.vu_write(state, fd * 16, dest) }
+                return
+            }
+            .Add => a.vu_sum(state)
+            .Sub => {
+                a.vu_negate(1)
+                a.vu_sum(state)
+            }
+            .Mul => a.vu_product(state, mask, round, mut made)
+            _ => {
+                a.vu_product(state, mask, round, mut made)
+                a.vu_check_limit(state, mask, mut made)
+                a.q_mov(1, 2)
+                if plan.math == .Msub { a.vu_negate(1) }
+                a.q_get_at(0, state, VU_ACC)
+                a.vu_sum(state)
+            }
+        }
+        a.vu_check_limit(state, mask, mut made)
+        a.vu_flags(state, dest, plan.math != .Mul, mut made)
+        if plan.acc { a.vu_write(state, VU_ACC, dest) } else if fd != 0 { a.vu_write(state, fd * 16, dest) }
+        return
+    }
+    let low = op & 63
+    let id = special(op)
+    if low == 0x2e || id == 0x2e && low >= 0x3c {
+        // Each field takes the next one of the first and the one after it of the second.
+        a.q_get_at(0, state, fs * 16)
+        a.q_get_at(1, state, ft * 16)
+        a.q_words(0, 0, [1, 2, 0, 3])
+        a.q_words(1, 1, [2, 0, 1, 3])
+        a.vu_product(state, 7, ft == 0, mut made)
+        if low == 0x2e {
+            a.vu_check_limit(state, 7, mut made)
+            a.q_mov(1, 2)
+            a.vu_negate(1)
+            a.q_get_at(0, state, VU_ACC)
+            a.vu_sum(state)
+        }
+        a.vu_check_limit(state, 7, mut made)
+        a.vu_flags(state, 14, low == 0x2e, mut made)
+        if low != 0x2e { a.vu_write(state, VU_ACC, 14) } else if fd != 0 { a.vu_write(state, fd * 16, 14) }
+        return
+    }
+    if id == 0x2f || ft == 0 { return }
+    a.q_get_at(0, state, fs * 16)
+    match id {
+        0x10 | 0x11 | 0x12 | 0x13 => {
+            a.q_from_int(2, 0)
+            if id != 0x10 {
+                a.q_get_all(1, state, VU_DOWN + (id & 3) * 4)
+                a.q(.FMul, 2, 2, 2, 1)
+            }
+        }
+        0x14 | 0x15 | 0x16 | 0x17 => {
+            a.q_mov(1, 0)
+            if id != 0x14 {
+                a.q_get_all(1, state, VU_UP + (id & 3) * 4)
+                a.q(.FMul, 2, 1, 0, 1)
+            }
+            a.q_to_int(2, 1)
+            // From 2^31 on, which is 0x4f000000, the result stays at the limit.
+            a.q_shift(.Left, 2, 1, 1, 1)
+            a.q_shift(.Right, 2, 1, 1, 25)
+            a.q_shift(.Signed, 2, 0, 0, 31)
+            a.q(.Equal, 2, 3, 3, 3)
+            a.q_shift(.Right, 2, 4, 3, 1)
+            a.q(.Xor, 2, 0, 0, 4)
+            // 0x4f000000 shifted like this is 0x4f.
+            a.vu_from(3, 0x4e)
+            a.q(.Greater, 2, 1, 1, 3)
+            a.q_choose(1, 1, 0, 2)
+            a.q_mov(2, 1)
+        }
+        0x1d => {
+            a.q_shift(.Left, 2, 2, 0, 1)
+            a.q_shift(.Right, 2, 2, 2, 1)
+        }
+        0x31 => a.q_words(2, 0, [1, 2, 3, 0])
+        _ => a.q_mov(2, 0)
+    }
+    a.vu_write(state, ft * 16, dest)
+}
+
+/// d = `x` in all four fields. Uses t0.
+fn Asm.vu_from(mut a: Asm, d: u32, x: u32) {
+    let two = x.to_u64() | (x.to_u64() << 32)
+    a.q_const(d, two, two)
+}
+
+/// v2 = the larger or the smaller of v0 and v1, compared by their bits.
+fn Asm.vu_larger(mut a: Asm, larger: bool) {
+    for (d, n) in [(2u32, 0u32), (3u32, 1u32)] {
+        a.q_shift(.Signed, 2, d, n, 31)
+        a.q_shift(.Right, 2, d, d, 1)
+        a.q(.Xor, 2, d, d, n)
+    }
+    a.q(.Greater, 2, 2, 2, 3)
+    if larger { a.q_choose(2, 2, 0, 1) } else { a.q_choose(2, 2, 1, 0) }
+}
+
+/// The routine for lost carries: v0 and v1 are the factors and v2 their product cut off, which comes
+/// back one lower where the console loses a carry that shows. The state is in t1. All else is kept,
+/// except for registers 3 to 5.
+@overflow(wrap)
+pub fn Asm.vu_carry_routine(mut a: Asm) {
+    let state = a.plan.t1
+    let r: [u32; 8] = [0; 8]
+    for i in 0u32..8u32 {
+        r[i.to_u64()] = i + if a.arm { 16 } else { 6 }
+        a.q_put_at(r[i.to_u64()], state, VU_SPARE + i * 16)
+    }
+    let ones = r[0]
+    // Twice the second factor: digit i is made of the bits 2i to 2i + 2.
+    let digits = r[1]
+    a.q_zero(ones)
+    a.q_shift(.Left, 2, digits, 1, 1)
+    a.vu_row(1, r[2], digits, ones)
+    a.vu_row(2, r[3], digits, ones)
+    a.vu_row(3, r[4], digits, ones)
+    a.vu_rows(r[2], r[3], r[4])
+    // sum in r4, carries in r2
+    a.vu_row(0, r[3], digits, ones)
+    a.vu_rows(r[3], r[4], r[2])
+    // s3 in r2, c3 in r3
+    a.vu_row(4, r[4], digits, ones)
+    a.vu_row(5, r[5], digits, ones)
+    a.vu_row(6, r[6], digits, ones)
+    a.vu_rows(r[4], r[5], r[6])
+    // s2 in r6, c2 in r4
+    a.vu_row(7, r[5], digits, ones)
+    a.vu_rows(r[6], r[4], r[5])
+    // s4 in r5, c4 in r6
+    a.vu_rows(r[2], r[3], r[5])
+    // s5 in r5, c5 in r2
+    a.q(.And, 2, 3, r[2], r[6])
+    a.q_shift(.Left, 2, 3, 3, 1)
+    a.q(.Xor, 2, r[2], r[2], r[6])
+    // s6 in r2, c6 in 3
+    a.vu_rows(r[2], 3, ones)
+    // s7 in ones, c7 in r2
+    a.vu_rows(r[5], ones, r[2])
+    // s in r2, c in r5. The low halves together carry 0 or 1.
+    for v in [r[2], r[5]] {
+        a.q_shift(.Left, 2, v, v, 16)
+        a.q_shift(.Right, 2, v, v, 16)
+    }
+    a.q(.Add, 2, r[2], r[2], r[5])
+    a.q_shift(.Right, 2, r[2], r[2], 16)
+    // It shows when all bits below the result are zero down to bit 16: 16 to 22, and 23 as well
+    // when the product has 48 bits. Then the exponents of the factors add up to 126 more.
+    let ma = r[3]
+    let mb = r[4]
+    a.q_get_at(3, state, VU_MANTISSA)
+    a.q_get_at(4, state, VU_HIDDEN)
+    a.q(.And, 2, ma, 0, 3)
+    a.q(.Or, 2, ma, ma, 4)
+    a.q(.And, 2, mb, 1, 3)
+    a.q(.Or, 2, mb, mb, 4)
+    a.q_multiply_words(ma, ma, mb)
+    // r6 = exponents of the factors less that of the result
+    for (d, n) in [(r[6], 0u32), (r[5], 1u32), (mb, 2u32)] {
+        a.q_shift(.Left, 2, d, n, 1)
+        a.q_shift(.Right, 2, d, d, 24)
+    }
+    a.q(.Add, 2, r[6], r[6], r[5])
+    a.q(.Sub, 2, r[6], r[6], mb)
+    a.q_get_at(4, state, VU_126)
+    a.q(.Equal, 2, r[6], r[6], 4)
+    // Bits 16 to 22 alone, or 16 to 23
+    a.q_shift(.Left, 2, r[5], ma, 8)
+    a.q_shift(.Right, 2, r[5], r[5], 24)
+    a.q_shift(.Left, 2, 3, ma, 9)
+    a.q_shift(.Right, 2, 3, 3, 25)
+    a.q_choose(r[6], r[6], r[5], 3)
+    a.q_zero(4)
+    a.q(.Equal, 2, r[6], r[6], 4)
+    a.q(.And, 2, r[2], r[2], r[6])
+    // A zero stays one.
+    a.q(.Greater, 2, mb, mb, 4)
+    a.q(.And, 2, r[2], r[2], mb)
+    a.q(.Sub, 2, 2, 2, r[2])
+    for i in 0u32..8u32 { a.q_get_at(r[i.to_u64()], state, VU_SPARE + i * 16) }
+    a.back()
+}
+
+/// d = row `i`: the first factor times digit `i`, less one for a negative digit, moved to its place.
+/// `ones` collects what negative rows still need. Uses registers 3 to 5.
+@overflow(wrap)
+fn Asm.vu_row(mut a: Asm, i: u32, d: u32, digits: u32, ones: u32) {
+    // digit = bit 0 + bit 1 - 2 * bit 2 of the three
+    a.q_shift(.Left, 2, 3, digits, 31 - i * 2)
+    a.q_shift(.Right, 2, 3, 3, 31)
+    a.q_shift(.Left, 2, 4, digits, 30 - i * 2)
+    a.q_shift(.Right, 2, 4, 4, 31)
+    a.q_shift(.Left, 2, 5, digits, 29 - i * 2)
+    a.q_shift(.Signed, 2, 5, 5, 31)
+    a.q(.Add, 2, 3, 3, 4)
+    a.q(.Add, 2, 3, 3, 5)
+    a.q(.Add, 2, 3, 3, 5)
+    a.q_multiply_words(d, 0, 3)
+    a.q_shift(.Signed, 2, 3, 3, 31)
+    a.q(.Add, 2, d, d, 3)
+    if i != 0 {
+        a.q_shift(.Left, 2, d, d, i * 2)
+        a.q_shift(.Left, 2, 3, 3, i * 2)
+    }
+    a.q(.Sub, 2, ones, ones, 3)
+}
+/// Three numbers become a sum, in z, and its carries, in x. Uses registers 4 and 5.
+fn Asm.vu_rows(mut a: Asm, x: u32, y: u32, z: u32) {
+    a.q(.Xor, 2, 4, x, y)
+    a.q(.And, 2, x, x, y)
+    a.q(.And, 2, 5, z, 4)
+    a.q(.Or, 2, x, x, 5)
+    a.q_shift(.Left, 2, x, x, 1)
+    a.q(.Xor, 2, z, z, 4)
+}
