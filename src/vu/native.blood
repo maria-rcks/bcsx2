@@ -103,6 +103,9 @@ struct VuWork {
     /// Which vector registers are in which of ours.
     h: VuHeld = VuHeld {}
     clock: u32 = 1
+    /// arm64 has registers for Q: whether this block has Q in one, and the quotient that is on its way in the other.
+    q_here: bool = false
+    q_coming: bool = false
     /// The next instruction or block may need the old value of a calculated whole number.
     keeps_old: bool = false
 }
@@ -114,6 +117,8 @@ struct VuWork {
 const VU_ACC_REGISTER: u32 = 32
 /// Register 6 is free for one instruction, and later has the old value of one that was written.
 const VW_OLD: u32 = 6
+const VW_Q_NEW: u32 = 30
+const VW_Q: u32 = 31
 /// x86-64 has 7 to 15 for the unit's registers, arm64 16 to 29. The caller's 8 to 15 stay alone there.
 fn VuWork.places(w: VuWork) -> u64 { if w.a.arm { 14 } else { 9 } }
 fn VuWork.host(w: VuWork, k: u64) -> u32 { k.to_u32() + if w.a.arm { 16 } else { 7 } }
@@ -294,7 +299,7 @@ fn VuWork.upper(mut w: VuWork, s: VuStep, free: u32, state: VuSide) {
             } else if plan.from == 4 {
                 let m = w.read(ft)
                 w.a.q_mov(1, m)
-            } else { w.a.q_get_all(1, cpu, if plan.from == 5 { VU_Q } else { VU_I }) }
+            } else { if plan.from == 5 && w.q_here { w.a.q_mov(1, VW_Q) } else { w.a.q_get_all(1, cpu, if plan.from == 5 { VU_Q } else { VU_I }) } }
         }
     }
     // A result for VF00 is thrown away.
@@ -441,12 +446,10 @@ fn VuWork.lower(mut w: VuWork, s: VuStep) {
             w.step(s, ft, 0xffffffff)
         }
         0x38 => {
-            for (r, f, to) in [(fs, dest & 3, VU_DIVIDE), (ft, dest >> 2, VU_DIVIDE + 4)] {
-                let n = w.read_old(r)
-                w.a.vu_field(t0, n, f)
-                w.a.put32(t0, to)
-            }
-            w.a.vu_call_quotient(cpu, mut w.made)
+            let n = w.read_old(fs)
+            let m = w.read_old(ft)
+            w.a.vu_call_quotient_of(n, dest & 3, m, dest >> 2, cpu, mut w.made)
+            w.q_made()
         }
         0x39 | 0x3a => {
             let n = w.read_old(ft)
@@ -461,6 +464,7 @@ fn VuWork.lower(mut w: VuWork, s: VuStep) {
             }
             w.a.vu_call_root(cpu, mut w.made)
             if special(op) == 0x3a { w.divide_by_root() }
+            w.q_made()
         }
         0x3c => {
             let n = w.read_old(fs)
@@ -585,6 +589,13 @@ fn VuWork.function(mut w: VuWork, op: u32, free: u32, state: VuSide) {
         w.a.get32(t2, from)
         w.a.put32(t2, to)
     }
+}
+
+/// The divider was called. On arm64 its result is in v2 too, and goes to `VW_Q` when it arrives.
+fn VuWork.q_made(mut w: VuWork) {
+    if !w.a.arm { return }
+    w.a.q_mov(VW_Q_NEW, 2)
+    w.q_coming = true
 }
 
 /// Writes a calculated whole number, and keeps the old one for a branch right behind it.
@@ -728,7 +739,12 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
         let s = plan.steps[i]
         let immediate = (s.upper >> 31) != 0
         // What arrives now can be seen.
-        if s.q { k.a.vu_q_arrives(k.a.plan.cpu) }
+        if s.q {
+            k.a.vu_q_arrives(k.a.plan.cpu)
+            k.q_here = k.q_coming
+            k.q_coming = false
+            if k.q_here { k.a.q_mov(VW_Q, VW_Q_NEW) }
+        }
         if s.p { k.see_p() }
         let reads_mac = !immediate && (s.lower >> 31) == 0 && ((s.lower >> 25) >= 0x14 && (s.lower >> 25) < 0x1c)
         let reads_clip = !immediate && (s.lower >> 31) == 0 && ((s.lower >> 25) == 0x10 || (s.lower >> 25) == 0x12 || (s.lower >> 25) == 0x13 || (s.lower >> 25) == 0x1c)

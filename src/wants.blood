@@ -1,0 +1,154 @@
+/// The page about what a program asked for and didn't get, in plain words, for somebody who plays. It has names of functions,
+/// libraries, modules and devices, numbers and times. **Nothing of the game may be on it:** no data, no text that it prints, and no names
+/// of its files. So `Machine.miss` never gets any of these either.
+namespace bcsx2
+
+/// How often something was asked for that isn't there, and in which field first and last.
+@derive(Copy) pub struct Missed { count: u64, first: u64, last: u64 }
+
+/// How far a program came, for the same page.
+@derive(Copy) pub struct Progress {
+    /// The field in which there was something on the screen for the first time, or 0.
+    picture: u64 = 0
+    /// Primitives until the last whole second, and in it.
+    mark: u64 = 0
+    second: u64 = 0
+    /// What the video output was asked for: interlaced, mode, and whether each field has every line.
+    video: [u32; 3] = [0; 3]
+}
+
+/// Notes that the program used something that isn't there yet.
+pub fn Machine.miss(mut m: Machine, what: str) {
+    let before = m.missing.get(what) ?? Missed { count: 0, first: m.frames, last: 0 }
+    m.missing.insert(what.clone(), Missed { count: before.count + 1, first: before.first, last: m.frames })
+}
+/// Once per field.
+@overflow(wrap)
+fn Machine.note_progress(mut m: Machine) {
+    if m.progress.picture == 0 && m.gs.count.prims > 0 && m.gs.screen().w > 0 { m.progress.picture = m.frames }
+    if m.frames % 60 == 0 {
+        m.progress.second = m.gs.count.prims - m.progress.mark
+        m.progress.mark = m.gs.count.prims
+    }
+}
+
+/// Seconds with one digit behind the point, from fields.
+fn seconds(fields: u64) -> str {
+    let tenths = fields * 1001 / 6000
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+fn ee_name(n: u32) -> Option<str> {
+    for line in EE_NAMES.split("\n") {
+        let w = line.trim().split(" ")
+        if w.len() == 2 && (std.num.parse_u64_radix(w[0], 16) ?? 0) == n.to_u64() { return .Some(w[1].clone()) }
+    }
+    .None
+}
+fn iop_name(library: str, n: u64) -> Option<str> {
+    for line in IOP_NAMES.split("\n") {
+        let w = line.trim().split(" ")
+        if w[0] != library { continue }
+        let i: u64 = 1
+        while i + 1 < w.len() {
+            if (std.num.parse_u64(w[i]) ?? 0) == n { return .Some(w[i + 1].clone()) }
+            i += 2
+        }
+    }
+    .None
+}
+fn video_name(mode: u32) -> str {
+    match mode { 2 => "NTSC, 60 fields a second", 3 => "PAL, 50 fields a second", 0x50 => "480p", 0x51 => "1080i", 0x52 => "720p", 0x53 => "576p", 0x1a | 0x1b | 0x1c | 0x1d => "VGA", _ => "mode $mode" }
+}
+
+/// Which part of the page a note belongs to, and its words.
+fn in_words(what: str) -> (u64, str) {
+    let p = what.split(".")
+    if p.len() == 3 && p[0] == "ee" && p[1] == "kernel" {
+        let n = (std.num.parse_u64_radix(p[2], 16) ?? 0).to_u32()
+        return (0, "kernel function ${ee_name(n) ?? "without a known name"}, number 0x${hex(n)[6..]}")
+    }
+    if p.len() == 3 && p[0] == "iop" && p[1] == "library" { return (1, "a library called ${p[2]}, which a module needs") }
+    if p.len() == 3 && p[0] == "iop" && p[1] == "rom" { return (2, "${p[2]} from the console's ROM") }
+    if p.len() == 3 && p[0] == "iop" && (p[1] == "device" || p[1] == "load") { return (2, "the device ${p[2]}") }
+    // A number, and not the start of a word.
+    if p.len() == 3 && p[0] == "iop" && p[2].len() > 0 && p[2].byte(0) >= 0x30 && p[2].byte(0) <= 0x39 {
+        let n = std.num.parse_u64(p[2]) ?? 0
+        return (1, "${iop_name(p[1], n) ?? "a function without a known name"}, number $n of the library ${p[1]}")
+    }
+    if what.starts_with("video.mode ") { return (3, "the video mode ${video_name((std.num.parse_u64(what.split(" ")[1]) ?? 0).to_u32())}") }
+    if what.starts_with("ee.tlb.map") { return (0, "an unusual mapping of memory (${what.split("map ")[1]})") }
+    if what.starts_with("ee.trap") { return (0, "a trap, with which a program stops when it finds a mistake") }
+    if what.starts_with("ee.break") { return (0, "a break, with which a program stops when it finds a mistake") }
+    if what.starts_with("ee.address") { return (0, "an access to an address that can't be") }
+    if what.starts_with("ee.start") { return (2, "a program that couldn't be started") }
+    for (way, words) in [("ee.read ", "read"), ("ee.write ", "written"), ("iop.read ", "read"), ("iop.write ", "written")] { if what.starts_with(way) {
+        let at = what.split(" ")[1].clone()
+        let which = if at.starts_with("1000f1") { "the serial port, for messages to developers" } else { "an unknown register" }
+        return (if way.starts_with("ee") { 0 } else { 1 }, "$which, $words at $at")
+    } }
+    if what.starts_with("ee.instruction ") { return (0, "an unknown instruction (${what.split(" ")[1]})") }
+    if what.starts_with("ee.") { return (0, what.clone()) }
+    if what.starts_with("iop.") || what.starts_with("sif.") { return (1, what.clone()) }
+    (3, what.clone())
+}
+
+fn Machine.threads_line(m: Machine) -> str {
+    let waiting: [u64; 3] = [0; 3]
+    let all: u64 = 0
+    for i in 1..m.kernel.threads.len() {
+        let t = m.kernel.threads[i]
+        if t.status == 0 || (t.status & DORMANT) != 0 { continue }
+        all += 1
+        if (t.status & WAIT) != 0 { if t.waits_on == ON_SEMA { waiting[1] += 1 } else { waiting[2] += 1 } } else { waiting[0] += 1 }
+    }
+    "$all threads: ${waiting[0]} can run, ${waiting[1]} wait for a semaphore, ${waiting[2]} sleep. It is at address ${hex(m.cpu.pc)}"
+}
+
+/// The same for the second processor. Its kernel counts states with the same numbers.
+fn Machine.iop_threads_line(m: Machine) -> str {
+    let all: u64 = 0
+    let wait: u64 = 0
+    for t in m.iop.k.threads {
+        if t.status == 0 || (t.status & DORMANT) != 0 { continue }
+        all += 1
+        if (t.status & (WAIT | SUSPEND)) != 0 { wait += 1 }
+    }
+    "$all threads: ${all - wait} can run, $wait wait"
+}
+
+/// The whole page.
+pub fn Machine.wants_page(m: Machine) -> str {
+    let out = "What this game asked for and didn't get\n\nWritten after ${seconds(m.frames)} of the console's time. This page has only names of functions, libraries, modules and devices, and numbers.\nNothing of the game itself is on it.\n\n"
+    if !m.fault.is_empty() { out = "${out}It stopped: ${m.fault}.\n\n" }
+    out = "${out}How far it came\n"
+    out = "$out  Picture: ${if m.progress.picture == 0 { "none yet" } else { "the first after ${seconds(m.progress.picture)}, and ${m.progress.second} shapes drawn in the last second" }}\n"
+    let v = m.progress.video
+    if v[1] != 0 { out = "$out  Video: ${video_name(v[1])}, ${if v[0] == 0 { "every line at once" } else if v[2] == 0 { "interlaced" } else { "interlaced, with every line in both fields" }}\n" }
+    out = "$out  Main processor: ${m.threads_line()}\n"
+    out = "$out  Second processor: ${m.iop_threads_line()}\n"
+    let modules = ""
+    for x in m.iop.k.modules { if x.live && x.at != 0 && !x.name.is_empty() { modules = "$modules${if modules.is_empty() { "" } else { ", " }}${x.name} ${x.version >> 8}.${x.version & 0xff}" } }
+    out = "$out  Modules that it loaded: ${if modules.is_empty() { "none" } else { modules }}\n"
+    let replaced = m.kernel.replaced.entries()
+    replaced.sort_by { a, b => a.0.cmp(b.0) }
+    if replaced.len() > 0 {
+        let names = ""
+        for (n, _at) in replaced { names = "$names${if names.is_empty() { "" } else { ", " }}${ee_name(n) ?? "0x${hex(n)[6..]}"}" }
+        out = "$out  Kernel functions that it replaced by its own: $names\n"
+    }
+    let all = m.missing.entries()
+    all.sort_by { a, b => a.1.first.cmp(b.1.first) }
+    if all.len() == 0 { return "$out\nIt got everything that it asked for.\n" }
+    for (part, title) in [(0u64, "Main processor"), (1u64, "Second processor"), (2u64, "Files and devices"), (3u64, "Picture and vector units")] {
+        let lines = ""
+        for (what, x) in all {
+            let (where, words) = in_words(what)
+            if where != part { continue }
+            let times = if x.count == 1 { "once, at ${seconds(x.first)}" } else { "${x.count} times, from ${seconds(x.first)} to ${seconds(x.last)}" }
+            lines = "$lines  $words: $times\n"
+        }
+        if !lines.is_empty() { out = "$out\n$title\n$lines" }
+    }
+    out
+}

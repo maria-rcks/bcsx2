@@ -64,7 +64,12 @@ pub struct Kernel {
     replaced: Map<u32, u32>
     /// Where such a function goes back to.
     returns: Vec<Return>
-    config: u32 = 0
+    /// The owner's settings: bit 4 for not Japanese, 1 from bit 13 for the newer kind, 1 from bit 16 for English.
+    config: u32 = 0x12010
+    /// The program's own functions for exceptions, by their code. 0 where there is none.
+    pub exceptions: [u32; 16] = [0; 16]
+    /// The newer settings, which the program writes and reads as bytes.
+    config2: [u8; 256] = [0; 256]
     /// The program's own name and what it was started with.
     pub args: Vec<str>
 }
@@ -497,6 +502,45 @@ fn Machine.end_replaced(mut m: Machine) {
     }
 }
 
+/// The processor found something that a program has to answer for: `code` is that of COP0's Cause, and `address` the one that
+/// it was about. Goes to the program's own function, as the console's kernel does: with the exception level set, so that no
+/// interrupt comes, and that function ends with ERET. False when the program has none. `pc` is where it happened.
+@overflow(wrap)
+pub fn Machine.except(mut m: Machine, code: u32, pc: u32, address: u32) -> bool {
+    let to = m.kernel.exceptions[(code & 15).to_u64()]
+    if to == 0 || (m.cpu.cop0[12] & 2) != 0 { return false }
+    // Behind a branch the branch is done again.
+    let slot = m.cpu.pc != pc + 4
+    m.cpu.cop0[14] = if slot { pc - 4 } else { pc }
+    m.cpu.cop0[13] = (m.cpu.cop0[13] & 0x7fffff83) | (code << 2) | (if slot { 0x80000000u32 } else { 0 })
+    if code >= 1 && code <= 5 { m.cpu.cop0[8] = address }
+    m.cpu.cop0[12] |= 2
+    m.cpu.jump(to)
+    m.look()
+    true
+}
+
+/// `ResetEE`: a bit for each device. The channels to the second processor go on, or it would never be heard again.
+/// Interrupts that wait are forgotten. Whether the console also turns off those that are allowed, nothing says.
+fn Machine.reset_devices(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
+    if (which & 1) != 0 {
+        for i in 0u64..10u64 { if i < SIF0 || i > SIF1 + 1 { m.dmac.ch[i] = Channel {} } }
+        m.dmac.stat &= 0xffff0000
+        m.dma_condition()
+    }
+    let units = (if (which & 0x10) != 0 { 2u32 } else { 0 }) | (if (which & 2) != 0 { 0x200u32 } else { 0 })
+    if units != 0 { m.control_write(28, units, 0) }
+    if (which & 0x20) != 0 { m.vif_write(0x10003810, 1) }
+    if (which & 4) != 0 { m.vif_write(0x10003c10, 1) }
+    if (which & 8) != 0 { m.gif_write(0x10003000, 1) }
+    if (which & 0x40) != 0 { m.ipu_write(0x10002010, 0x40000000) }
+    m.intc_stat = 0
+}
+/// Writes entry `i` of the address translation. It is kept, but only the usual map is followed.
+fn Machine.map_memory(mut m: Machine, i: u32, x: [u32; 4]) {
+    if m.cpu.tlb_put(i, x) { m.miss("ee.tlb.map ${hex(x[1])} to ${hex(x[2])}") }
+}
+
 // ---- The table
 
 @overflow(wrap)
@@ -519,8 +563,14 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
     match n {
         END_HANDLER_CALL => m.end_handler()
         END_CALL_CALL => m.end_replaced()
+        0x01 => {
+            m.reset_devices(a0)
+            m.answer(0)
+        }
         0x02 => {
             // Interlaced or not, and whether a field shows every line of the buffer.
+            m.progress.video = [a0, a1, a2]
+            if a1 != 2 { m.miss("video.mode $a1") }
             m.gs_write(0x12000020, ((a0 & 1) | ((a2 & 1) << 1)).to_u64())
             m.answer(0)
         }
@@ -683,7 +733,14 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             m.kernel.vsync_flag = a0
             m.kernel.vsync_csr = a1
         }
-        0x74 => if a1 != 0 { m.kernel.replaced.insert(if a0.to_i32() < 0 { 0 - a0 } else { a0 }, a1) }
+        0x74 => {
+            let which = if a0.to_i32() < 0 { 0 - a0 } else { a0 }
+            // The console's kernel has mistakes in its alarms, so the libraries that programs bring repair them: they put functions of
+            // their own at FC to FF, and one at 12C that the kernel calls when timer 3 interrupts. Ours have no such mistakes
+            // and no timer 3, so an alarm of theirs would never go off. Then ours stay.
+            let alarms = (which >= 0xfc && which <= 0xff) || which == 0x12c
+            if a1 != 0 && !alarms { m.kernel.replaced.insert(which, a1) }
+        }
         0x75 => m.out.push_str(m.mem.text(a0, 1000))
         0x6b => m.dmac.ch[SIF0].chcr &= 0xfffffeff
         0x76 => m.answer(FAILED)
@@ -698,7 +755,46 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         0x7c => m.answer(0)
         0x7e => m.answer(0)
         0x7f => m.answer(RAM_SIZE)
-        0x55 | 0x56 | 0x57 | 0x58 | 0x82 => m.answer(0)
+        0x0d | 0x0e => {
+            // For a missing entry of the translation (codes 2 and 3), and for the others.
+            if a0 < 16 { m.kernel.exceptions[a0.to_u64()] = a1 }
+            m.answer(0)
+        }
+        0x55 => {
+            // The first free entry: neither of its halves is valid. Libraries fill the free ones with addresses that nobody uses.
+            let i: u32 = 0
+            while i < 48 && ((m.cpu.tlb[(i * 4 + 2).to_u64()] | m.cpu.tlb[(i * 4 + 3).to_u64()]) & 2) != 0 { i += 1 }
+            if i == 48 { m.answer(FAILED) } else {
+                m.map_memory(i, [a0, a1, a2, a3])
+                m.answer(i.to_u64())
+            }
+        }
+        0x56 => if a0 > 47 { m.answer(FAILED) } else {
+            m.map_memory(a0, [a1, a2, a3, m.cpu.w(8)])
+            m.answer(a0.to_u64())
+        }
+        0x57 => if a0 > 47 { m.answer(FAILED) } else {
+            for (to, k) in [(a1, 0u64), (a2, 1u64), (a3, 2u64), (m.cpu.w(8), 3u64)] { if to != 0 { m.mem.set_word(to, m.cpu.tlb[a0.to_u64() * 4 + k]) } }
+            m.answer(a0.to_u64())
+        }
+        0x58 => {
+            let i = m.cpu.tlb_find(a0)
+            if i == 48 { m.answer(FAILED) } else {
+                for (to, k) in [(a1, 0u64), (a2, 2u64), (a3, 3u64)] { if to != 0 { m.mem.set_word(to, m.cpu.tlb[i.to_u64() * 4 + k]) } }
+                m.answer(i.to_u64())
+            }
+        }
+        0x6e | 0x6f => {
+            // The newer settings: where to, how many bytes, and from which one on.
+            let i: u32 = 0
+            while i < a1 && a2 < 256 && i < 256 - a2 {
+                let k = (a2 + i).to_u64()
+                if n == 0x6e { m.kernel.config2[k] = m.mem.byte(a0 + i) } else { m.mem.set_byte(a0 + i, m.kernel.config2[k]) }
+                i += 1
+            }
+            m.answer(0)
+        }
+        0x82 => m.answer(0)
         0x83 => m.answer(0)
         _ => {
             m.miss("ee.kernel.${hex(n)}")

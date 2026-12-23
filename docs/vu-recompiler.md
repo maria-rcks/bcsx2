@@ -25,6 +25,8 @@ Still interpreted: the elementary functions with a series (sine, arc tangent, po
 
 **Not proven by any program from a console:** that a branch sees the old value of a whole-number register calculated right before it. Both the interpreter and the translator do it that way, after Play!.
 
+**Known to be too fast:** when a second packet is kicked while the first is still held up behind another path, VU1 goes on, and a console would stop it. Both are drawn in the right order. `kick_held` in `src/vu/port.blood` was meant for this, but the graphics side takes every packet at once and keeps what can't leave yet in `m.gs.kicked`. No program at hand shows it.
+
 ## What was measured before
 
 The host's own results differ from the console's in the last bit, and no exception flag shows it. Counted in 5 seconds of ps2sdk's samples:
@@ -40,8 +42,4 @@ Commercial games weren't measured, and they are known to reach the limits.
 
 ## Next
 
-`docs/climb.md` has the numbers. What counts is the Apple M2. In the real programs above, graphics takes the most time and the units a third or less. In `logo`, the heaviest for them, the blocks themselves come first, then the interface that unpacks, then quotients.
-
-1. Hold whole-number registers across a block too.
-2. One test instead of two for a product and its sum, if the M2 gains from it.
-3. Go on in machine code when a turn's time is up and nothing else waits: most visits end only because of that.
+Nothing for speed: no game at hand is held up by the units. Ideas that weren't tried: whole-number registers held across a block, one test instead of two for a product and its sum, and going on in machine code when a turn's time is up and nothing else waits.

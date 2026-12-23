@@ -10,7 +10,8 @@
 | Something to happen later | `m.plan(.Gs, cycles)`. One time per kind of event, and `gs_due`, `vu_due` or `sif_due` is called then. For more than one, keep your own list and plan the first |
 | An interrupt of the EE | `m.raise(cause)`: 0 GS, 1 SBUS, 4 VIF0, 5 VIF1, 6 VU0, 7 VU1, 8 IPU |
 | Memory | `m.mem.ram`, `.pad`, `.iop`, `.vu` and `.vram` are addresses in the host. Read and write them with `peek32`, `poke32` and so on. **Mask every offset first:** nothing else keeps a program out of the host's memory |
-| Something that isn't there yet | `m.miss("gs.psm 1b")`. Names and register numbers only, never the program's data |
+| Something that isn't there yet | `m.miss("gs.psm 1b")`. Names of libraries, modules and devices and numbers only. **Never the program's data, its text or the names of its files:** players see this on a page (`src/wants.blood`, "What's Missing" in the menu, `--page FILE`, `--log`) and may pass it on. Kernel functions are `ee.kernel.HEX` and `iop.LIBRARY.NUMBER`, which the page turns into names |
+| A program that stops by a mistake | set `m.fault` to the reason in plain words, beside `m.stopped = true` |
 | A register that changes with time alone, such as a counter | Set `m.unsteady = true` when it is read. Loops that only wait are skipped to the next event, unless they read such a register. Everything else that a program can wait for has to change in an event |
 | Following a program | `if m.trace { m.note("...") }`, printed with `--trace` |
 
@@ -58,6 +59,7 @@ Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 |---|---|
 | `blood build -o BCSX2` | builds for this machine. For measuring, `blood build --lto full -o BCSX2`: without it, functions of other files and even single memory accesses aren't inlined. The window's picture takes three times as long then |
 | `tests/before-push.sh` | all of the next five, for x86-64 and arm64, in about four minutes |
+| `make -C tests/kernel` | builds our own programs for the kernel, with ps2dev. They print what is right and wrong by themselves, and `before-push.sh` runs them. No console has run them yet |
 | `tests/mac/check.sh` | reads `src/app/mac.m` with stand-ins for Apple's headers, a second. A merge once left two lines there twice, which only a Mac noticed. A new call of Apple's goes into `tests/mac/apple.h` too |
 | `tests/hardware.sh BCSX2 [PATTERN]` | runs ps2autotests and compares every line with what a real console printed. 76 of 78 programs match. The others are `cpu/ee_fpu/branchdelay` and `vu/lower/efu` |
 | `tests/compare.sh BCSX2 FILE.elf...` | translated code against the interpreter. All 72 programs tried agree. It can't see a mistake that both make, such as a wrong event, so run the hardware tests too |

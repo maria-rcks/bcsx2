@@ -82,7 +82,7 @@ With that thread, and with the narrower claims above, again on the M2 (3 workers
 
 Measured is VU1 under full load: the vertex loop of ps2sdk's `vu1` sample with its own data, started again as soon as it ends, with XGKICK taken out so that nothing is drawn. The best of 5 rounds of 0.4 s on an 8-core VM. The same program differs from itself by less than 1%. The console does 294.9 million cycles per second. Every change has to leave the random programs of `docs/vu-recompiler.md` and all console tests as they are.
 
-No opponent has been measured yet. On an Apple M2 the first machine code did 160 million (54%) and its interpreter 38. With all changes up to 456 below it did 387 million (131%), while the Mac had other work (load 4 to 5) and its interpreter did 34. Both were exact in 64,000 random programs. The M2 is what counts in the end, at 150%.
+No opponent has been measured yet. On an Apple M2 the first machine code did 160 million (54%) and its interpreter 38. With all changes up to 456 below it did 387 million (131%), while the Mac had other work (load 4 to 5) and its interpreter did 34. Both were exact in 64,000 random programs. The M2 is what counts in the end, at 150%. It is past that now, see below.
 
 | Change | Million cycles per second | Of the console |
 |---|---|---|
@@ -93,7 +93,20 @@ No opponent has been measured yet. On an Apple M2 the first machine code did 160
 | Work out lost carries two rows at a time, with the digits cut out of the second factor by masks. Cut for the adder with a mask on x86-64. Don't rebuild the pipelines' tables at the start and end of a program | 456 | 154% |
 | A short way to the lost carry when the first factor has no low bits, like 0 and 1.0, and CLIP with a table of weights | 588, and 491 for the state before measured in turns with it | 199% |
 
-On arm64 a sum takes 12 vector instructions instead of 22, the numbers it needs stay in registers, and the block of the loop has 722 instructions instead of 926. It hasn't been measured on an M2 yet.
+On arm64 a sum takes 12 vector instructions instead of 22, and the numbers it needs stay in registers. On an M2 that brought only 2 to 3%.
+
+**The load test was wrong about jumps.** It ran the same data again and again, and a processor learns by heart which way each jump goes then: about 1 wrong guess per run of 36 vertices on x86-64, and 41 with values that never repeat. Even 512 sets of data in turn were learned. So `load` measures both now, and only the values that never repeat count.
+
+On an Apple M2, screen locked, the middle of three turns:
+
+| Change | Values that never repeat | The same again and again | `logo`, vector units | `performance`, vector units |
+|---|---|---|---|---|
+| Before | 444 | 480 | 1.95 ms | 0.90 ms |
+| Look at eight digits of a quotient at once instead of going back one by one with a jump that nobody can foresee | 477 | 431 | 1.80 | 0.78 |
+| Give that its numbers in registers instead of through memory, keep Q in one, run its last steps side by side, and send the 1 in 30 unsure ones straight to the digits | 551 (187% of the console) | 419 | 1.78 | 0.77 |
+| Work out the lost carry in place when the first factor is 0 or a power of two. In `logo` 28% and in `performance` 45% of all products called the routine, 96 to 98% of them for that | 537 (182%) | 408 | 1.75 | 0.73 |
+
+The last one loses 2% in the load test and stays, because real programs decide. The dungeon takes the same time in all of them. Left out in the last state, each alone: the divider would give 730, the carry 695, checks, exact sums and flags together 990, and all of it 3,100. What is left would pay only in tests like this one, so the climb ends here.
 
 ## Real programs
 

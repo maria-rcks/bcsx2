@@ -251,7 +251,8 @@ fn Machine.random_instructions(mut m: Machine, seed: u64, count: u64, seconds: u
 }
 
 /// Takes VU1's program and data as `file` leaves them after a second, and runs the program over and
-/// over without sending its packets. Prints millions of cycles per second.
+/// over without sending its packets: with the same data each time, and with values by lot, which is what real
+/// programs are more like. Prints millions of cycles per second.
 @overflow(wrap)
 fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs { std.Unsafe, Host, Code, CacheLinux, CacheMac, std.sys.Stdio } {
     m.iop_boot()
@@ -268,15 +269,28 @@ fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs {
     let keep = m.mem.vram + 0x40c000
     for i in 0u64..2048u64 { if (peek32(code + i * 8) & 0x800007ff) == 0x800006fc { poke32(code + i * 8, 0x8000033c) } }
     let _ = Host.copy(keep, data, 0x4000)
-    for native in [true, false] {
+    // The numbers that get other digits for each run: all that aren't zero, a power of two or a count. They keep
+    // their size about. With the same data each time, or even with 512 sets in turn, a processor learns by heart
+    // which way each jump goes, and shows a speed that no real program has.
+    let vary: Vec<u64> = []
+    for i in 0u64..4096u64 {
+        let x = peek32(keep + i * 4)
+        let e = (x >> 23) & 255
+        if e >= 115 && e <= 140 && (x & 0x7fffff) != 0 { vary.push(i * 4) }
+    }
+    let d = Dice.of(1)
+    for (native, changes) in [(true, false), (true, true), (false, false)] {
         m.vu.native.on = native
         m.vu.native.changed[1] = true
         let best: u64 = 0
         for _round in 0..rounds {
             let from = m.vu.unit[1].time
-            let begun = std.perf.now_ns()
-            while std.perf.now_ns() - begun < 400000000 {
+            // Only the program's own time counts, not what new digits take.
+            let spent: u64 = 0
+            while spent < 400000000 {
                 let _ = Host.copy(data, keep, 0x4000)
+                if changes { for at in vary { poke32(data + at, peek32(keep + at) ^ (d.next() >> 41).to_u32()) } }
+                let begun = std.perf.now_ns()
                 m.cpu.cycles = m.vu.unit[1].time
                 m.vu.unit[1].top = top
                 m.vu_start(1, 0)
@@ -285,11 +299,12 @@ fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs {
                     m.vu_catch_up(1)
                     m.vu_translate_all()
                 }
+                spent += std.perf.now_ns() - begun
             }
-            let speed = (m.vu.unit[1].time - from) * 1000 / (std.perf.now_ns() - begun)
+            let speed = (m.vu.unit[1].time - from) * 1000 / spent
             if speed > best { best = speed }
         }
-        vu_say("VU1 under full load in ${if native { "machine code" } else { "the interpreter" }}: $best million cycles per second, ${best * 100000 / 294912}% of the console")
+        vu_say("VU1 under full load in ${if !native { "the interpreter" } else if !changes { "machine code" } else { "machine code with changing values" }}: $best million cycles per second, ${best * 100000 / 294912}% of the console")
     }
     true
 }
