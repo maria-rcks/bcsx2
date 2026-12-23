@@ -1,0 +1,427 @@
+/// The ways in which disc images are packed that the standard library doesn't have: LZMA without a
+/// header, Huffman codes and FLAC frames as CHD files use them.
+namespace bcsx2
+
+pub fn inflate_raw(d: [u8], most: u64) -> Option<Vec<u8>> {
+    // What stands behind the packed data is filling.
+    let out: Vec<u8> = []
+    try {
+        let _ = std.compress.deflate.inflate_prefix_into(d, std.compress.deflate.Options { max_out: most, ..std.compress.deflate.Options.default() }, 32768, mut out)?
+        .Some(move out)
+    } catch { _ => .None }
+}
+
+// ---- Bits, highest first
+
+pub struct Bits { at: u64 = 0, room: u64 = 0, held: u32 = 0 }
+
+/// The next `n` bits, at most 32, without taking them. Behind the end there are zeros.
+@overflow(wrap)
+fn Bits.look(mut b: Bits, d: [u8], n: u32) -> u32 {
+    if n == 0 { return 0 }
+    while b.held < n {
+        let next: u64 = if b.at < d.len() { d[b.at].to_u64() } else { 0 }
+        b.room = (b.room << 8) | next
+        b.at += 1
+        b.held += 8
+    }
+    ((b.room >> (b.held - n)) & ((1u64 << n) - 1)).to_u32()
+}
+@inline fn Bits.skip(mut b: Bits, n: u32) { b.held -= n }
+@overflow(wrap)
+fn Bits.take(mut b: Bits, d: [u8], n: u32) -> u32 {
+    let x = b.look(d, n)
+    b.held -= n
+    x
+}
+/// The place of the next whole byte.
+@overflow(wrap)
+fn Bits.byte_place(b: Bits) -> u64 { b.at - (b.held / 8).to_u64() }
+
+// ---- Huffman codes
+
+/// For every value of `long` bits: the length of the code that it begins with, and what that stands for.
+pub struct Codes { long: u32, table: Vec<u32> }
+
+/// Gives out codes for lengths: longer ones first, equal ones in order.
+@overflow(wrap)
+fn Codes.from(lengths: [u32], long: u32) -> Option<Codes> {
+    let count: [u32; 33] = [0; 33]
+    for l in lengths {
+        if l > long { return .None }
+        count[l.to_u64()] += 1
+    }
+    let start: u32 = 0
+    for l in 0u64..32u64 {
+        let k = 32 - l
+        let next = (start + count[k]) >> 1
+        count[k] = start
+        start = next
+    }
+    let table: Vec<u32> = Vec.filled(1u64 << long, 0u32)
+    for i in 0..lengths.len() {
+        let l = lengths[i]
+        if l == 0 { continue }
+        let code = count[l.to_u64()]
+        count[l.to_u64()] = code + 1
+        let first = (code << (long - l)).to_u64()
+        for k in 0..1u64 << (long - l) { if first + k < table.len() { table[first + k] = (i.to_u32() << 8) | l } }
+    }
+    .Some(Codes { long, table: move table })
+}
+@inline fn Codes.next(c: Codes, mut b: Bits, d: [u8]) -> u32 {
+    let x = c.table[b.look(d, c.long).to_u64()]
+    b.skip(x & 0xff)
+    x >> 8
+}
+
+/// Lengths of codes in 4 bits each, where a 1 announces repeats.
+fn lengths_in_runs(mut b: Bits, d: [u8], many: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while out.len() < many {
+        let l = b.take(d, 4)
+        if l != 1 {
+            out.push(l)
+            continue
+        }
+        l = b.take(d, 4)
+        if l == 1 {
+            out.push(1)
+            continue
+        }
+        for _i in 0u32..b.take(d, 4) + 3 { if out.len() < many { out.push(l) } }
+    }
+    out
+}
+
+/// Bytes with codes of up to 16 bits, whose lengths are packed with codes of their own.
+@overflow(wrap)
+fn unpack_huffman(d: [u8], size: u64) -> Option<Vec<u8>> {
+    let b = Bits {}
+    let small: Vec<u32> = [b.take(d, 3)]
+    let start = b.take(d, 3) + 1
+    let last: u32 = 0
+    for i in 1u32..24u32 {
+        if i < start || last == 7 { small.push(0) } else {
+            last = b.take(d, 3)
+            small.push(if last == 7 { 0 } else { last })
+        }
+    }
+    let .Some(first) = Codes.from(small, 6) else { return .None }
+    let lengths: Vec<u32> = []
+    let was: u32 = 0
+    while lengths.len() < 256 {
+        let x = first.next(mut b, d)
+        if x != 0 {
+            was = x - 1
+            lengths.push(was)
+            continue
+        }
+        let n = b.take(d, 3) + 2
+        if n == 9 { n += b.take(d, 8) }
+        for _i in 0u32..n { if lengths.len() < 256 { lengths.push(was) } }
+    }
+    let .Some(codes) = Codes.from(lengths, 16) else { return .None }
+    let out: Vec<u8> = []
+    for _i in 0..size { out.push(codes.next(mut b, d).to_u8()) }
+    .Some(move out)
+}
+
+// ---- LZMA with 3 bits of context, 0 of place and 2 of position
+
+struct Coder { at: u64, range: u32 = 0xffffffff, code: u32 = 0 }
+
+@inline @overflow(wrap)
+fn Coder.bit(mut c: Coder, d: [u8], mut chances: Vec<u16>, i: u64) -> u32 {
+    if c.range < 0x1000000 {
+        c.range = c.range << 8
+        c.code = (c.code << 8) | (if c.at < d.len() { d[c.at].to_u32() } else { 0 })
+        c.at += 1
+    }
+    let p = chances[i].to_u32()
+    let edge = (c.range >> 11) * p
+    if c.code < edge {
+        c.range = edge
+        chances[i] = (p + ((2048 - p) >> 5)).to_u16()
+        return 0
+    }
+    c.range -= edge
+    c.code -= edge
+    chances[i] = (p - (p >> 5)).to_u16()
+    1
+}
+@overflow(wrap)
+fn Coder.even(mut c: Coder, d: [u8], n: u32) -> u32 {
+    let x: u32 = 0
+    for _i in 0u32..n {
+        if c.range < 0x1000000 {
+            c.range = c.range << 8
+            c.code = (c.code << 8) | (if c.at < d.len() { d[c.at].to_u32() } else { 0 })
+            c.at += 1
+        }
+        c.range = c.range >> 1
+        let one = c.code >= c.range
+        if one { c.code -= c.range }
+        x = (x << 1) | (if one { 1 } else { 0 })
+    }
+    x
+}
+/// `n` bits whose chances form a tree from `at` on, highest first.
+@overflow(wrap)
+fn Coder.tree(mut c: Coder, d: [u8], mut chances: Vec<u16>, at: u64, n: u32) -> u32 {
+    let x: u32 = 1
+    for _i in 0u32..n { x = (x << 1) | c.bit(d, mut chances, at + x.to_u64()) }
+    x - (1u32 << n)
+}
+@overflow(wrap)
+fn Coder.tree_back(mut c: Coder, d: [u8], mut chances: Vec<u16>, at: u64, n: u32) -> u32 {
+    let k: u32 = 1
+    let x: u32 = 0
+    for i in 0u32..n {
+        let b = c.bit(d, mut chances, at + k.to_u64())
+        k = (k << 1) | b
+        x |= b << i
+    }
+    x
+}
+/// Places of the chances: which kind comes next, lengths, distances, letters.
+const P_MATCH: u64 = 0
+const P_REP: u64 = 192
+const P_REP0: u64 = 204
+const P_REP1: u64 = 216
+const P_REP2: u64 = 228
+const P_LONG: u64 = 240
+const P_SLOT: u64 = 432
+const P_FAR: u64 = 688
+const P_LOW: u64 = 816
+const P_LENGTH: u64 = 832
+const P_LENGTH2: u64 = 1346
+const P_LETTER: u64 = 1860
+
+@overflow(wrap)
+fn Coder.length(mut c: Coder, d: [u8], mut chances: Vec<u16>, at: u64, place: u64) -> u32 {
+    if c.bit(d, mut chances, at) == 0 { return 2 + c.tree(d, mut chances, at + 2 + place * 8, 3) }
+    if c.bit(d, mut chances, at + 1) == 0 { return 10 + c.tree(d, mut chances, at + 130 + place * 8, 3) }
+    18 + c.tree(d, mut chances, at + 258, 8)
+}
+
+@overflow(wrap)
+fn unpack_lzma(d: [u8], size: u64) -> Option<Vec<u8>> {
+    if d.len() < 5 { return .None }
+    let c = Coder { at: 5 }
+    for i in 1u64..5u64 { c.code = (c.code << 8) | d[i].to_u32() }
+    let p: Vec<u16> = Vec.filled(P_LETTER + 0x300 * 8, 1024u16)
+    let out = Vec.with_capacity<u8>(size)
+    let state: u64 = 0
+    let rep: [u32; 4] = [0; 4]
+    while out.len() < size {
+        let place = out.len() & 3
+        if c.bit(d, mut p, P_MATCH + state * 16 + place) == 0 {
+            let before: u64 = if out.len() > 0 { out[out.len() - 1].to_u64() } else { 0 }
+            let base = P_LETTER + 0x300 * (before >> 5)
+            let x: u32 = 1
+            if state >= 7 {
+                if rep[0].to_u64() >= out.len() { return .None }
+                let same = out[out.len() - 1 - rep[0].to_u64()].to_u32()
+                loop (going: bool = true) {
+                    if !going { break }
+                    let want = (same >> 7) & 1
+                    same = same << 1
+                    let b = c.bit(d, mut p, base + ((1 + want) << 8).to_u64() + x.to_u64())
+                    x = (x << 1) | b
+                    continue(want == b && x < 0x100)
+                }
+            }
+            while x < 0x100 { x = (x << 1) | c.bit(d, mut p, base + x.to_u64()) }
+            out.push(x.to_u8())
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            continue
+        }
+        let long: u32 = 0
+        if c.bit(d, mut p, P_REP + state) == 0 {
+            rep = [rep[0], rep[0], rep[1], rep[2]]
+            long = c.length(d, mut p, P_LENGTH, place)
+            state = if state < 7 { 7 } else { 10 }
+            let group: u64 = if long > 5 { 3 } else { (long - 2).to_u64() }
+            let slot = c.tree(d, mut p, P_SLOT + group * 64, 6)
+            if slot < 4 { rep[0] = slot } else {
+                let n = (slot >> 1) - 1
+                let far = (2 | (slot & 1)) << n
+                if slot < 14 { far += c.tree_back(d, mut p, P_FAR + far.to_u64() - slot.to_u64(), n) } else {
+                    far += c.even(d, n - 4) << 4
+                    far += c.tree_back(d, mut p, P_LOW, 4)
+                }
+                rep[0] = far
+            }
+            if rep[0] == 0xffffffff { break }
+        } else {
+            let short = false
+            if c.bit(d, mut p, P_REP0 + state) == 0 {
+                if c.bit(d, mut p, P_LONG + state * 16 + place) == 0 { short = true }
+            } else {
+                let far = rep[1]
+                if c.bit(d, mut p, P_REP1 + state) != 0 {
+                    far = rep[2]
+                    if c.bit(d, mut p, P_REP2 + state) != 0 {
+                        far = rep[3]
+                        rep[3] = rep[2]
+                    }
+                    rep[2] = rep[1]
+                }
+                rep[1] = rep[0]
+                rep[0] = far
+            }
+            if short {
+                long = 1
+                state = if state < 7 { 9 } else { 11 }
+            } else {
+                long = c.length(d, mut p, P_LENGTH2, place)
+                state = if state < 7 { 8 } else { 11 }
+            }
+        }
+        if rep[0].to_u64() >= out.len() { return .None }
+        for _i in 0u32..long {
+            if out.len() >= size { break }
+            out.push(out[out.len() - 1 - rep[0].to_u64()])
+        }
+    }
+    if out.len() == size { .Some(move out) } else { .None }
+}
+
+// ---- FLAC: frames of stereo sound with 16 bits, without the file's head
+
+/// Differences that were packed with few bits: how many, by parts of the block.
+@overflow(wrap)
+fn flac_rest(mut b: Bits, d: [u8], mut s: Vec<i32>, order: u64) -> bool {
+    let wide = b.take(d, 2)
+    if wide > 1 { return false }
+    let parts = b.take(d, 4)
+    let each = s.len() >> parts
+    if each < order { return false }
+    let at = order
+    for k in 0u64..1u64 << parts {
+        let bits = b.take(d, 4 + wide)
+        let end = (k + 1) * each
+        if bits == (if wide == 1 { 31 } else { 15 }) {
+            let n = b.take(d, 5)
+            while at < end {
+                s[at] = signed_bits(mut b, d, n)
+                at += 1
+            }
+            continue
+        }
+        while at < end {
+            let high: u32 = 0
+            while b.take(d, 1) == 0 {
+                high += 1
+                if high > 0x100000 { return false }
+            }
+            let x = (high << bits) | b.take(d, bits)
+            s[at] = ((x >> 1) ^ (0 - (x & 1))).to_i32()
+            at += 1
+        }
+    }
+    true
+}
+@overflow(wrap)
+fn signed_bits(mut b: Bits, d: [u8], n: u32) -> i32 {
+    if n == 0 { return 0 }
+    let x = b.take(d, n)
+    ((x << (32 - n)).to_i32()) >> (32 - n).to_i32()
+}
+
+const FLAC_FIXED: [[i32; 4]; 5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, -1, 0, 0], [3, -3, 1, 0], [4, -6, 4, -1]]
+
+@overflow(wrap)
+fn flac_channel(mut b: Bits, d: [u8], size: u64, bits: u32) -> Option<Vec<i32>> {
+    if b.take(d, 1) != 0 { return .None }
+    let kind = b.take(d, 6)
+    let lost: u32 = 0
+    if b.take(d, 1) != 0 {
+        lost = 1
+        while b.take(d, 1) == 0 && lost < 32 { lost += 1 }
+    }
+    if lost >= bits { return .None }
+    let n = bits - lost
+    let s: Vec<i32> = Vec.filled(size, 0i32)
+    if kind == 0 {
+        let x = signed_bits(mut b, d, n)
+        for i in 0..size { s[i] = x }
+    } else if kind == 1 { for i in 0..size { s[i] = signed_bits(mut b, d, n) } } else if kind >= 8 && kind <= 12 {
+        let order = (kind - 8).to_u64()
+        if order > size { return .None }
+        for i in 0..order { s[i] = signed_bits(mut b, d, n) }
+        if !flac_rest(mut b, d, mut s, order) { return .None }
+        for i in order..size { for k in 0..order { s[i] = s[i] + FLAC_FIXED[order][k] * s[i - 1 - k] } }
+    } else if kind >= 32 {
+        let order = (kind - 31).to_u64()
+        if order > size { return .None }
+        for i in 0..order { s[i] = signed_bits(mut b, d, n) }
+        let fine = b.take(d, 4) + 1
+        let shift = b.take(d, 5)
+        let w: [i32; 32] = [0; 32]
+        for k in 0..order { w[k] = signed_bits(mut b, d, fine) }
+        if !flac_rest(mut b, d, mut s, order) { return .None }
+        for i in order..size {
+            let sum: i64 = 0
+            for k in 0..order { sum += w[k].to_i64() * s[i - 1 - k].to_i64() }
+            s[i] = s[i] + (sum >> shift.to_i64()).to_i32()
+        }
+    } else { return .None }
+    if lost > 0 { for i in 0..size { s[i] = s[i] << lost.to_i32() } }
+    .Some(move s)
+}
+
+/// Unpacks `size` bytes: samples for left and right, highest byte first if `big`. Also where the frames end.
+@overflow(wrap)
+fn unpack_flac(d: [u8], size: u64, big: bool) -> Option<(Vec<u8>, u64)> {
+    let out: Vec<u8> = []
+    let b = Bits {}
+    while out.len() < size {
+        if b.take(d, 14) != 0x3ffe { return .None }
+        let _ = b.take(d, 2)
+        let how_many = b.take(d, 4)
+        let rate = b.take(d, 4)
+        let mode = b.take(d, 4)
+        let _ = b.take(d, 4)
+        // The frame's number, in as many bytes as its first one says.
+        let first = b.take(d, 8)
+        let mask: u32 = 0x40
+        if (first & 0x80) != 0 {
+            while (first & mask) != 0 && mask != 0 {
+                let _ = b.take(d, 8)
+                mask = mask >> 1
+            }
+        }
+        let n: u64 = match how_many {
+            1 => 192, 2 => 576, 3 => 1152, 4 => 2304, 5 => 4608, 6 => b.take(d, 8).to_u64() + 1, 7 => b.take(d, 16).to_u64() + 1
+            0 => return .None
+            _ => 256u64 << (how_many - 8)
+        }
+        if rate == 12 { let _ = b.take(d, 8) }
+        if rate == 13 || rate == 14 { let _ = b.take(d, 16) }
+        let _ = b.take(d, 8)
+        if mode > 10 || (mode != 1 && mode < 8) { return .None }
+        let .Some(l) = flac_channel(mut b, d, n, if mode == 9 { 17 } else { 16 }) else { return .None }
+        let .Some(r) = flac_channel(mut b, d, n, if mode == 8 || mode == 10 { 17 } else { 16 }) else { return .None }
+        // Back to a whole byte, and over the check at the end.
+        b.held -= b.held & 7
+        let _ = b.take(d, 16)
+        for i in 0..n {
+            if out.len() >= size { break }
+            let x = l[i]
+            let y = r[i]
+            let (left, right) = match mode {
+                8 => (x, x - y)
+                9 => (x + y, y)
+                10 => {
+                    let whole = (x << 1) | (y & 1)
+                    ((whole + y) >> 1, (whole - y) >> 1)
+                }
+                _ => (x, y)
+            }
+            for v in [left.to_u16(), right.to_u16()] { if big { out.push_u16_be(v) } else { out.push_u16_le(v) } }
+        }
+    }
+    .Some((move out, b.byte_place()))
+}

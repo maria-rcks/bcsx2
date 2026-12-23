@@ -28,7 +28,7 @@ pub struct Drive {
     /// A sector that waits for the DMA channel.
     waits: bool = false
     /// Seconds from the start of 2000 to the time when the console was switched on.
-    pub clock: u64 = 157766400
+    pub clock: u64 = 157852800
 }
 pub fn Drive.new() -> Drive { Drive { image: [], n_param: [], s_param: [], s_result: [] } }
 fn Drive.stop_reading(mut d: Drive) {

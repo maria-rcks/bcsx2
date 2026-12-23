@@ -18,7 +18,7 @@ const LIBRARY_VERSIONS: [u32; 30] = [
 ]
 const LIBRARY_SIZES: [u32; 30] = [
     16, 16, 28, 10, 34, 20, 40, 26, 46, 18
-    50, 16, 14, 14, 16, 14, 10, 21, 32, 15
+    50, 16, 14, 14, 16, 14, 10, 24, 32, 15
     36, 34, 120, 22, 64, 28, 4, 8, 32, 6,
 ]
 /// Libraries that are only there after a program has loaded their module from the ROM.
@@ -39,7 +39,7 @@ const CALL_THREAD_END: u32 = 2
 @derive(Copy, Eq) pub enum After {
     /// Its answer is the answer.
     Answer
-    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded, CardDone
+    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded
 }
 /// One function of a module that we called, or a pause of ours, and where the thread goes on.
 @derive(Copy) pub struct Frame { pub after: After, pub ra: u32 = 0, pub sp: u32 = 0, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0 }
@@ -271,7 +271,6 @@ fn Machine.frame_end(mut m: Machine) needs { std.Unsafe, Host } {
         .FileDone => m.file_done(f, x)
         .Loaded => m.module_loaded(f)
         .ElfLoaded => m.elf_loaded(f)
-        .CardDone => m.card_done(f)
     }
 }
 

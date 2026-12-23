@@ -161,7 +161,7 @@ fn Machine.lib_cdvdman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             if a1 != 0 && n == 22 { m.iop_set_word(a1, 0) }
             m.iop_ret(1)
         }
-        24 => {
+        24 | 51 => {
             m.iop_put(a0, m.disc_clock())
             m.iop_ret(1)
         }

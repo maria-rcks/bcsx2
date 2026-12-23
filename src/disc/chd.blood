@@ -1,0 +1,207 @@
+/// CHD images, version 5: blocks that are packed one by one, each in the way that made it smallest.
+namespace bcsx2
+
+pub struct Chd {
+    at: u64
+    size: u64
+    /// Bytes of a block and of a sector in it: 2048 for a DVD, 2448 for a CD with everything around the data.
+    block: u64
+    pub unit: u64
+    whole: u64
+    ways: [u32; 4]
+    /// For each block: how it is packed, how long it is, and where it lies.
+    map: Vec<(u32, u32, u64)>
+    /// Where the 2048 bytes of data begin in a sector.
+    skip: u64 = 0
+    held: u64 = 0xffffffffffffffff
+    data: Vec<u8>
+}
+
+fn be32(at: u64) -> u32 needs { std.Unsafe } { (peek8(at).to_u32() << 24) | (peek8(at + 1).to_u32() << 16) | (peek8(at + 2).to_u32() << 8) | peek8(at + 3).to_u32() }
+fn be64(at: u64) -> u64 needs { std.Unsafe } { (be32(at).to_u64() << 32) | be32(at + 4).to_u64() }
+
+/// Bytes of the file, as many as there are.
+fn file_part(at: u64, size: u64, from: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let end = if from > size || n > size - from { size } else { from + n }
+    let i = from
+    while i + 8 <= end {
+        out.push_u64_le(peek64(at + i))
+        i += 8
+    }
+    while i < end {
+        out.push(peek8(at + i))
+        i += 1
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn Chd.open(at: u64, size: u64) -> Option<Chd> needs { std.Unsafe } {
+    if size < 124 || be32(at + 12) != 5 { return .None }
+    let c = Chd {
+        at, size, block: be32(at + 56).to_u64(), unit: be32(at + 60).to_u64(), whole: be64(at + 32)
+        ways: [be32(at + 16), be32(at + 20), be32(at + 24), be32(at + 28)], map: [], data: [],
+    }
+    if c.block == 0 || c.block > 0x1000000 || (c.unit != 2048 && c.unit != 2448) || c.block % c.unit != 0 { return .None }
+    // A file that is only the difference to another one can't be read alone.
+    for i in 0u64..20u64 { if peek8(at + 104 + i) != 0 { return .None } }
+    let blocks = (c.whole + c.block - 1) / c.block
+    if blocks > 0x4000000 || !c.read_map(be64(at + 40), blocks) { return .None }
+    if c.unit == 2448 { c.skip = c.data_place(be64(at + 48)) }
+    .Some(move c)
+}
+pub fn Chd.sectors(c: Chd) -> u32 { (c.whole / c.unit).to_u32() }
+
+/// How the first track is stored: its description says it in words.
+@overflow(wrap)
+fn Chd.data_place(c: Chd, first: u64) -> u64 needs { std.Unsafe } {
+    let at = first
+    for _i in 0u32..200u32 {
+        if at == 0 || at + 16 > c.size { return 0 }
+        let tag = be32(c.at + at)
+        let size = (be32(c.at + at + 4) & 0xffffff).to_u64()
+        if tag == 0x43485432 || tag == 0x43485452 {
+            let text = std.text.from_utf8_lossy(file_part(c.at, c.size, at + 16, size))
+            return if text.contains("TYPE:MODE1_RAW") { 16 } else if text.contains("TYPE:MODE2_RAW") { 24 } else if text.contains("TYPE:MODE2 ") { 8 } else { 0 }
+        }
+        at = be64(c.at + at + 8)
+    }
+    0
+}
+
+@overflow(wrap)
+fn Chd.read_map(mut c: Chd, at: u64, blocks: u64) -> bool needs { std.Unsafe } {
+    if at + 16 > c.size { return false }
+    if c.ways[0] == 0 {
+        if at + blocks * 4 > c.size { return false }
+        for i in 0..blocks { c.map.push((4u32, c.block.to_u32(), be32(c.at + at + i * 4).to_u64() * c.block)) }
+        return true
+    }
+    let d = file_part(c.at, c.size, at + 16, be32(c.at + at).to_u64())
+    let place = (be32(c.at + at + 4).to_u64() << 16) | (be32(c.at + at + 8) >> 16).to_u64()
+    let long = peek8(c.at + at + 12).to_u32()
+    let own = peek8(c.at + at + 13).to_u32()
+    if long > 32 || own > 32 { return false }
+    let b = Bits {}
+    let .Some(codes) = Codes.from(lengths_in_runs(mut b, d, 16), 8) else { return false }
+    let kinds: Vec<u32> = []
+    let last: u32 = 0
+    while kinds.len() < blocks {
+        let k = codes.next(mut b, d)
+        let n: u32 = 1
+        if k == 7 { n = 3 + codes.next(mut b, d) } else if k == 8 {
+            n = 19 + (codes.next(mut b, d) << 4)
+            n += codes.next(mut b, d)
+        } else { last = k }
+        for _i in 0u32..n { if kinds.len() < blocks { kinds.push(last) } }
+    }
+    let same: u64 = 0
+    for k in kinds {
+        match k {
+            0 | 1 | 2 | 3 | 4 => {
+                let n = if k == 4 { c.block.to_u32() } else { b.take(d, long) }
+                let _ = b.take(d, 16)
+                c.map.push((k, n, place))
+                place += n.to_u64()
+            }
+            5 => {
+                same = b.take(d, own).to_u64()
+                c.map.push((5, 0, same))
+            }
+            9 | 10 => {
+                if k == 10 { same += 1 }
+                c.map.push((5, 0, same))
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Unpacks block `i` into `data`, unless it is there already.
+@overflow(wrap)
+fn Chd.hold(mut c: Chd, i: u64) -> bool needs { std.Unsafe } {
+    if c.held == i { return true }
+    if i >= c.map.len() { return false }
+    let (kind, n, place) = c.map[i]
+    let from = place
+    if kind == 5 {
+        // The same as an earlier block.
+        if place >= i { return false }
+        let (k, m, p) = c.map[place]
+        kind = k
+        n = m
+        from = p
+        if kind == 5 { return false }
+    }
+    c.held = 0xffffffffffffffff
+    if kind == 4 {
+        if from == 0 { c.data = Vec.filled(c.block, 0u8) } else { c.data = file_part(c.at, c.size, from, c.block) }
+    } else {
+        let d = file_part(c.at, c.size, from, n.to_u64())
+        let .Some(out) = chd_unpack(c.ways[kind.to_u64()], d, c.block) else { return false }
+        c.data = move out
+    }
+    if c.data.len() < c.block { return false }
+    c.held = i
+    true
+}
+
+fn unzstd(d: [u8], size: u64) -> Option<Vec<u8>> { (try std.compress.zstd.decompress(d, size)).ok() }
+
+@overflow(wrap)
+fn chd_unpack(way: u32, d: [u8], size: u64) -> Option<Vec<u8>> {
+    match way {
+        0x7a6c6962 => inflate_raw(d, size)
+        0x6c7a6d61 => unpack_lzma(d, size)
+        0x68756666 => unpack_huffman(d, size)
+        0x7a737464 => unzstd(d, size)
+        0x666c6163 => {
+            // The first byte says which byte of a sample comes first.
+            if d.len() < 1 { return .None }
+            let .Some((out, _)) = unpack_flac(d[1..], size, d[0] == 'B') else { return .None }
+            .Some(move out)
+        }
+        // On CDs the 2352 bytes of all sectors come first and what belongs to their edges after them. We only need the first.
+        0x63647a6c | 0x63646c7a | 0x63647a73 | 0x6364666c => {
+            let sectors = size / 2448
+            let main = sectors * 2352
+            let data: Vec<u8> = []
+            if way == 0x6364666c {
+                let .Some((out, _)) = unpack_flac(d, main, true) else { return .None }
+                data = move out
+            } else {
+                let marks = (sectors + 7) / 8
+                let wide: u64 = if size < 65536 { 2 } else { 3 }
+                if d.len() < marks + wide { return .None }
+                let n: u64 = 0
+                for i in 0..wide { n = (n << 8) | d[marks + i].to_u64() }
+                let from = marks + wide
+                if from + n > d.len() { return .None }
+                let part = d[from..from + n]
+                let out = match way { 0x63647a6c => inflate_raw(part, main), 0x63646c7a => unpack_lzma(part, main), _ => unzstd(part, main) }
+                let .Some(out) = out else { return .None }
+                data = move out
+            }
+            if data.len() < main { return .None }
+            let whole: Vec<u8> = []
+            for s in 0..sectors {
+                whole.push_bytes(data[s * 2352..s * 2352 + 2352])
+                for _i in 0u32..96u32 { whole.push(0) }
+            }
+            .Some(move whole)
+        }
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+pub fn Chd.sector(mut c: Chd, lsn: u32, mut to: Vec<u8>) -> bool needs { std.Unsafe } {
+    let at = lsn.to_u64() * c.unit
+    if at >= c.whole || !c.hold(at / c.block) { return false }
+    let from = at % c.block + c.skip
+    if from + 2048 > c.data.len() || to.len() < 2048 { return false }
+    for i in 0u64..2048u64 { to[i] = c.data[from + i] }
+    true
+}
