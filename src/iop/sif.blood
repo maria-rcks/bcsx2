@@ -235,7 +235,7 @@ fn Machine.sif_message(mut m: Machine, w: [u32; 16], to: u32, move data: Vec<u8>
 @overflow(wrap)
 fn Machine.sif_command_arrived(mut m: Machine) needs { std.Unsafe, Host } {
     if !m.sif.full { return }
-    let own = m.iop.k.lines[0x2b]
+    let own = m.line_handler(0x2b)
     if own.entry != 0 {
         // A module handles all messages itself, and opens the channel again.
         m.iop.k.calls.push_back(IrqCall { entry: own.entry, a0: own.arg })

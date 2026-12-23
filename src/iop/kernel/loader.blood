@@ -227,6 +227,15 @@ fn Machine.module_started(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe }
 fn Machine.module_drop(mut m: Machine, id: u32) needs { std.Unsafe } {
     let .Some(i) = m.iop.k.module_live(id) else { return }
     let block = m.iop.k.modules[i].at
+    // Some modules register a library and leave all the same. Its table goes with them.
+    let end = block + 0x30 + m.iop.k.modules[i].size
+    let table = m.iop_word(LOADCORE_DATA)
+    for _i in 0u32..500u32 {
+        if table == 0 { break }
+        let next = m.iop_word(table)
+        if table >= block && table < end { let _ = m.library_drop(table) }
+        table = next
+    }
     m.unlink(block, block + 0x30 + m.iop.k.modules[i].size)
     let before = LOADCORE_DATA + 16
     for _i in 0u32..500u32 {

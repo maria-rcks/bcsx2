@@ -4,7 +4,7 @@ namespace bcsx2
 const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--within MS]
                  [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]...
-                 [--png FILE] [--tape FILE] [--wav FILE] [FILE.elf | FILE.irx]
+                 [--png FILE] [--tape FILE] [--wav FILE] [--memory FILE] [FILE.elf | FILE.irx]
            bcsx2 play [--png DIR] [--field N] [--sums] [--simple] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
       --disc IMAGE the disc to start or to have in the drive
@@ -12,6 +12,7 @@ const HELP: str = """
       --card FILE  a memory card, made if it isn't there
       --press N:B  from picture N on, hold the buttons with the bits B
       --wav FILE   write the sound
+      --memory FILE  write the main memory as it is at the end
       --png FILE   write the last picture
       --tape FILE  record everything that the graphics chip gets, for `play`
     """
@@ -32,6 +33,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let disc = ""
     let list = false
     let wav = ""
+    let memory = ""
     let cards: Vec<str> = []
     let presses: Vec<(u64, u64)> = []
     let i: u64 = 0
@@ -50,6 +52,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             i += 1
         } else if args[i] == "--disc" && i + 1 < args.len() {
             disc = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--memory" && i + 1 < args.len() {
+            memory = args[i + 1].clone()
             i += 1
         } else if args[i] == "--wav" && i + 1 < args.len() {
             wav = args[i + 1].clone()
@@ -173,6 +178,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if p.w == 0 { std.sys.Stdio.eprintln("bcsx2: the program shows no picture") } else { save(png, p.png()) }
         }
         if !tape.is_empty() { save(tape, m.gs.tape.data) }
+        if !memory.is_empty() { let _ = std.sys.Fs.write(memory, file_part(m.mem.ram, RAM_SIZE, 0, RAM_SIZE)) ?? () }
         if !wav.is_empty() {
             m.spu_catch_up()
             let _ = std.sys.Fs.write(wav, wave_file(m.iop.spu.out)) ?? ()

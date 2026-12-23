@@ -1,0 +1,41 @@
+/// The USB chip (OHCI) with two ports and nothing in them: enough for a driver to start and to find
+/// out that it is alone.
+namespace bcsx2
+
+pub struct Usb {
+    control: u32 = 0xc0
+    command: u32 = 0
+    status: u32 = 0
+    allowed: u32 = 0
+    /// The other registers, as they were written.
+    regs: [u32; 64] = [0; 64]
+}
+
+@overflow(wrap)
+fn Machine.usb_read(mut m: Machine, r: u32) -> u32 {
+    match r {
+        0x00 => 0x10
+        0x04 => m.iop.usb.control
+        0x08 => m.iop.usb.command
+        0x0c => m.iop.usb.status
+        0x10 | 0x14 => m.iop.usb.allowed
+        // A frame is a millisecond of 12000 bits.
+        0x38 => (12000 - m.iop.now % 36864 * 12000 / 36864).to_u32()
+        0x3c => (m.iop.now / 36864).to_u32() & 0xffff
+        0x48 => 0x02000202
+        _ => m.iop.usb.regs[((r >> 2) & 63).to_u64()]
+    }
+}
+fn Machine.usb_write(mut m: Machine, r: u32, x: u32) {
+    match r {
+        0x04 => m.iop.usb.control = x
+        // Bit 0 starts the chip again, which is over at once.
+        0x08 => if (x & 1) != 0 { m.iop.usb = Usb {} } else { m.iop.usb.command |= x }
+        0x0c => m.iop.usb.status &= ~x
+        0x10 => m.iop.usb.allowed |= x
+        0x14 => m.iop.usb.allowed &= ~x
+        // Power for the ports is all that can change while nothing is in them.
+        0x54 | 0x58 => if (x & 0x100) != 0 { m.iop.usb.regs[(r >> 2).to_u64()] = 0x100 } else if (x & 0x200) != 0 { m.iop.usb.regs[(r >> 2).to_u64()] = 0 }
+        _ => m.iop.usb.regs[((r >> 2) & 63).to_u64()] = x
+    }
+}
