@@ -407,6 +407,54 @@ fn Machine.lib_thbase(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         41 => m.iop_ret(m.iop.k.system_flag)
         42 => m.iop_ret(m.iop.k.threads[now].priority)
         43 => m.iop_ret(m.iop.now.to_u32())
+        // The kernel as a whole: whether threads run, how wide its clock is, and some counts that we don't keep.
+        44 => {
+            let size = m.iop.cpu.arg(1)
+            if size < 64 { return m.iop_ret(err(1)) }
+            for k in 0u32..size / 4 { m.iop_set_word(a0 + k * 4, 0) }
+            m.iop_set_word(a0, if m.iop.k.in_irq { 4 } else if !m.iop.cpu.open { 3 } else { 0 })
+            m.iop_set_word(a0 + 4, 32)
+            m.iop_ret(0)
+        }
+        45 => {
+            if i == 0 { return m.iop_ret(err(407)) }
+            let size = m.iop.cpu.arg(2)
+            if size < 44 { return m.iop_ret(err(432)) }
+            for k in 0u32..size / 4 { m.iop_set_word(a1 + k * 4, 0) }
+            m.iop_set_word(a1, m.iop.k.threads[i].status)
+            m.iop_set_word(a1 + 4, m.iop.k.threads[i].priority)
+            if (m.iop.k.threads[i].status & T_WAIT) != 0 {
+                m.iop_set_word(a1 + 8, m.iop.k.threads[i].waits_on)
+                m.iop_set_word(a1 + 12, m.iop.k.threads[i].wait_id)
+            }
+            m.iop_set_word(a1 + 16, m.iop.k.threads[i].wakeups)
+            m.iop_ret(0)
+        }
+        // The numbers of everything of one kind, as many as there is room for, and how many there are.
+        47 => {
+            let all: Vec<u32> = []
+            match a0 {
+                1 | 7 | 8 | 9 => for t in m.iop.k.threads {
+                    if t.id == 0 { continue }
+                    let waits = (t.status & T_WAIT) != 0
+                    if a0 == 1 || (a0 == 7 && waits && t.waits_on == 1) || (a0 == 8 && waits && t.waits_on == 2) || (a0 == 9 && t.status == T_DORMANT) { all.push(t.id) }
+                }
+                2 => for x in m.iop.k.semas { all.push(x.id) }
+                3 => for x in m.iop.k.flags { all.push(x.id) }
+                4 => for x in m.iop.k.boxes { all.push(x.id) }
+                5 | 6 => return m.iop_unknown(10, n)
+                _ => return m.iop_ret(err(431))
+            }
+            let room = m.iop.cpu.arg(2)
+            let wrote: u32 = 0
+            for x in all {
+                if wrote >= room { break }
+                m.iop_set_word(a1 + wrote * 4, x)
+                wrote += 1
+            }
+            if m.iop.cpu.arg(3) != 0 { m.iop_set_word(m.iop.cpu.arg(3), all.len().to_u32()) }
+            m.iop_ret(wrote)
+        }
         _ => m.iop_unknown(10, n)
     }
 }

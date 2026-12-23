@@ -108,6 +108,8 @@ pub struct IopKernel {
     areas: Vec<LoadArea>
     /// What the encrypted modules would need: three functions for opening them, and one that looks at a path.
     boot_calls: [u32; 4] = [0; 4]
+    traps: Vec<Trap>
+    last_traps: Vec<u32>
     tables: [u32; 30] = [0; 30]
     devices: Vec<Device>
     files: Vec<OpenFile>
@@ -127,7 +129,7 @@ pub const SOFT_DISC: u32 = 4
 pub fn IopKernel.new() -> IopKernel {
     IopKernel {
         threads: [IopThread { frames: [] }], calls: std.VecDeque.new(), irq_frames: [],
-        semas: [], flags: [], boxes: [], pools: [], alarms: [], vblanks: [], blocks: [], heaps: [], modules: [], areas: [],
+        semas: [], flags: [], boxes: [], pools: [], alarms: [], vblanks: [], blocks: [], heaps: [], modules: [], areas: [], traps: [], last_traps: [],
         devices: [], files: [], services: Services.new(),
     }
 }
@@ -184,6 +186,7 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop_set_word(m.iop.k.tables[2] + 20 + 3 * 4, LOADCORE_CODE)
     m.iop_set_word(PREFIX_CODE, m.iop_word(m.iop_stub(18, 15)))
     m.iop_set_word(m.iop.k.tables[18] + 20 + 15 * 4, PREFIX_CODE)
+    m.traps_start()
     m.own_modules_list()
     m.iop.k.blocks.push(Block { at: 0, size: FREE_FROM, used: true })
     m.iop.k.blocks.push(Block { at: FREE_FROM, size: IOP_RAM_SIZE.to_u32() - FREE_FROM, used: false })
@@ -259,7 +262,9 @@ pub fn Machine.iop_our_call(mut m: Machine, op: u32) needs { std.Unsafe, Host } 
         }
         1 => m.lib_sysmem(n)
         2 => m.lib_loadcore(n)
-        3 | 5 | 26 | 29 => m.iop_ret(0)
+        3 => m.lib_excepman(n)
+        5 => m.lib_ssbusc(n)
+        26 | 29 => m.iop_ret(0)
         4 => m.lib_intrman(n)
         6 => m.lib_dmacman(n)
         7 => m.lib_timrman(n)
@@ -286,13 +291,13 @@ pub fn Machine.iop_our_call(mut m: Machine, op: u32) needs { std.Unsafe, Host } 
     }
 }
 
-/// A function that isn't there yet: noted by library and number, and answered with an error. That is 0 for the disc
-/// and the serial port, and a number below 0 for the rest.
+/// A function that isn't there yet: noted by library and number, and answered with an error. That is 0 for the disc,
+/// the serial port and encrypted files, and a number below 0 for the rest.
 pub fn Machine.iop_unknown(mut m: Machine, i: u64, n: u32) {
     if n >= 4 {
         let name = LIBRARY_NAMES[i % LIBRARIES]
         m.miss("iop.$name.$n")
-        return m.iop_ret(if i == 22 || i == 24 { 0 } else { err(1) })
+        return m.iop_ret(if i >= 22 && i <= 24 { 0 } else { err(1) })
     }
     m.iop_ret(0)
 }
@@ -583,6 +588,24 @@ fn Machine.lib_dmacman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         23 => m.iop_ret(m.iop_read32(io + 0x1574))
         26 => m.iop_write32(io + 0x1578, a0)
         27 => m.iop_ret(m.iop_read32(io + 0x1578))
+        // A register that three of the channels have besides.
+        12 | 13 => {
+            let to = match a0 { 4 => io + 0x1568, 9 => io + 0x1560, 10 => io + 0x1564, _ => 0u32 }
+            if to == 0 { return m.iop_ret(0) }
+            if n == 12 { m.iop_write32(to, a1) } else { m.iop_ret(m.iop_read32(to)) }
+        }
+        18 => m.iop_write32(io + 0x15f0, a0)
+        19 => m.iop_ret(m.iop_read32(io + 0x15f0))
+        24 => m.iop_write32(io + 0x157c, a0)
+        25 => m.iop_ret(m.iop_read32(io + 0x157c))
+        // Chains to the sound chip and between the processors: block size, way, and where the chain begins.
+        29 | 30 | 31 => {
+            if !(match n { 29 => a0 == 4 || a0 == 9, 30 => a0 == 9, _ => a0 == 10 }) { return m.iop_ret(0) }
+            m.iop_write32(ch + 4, a1 & 0xffff)
+            m.iop_write32(ch + 8, match n { 29 => 0x601, 30 => 0x701, _ => 0x40000300 })
+            if n != 31 { m.iop_write32(ch + 12, m.iop.cpu.arg(2) & 0xffffff) }
+            m.iop_ret(1)
+        }
         // Address, block size, block count and direction, ready to start.
         28 => {
             if a0 >= 13 { return m.iop_ret(0) }
@@ -601,12 +624,44 @@ fn Machine.lib_dmacman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     }
 }
 
+/// The registers of the devices on this bus, by their numbers: how long to wait for them, and where they answer.
+const BUS_WAITS: [u32; 13] = [0x1008, 0x100c, 0x1010, 0x0, 0x1014, 0x1018, 0x0, 0x0, 0x101c, 0x1414, 0x1418, 0x141c, 0x1420]
+const BUS_PLACES: [u32; 13] = [0x1000, 0x1400, 0x0, 0x0, 0x1404, 0x1408, 0x0, 0x0, 0x1004, 0x140c, 0x0, 0x1410, 0x0]
+@overflow(wrap)
+fn Machine.lib_ssbusc(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let a0 = m.iop.cpu.arg(0)
+    let a1 = m.iop.cpu.arg(1)
+    let common = 0x1f801020u32
+    // Registers with the waiting times and addresses of the devices on this bus. Nothing here waits for them.
+    match n {
+        4 | 5 | 6 | 7 => {
+            let at = if a0 > 12 { 0u32 } else if n < 6 { BUS_WAITS[a0.to_u64()] } else { BUS_PLACES[a0.to_u64()] }
+            if at == 0 { return m.iop_ret(err(1)) }
+            if (n & 1) == 0 { m.iop_write32(0x1f800000 + at, a1) }
+            m.iop_ret(m.iop_read32(0x1f800000 + at))
+        }
+        8 | 10 | 12 | 14 => {
+            let shift = (n - 8) * 2
+            let x = (m.iop_read32(common) & ~(15u32 << shift)) | ((a0 & 15) << shift)
+            m.iop_write32(common, x)
+            m.iop_ret(x)
+        }
+        9 | 11 | 13 | 15 => m.iop_ret((m.iop_read32(common) >> ((n - 9) * 2)) & 15)
+        16 => {
+            m.iop_write32(common, a0)
+            m.iop_ret(a0)
+        }
+        17 => m.iop_ret(m.iop_read32(common))
+        _ => m.iop_unknown(5, n)
+    }
+}
+
 @overflow(wrap)
 fn Machine.lib_timrman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     let a0 = m.iop.cpu.arg(0)
     let a1 = m.iop.cpu.arg(1)
     let t = ((a0 - 1) % 6).to_u64()
-    if n != 4 && n != 5 && n < 23 && n >= 6 && (a0 == 0 || a0 > 6) { return m.iop_ret(err(151)) }
+    if n != 4 && n != 5 && n < 23 && n >= 6 && (n < 13 || n > 15) && (a0 == 0 || a0 > 6) { return m.iop_ret(err(151)) }
     match n {
         // The first free timer that has this source, width and divider.
         4 | 5 => {
@@ -632,6 +687,14 @@ fn Machine.lib_timrman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         10 => m.iop_ret(m.iop_timer_read(t, 0))
         11 => m.iop_timer_write(t, 2, a1)
         12 => m.iop_ret(m.iop_timer_read(t, 2))
+        // What a timer keeps when a signal comes: four settings of four bits, and the values.
+        13 => {
+            let shift = (a0 & 7) * 4
+            m.iop_write32(0x1f8014c0, (m.iop_read32(0x1f8014c0) & ~(15u32 << shift)) | ((a1 & 15) << shift))
+        }
+        14 => m.iop_ret((m.iop_read32(0x1f8014c0) >> ((a0 & 7) * 4)) & 15)
+        15 => m.iop_ret(m.iop_read32(0x1f8014b0 + (a0 & 7) * 4))
+        17 => m.iop_ret(m.iop.k.services.timer_mode[t])
         16 => m.iop_ret(if t < 3 { 4 + t.to_u32() } else { 11 + t.to_u32() })
         // A function for reaching the value, and one for the overflow.
         20 | 21 => {
