@@ -86,9 +86,10 @@ fn Spu.tick(mut s: Spu) {
                 continue
             }
             if s.cores[c].voices[i].at >= 28 {
-                s.touch(s.cores[c].voices[i].next & 0xffff8, 8)
                 s.cores[c].voices[i].at -= 28
                 if s.cores[c].voices[i].unpack(s.ram) { s.cores[c].ended |= bit }
+                // The block that it has just read, which after the end of a loop is the loop's first.
+                s.touch((s.cores[c].voices[i].next - 8) & 0xffff8, 8)
             }
             let bend = if (s.cores[c].pmon & bit) != 0 && i > 0 { before + 0x8000 } else { 0x8000 }
             let noise: Option<i32> = if (s.cores[c].noisy & bit) != 0 { .Some(s.cores[c].noise) } else { .None }
@@ -142,7 +143,6 @@ fn Spu.tick(mut s: Spu) {
 
 @overflow(wrap)
 fn Core.noise_step(mut c: Core) {
-    if c.noisy == 0 { return }
     let shift = (c.attr >> 10) & 15
     c.noise_timer -= 4 + ((c.attr >> 8) & 3).to_i32()
     if c.noise_timer >= 0 { return }
@@ -306,6 +306,7 @@ fn Machine.spu_read(mut m: Machine, p: u32, size: u32) -> u32 needs { std.Unsafe
         0x1ac => {
             let to = m.iop.spu.cores[c].to
             m.iop.spu.cores[c].to = (to + 1) & 0xfffff
+            m.iop.spu.touch(to, 1)
             m.iop.spu.ram[to.to_u64()].to_u32()
         }
         0x1b0 => m.iop.spu.cores[c].stream
