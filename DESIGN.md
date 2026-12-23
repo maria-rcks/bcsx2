@@ -79,9 +79,11 @@ On x86-64 Linux the first two reasons are gone, and PCSX2 has more than twenty y
 
 `proofs/` has a small program for each thing that the design depends on.
 
-| Question | Linux x86-64 | arm64 (qemu) | Mac |
+| Question | Linux x86-64 | arm64 Linux (qemu) | Apple M2 |
 |---|---|---|---|
-| Machine code written, replaced and run from Blood | yes, 52 ns per replacement | yes | built, not run yet |
-| 4 GiB of console addresses, mirrors, device faults caught in Blood | yes, 1.4 µs per fault | yes | built, not run yet |
-| 60 frames per second with work and allocation in each | 1 of 1,200 frames late by more than 1 ms, on a shared virtual machine | | built, not run yet |
-| Metal from Blood, with the GS's blending in the shader | | | built, not run yet |
+| Machine code written, replaced and run from Blood | yes, 52 ns per replacement | yes | yes, 203 ns per replacement |
+| 4 GiB of console addresses, mirrors, device faults caught in Blood | yes, 1.4 µs per fault | yes | yes, 2.8 µs per fault |
+| Metal from Blood, with the GS's blending in the shader | | | yes: 200 layers, all 286,720 pixels right, 1.9 ms for 57 million blended pixels |
+| 60 frames per second with work and allocation in each | yes, all of 1,200 ready in time | | not yet: a plain thread on a busy machine woke 1.1 ms late in the middle, and 6 ms of work took up to 37 ms |
+
+So on a Mac the main thread has to tell macOS how much time it needs in each frame, or take its pace from the display or the sound output. `proofs/pace` measures the ways.

@@ -1,7 +1,8 @@
 #!/bin/bash
 # The proofs for a Mac with Apple silicon, in two halves.
 #   on Linux:   proofs/build-mac.sh DIR     compiles them all at once and leaves DIR ready to copy
-#   on the Mac: DIR/run.sh                  links them, runs them and prints what each found (about 30 s)
+#   on the Mac: DIR/run.sh                  links them, runs them and prints what each found (about a minute),
+#               or only those you name: DIR/run.sh pace
 # The Mac needs Apple's command line tools for its linker. Nothing is installed.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +23,7 @@ cat > "$out/run.sh" <<'END'
 #!/bin/bash
 cd "$(dirname "$0")"
 s=0
-for n in jit memory metal pace; do
+for n in ${*:-jit memory metal pace}; do
   echo "== $n"
   f=; [ $n = metal ] && f="-framework Foundation -framework Metal"
   clang -O2 -Wl,-dead_strip $n/*.o $f -lobjc -o $n/$n && ./$n/$n || { echo "FAILED: $n"; s=1; }
