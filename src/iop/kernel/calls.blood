@@ -36,7 +36,16 @@ const OWN_MODULES: [(u64, str, u32); 22] = [
 const MODULE_LIST: u32 = 0x7000
 
 /// Where our part of the second processor's memory lies. Everything from `FREE_FROM` on is given out.
-const LOADCORE_DATA: u32 = 0x800
+///
+/// Programs look for some of it from outside (ps2sdk's `sbv` library does), beginning with what lies at fixed places on
+/// every console: the first module's record and behind it the first library's table. From the second module's record
+/// they get to its table at the end of its code, and from the first two instructions of a function in there to the list of libraries.
+const FIRST_MODULE: u32 = 0x800
+const FIRST_TABLE: u32 = 0x830
+const LOADCORE_DATA: u32 = 0x8a0
+const LOADCORE_CODE: u32 = 0x8c0
+/// `sbv_patch_disable_prefix_check` writes 16 bytes over the module loader's function 15, so it has that much room.
+const PREFIX_CODE: u32 = 0x8d0
 const SCRATCH: u32 = 0xe00
 /// The functions for interrupts, 8 bytes for each line, at their place on the console: some modules look here
 /// and put their own in front. The lowest two bits of an address say which registers the function needs saved.
@@ -44,7 +53,14 @@ const LINES: u32 = 0x480
 const INTRMAN_DATA: u32 = 0x1100
 const IRQ_STACK: u32 = 0x3000
 const TABLES: u32 = 0x3000
-pub const FREE_FROM: u32 = 0x8000
+/// Programs patch two of the ROM's modules in place, with ps2sdk's `sbv` library. For the module loader we have what
+/// they look for, and it works (see `loader_code`). In the file service they repair mistakes that ours doesn't have,
+/// so there is only room for what they write.
+const LOADER_CODE: u32 = 0x8000
+const LOADER_SIZE: u32 = 0x600
+const FILES_CODE: u32 = 0x8600
+const FILES_SIZE: u32 = 0x1100
+pub const FREE_FROM: u32 = 0x9800
 
 const CALL_END: u32 = 0
 const CALL_IRQ_END: u32 = 1
@@ -143,6 +159,8 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     let at = TABLES
     let stubs = TABLES + 0x2000
     for i in 0u64..LIBRARIES {
+        let next = at
+        if i == 1 { at = FIRST_TABLE }
         m.iop.k.tables[i] = at
         m.iop_set_word(at, 0x41c00000)
         m.iop_set_word(at + 8, LIBRARY_VERSIONS[i])
@@ -154,9 +172,15 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
             at += 4
             stubs += 4
         }
-        at += 4
+        at = if i == 1 { next } else { at + 4 }
         if LIBRARY_NAMES[i].len() > 0 && !later_library(i) { m.library_add(m.iop.k.tables[i]) }
     }
+    m.iop_set_word(LOADCORE_CODE, 0x3c020000) // lui v0, 0
+    m.iop_set_word(LOADCORE_CODE + 4, 0x24420000 | LOADCORE_DATA) // addiu v0, v0, LOADCORE_DATA
+    m.iop_set_word(LOADCORE_CODE + 8, 0x03e00008) // jr ra
+    m.iop_set_word(m.iop.k.tables[2] + 20 + 3 * 4, LOADCORE_CODE)
+    m.iop_set_word(PREFIX_CODE, m.iop_word(m.iop_stub(18, 15)))
+    m.iop_set_word(m.iop.k.tables[18] + 20 + 15 * 4, PREFIX_CODE)
     m.own_modules_list()
     m.iop.k.blocks.push(Block { at: 0, size: FREE_FROM, used: true })
     m.iop.k.blocks.push(Block { at: FREE_FROM, size: IOP_RAM_SIZE.to_u32() - FREE_FROM, used: false })
@@ -174,19 +198,23 @@ fn Machine.own_modules_list(mut m: Machine) needs { std.Unsafe, Host } {
     let texts = MODULE_LIST + OWN_MODULES.len().to_u32() * 0x30
     for i in 0..OWN_MODULES.len() {
         let (library, name, version) = OWN_MODULES[i]
-        let at = MODULE_LIST + i.to_u32() * 0x30
+        let at = if i == 0 { FIRST_MODULE } else { MODULE_LIST + i.to_u32() * 0x30 }
         let id = m.iop.k.next_module
-        let from = m.iop_stub(library, 0)
+        let from = match name { "LoadModuleByEE" => LOADER_CODE, "FILEIO_service" => FILES_CODE, "Module_Manager" => m.iop.k.tables[library], _ => m.iop_stub(library, 0) }
         // The file manager's open files and devices are looked for 16 bytes behind its code.
-        let size = if library == 17 { DEVICE_LIST - 0x10 - from } else { LIBRARY_SIZES[library] * 4 }
+        let size = match from {
+            LOADER_CODE => LOADER_SIZE
+            FILES_CODE => FILES_SIZE
+            _ => if library == 2 { 20 + LIBRARY_SIZES[library] * 4 } else if library == 17 { DEVICE_LIST - 0x10 - from } else { LIBRARY_SIZES[library] * 4 }
+        }
         m.iop.k.next_module = id + 1
         m.iop_put(texts, name)
-        let info: [u32; 12] = [if i + 1 < OWN_MODULES.len() { at + 0x30 } else { 0 }, texts, version, id, from, 0, from, size, 0, 0, 0, 0]
+        let info: [u32; 12] = [if i + 1 < OWN_MODULES.len() { MODULE_LIST + (i.to_u32() + 1) * 0x30 } else { 0 }, texts, version, id, from, 0, from, size, 0, 0, 0, 0]
         for k in 0u32..12u32 { m.iop_set_word(at + k * 4, info[k.to_u64()]) }
         texts += (name.len().to_u32() + 4) & 0xfffffffc
-        m.iop.k.modules.push(IopModule { id, name: name.clone(), at: 0, text: from, size: LIBRARY_SIZES[library] * 4, entry: from, info: at, version })
+        m.iop.k.modules.push(IopModule { id, name: name.clone(), at: 0, text: from, size, entry: from, info: at, version })
     }
-    m.iop_set_word(LOADCORE_DATA + 16, MODULE_LIST)
+    m.iop_set_word(LOADCORE_DATA + 16, FIRST_MODULE)
     m.iop_set_word(LOADCORE_DATA + 20, OWN_MODULES.len().to_u32())
 }
 
