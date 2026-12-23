@@ -47,6 +47,9 @@ pub struct GsPort {
     pub any_touched: bool = false
     /// Nanoseconds in which the main thread waited for the card.
     pub waited: u64 = 0
+    /// Pictures that weren't shown because the card was still busy, in all and in a row.
+    pub left_out: u64 = 0
+    pub behind: u32 = 0
     pub simple: bool = false
     /// How the texture is read (`Texture.way`), and whose rows are listed, up to which.
     pub how_sampled: u32 = 2

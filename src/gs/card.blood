@@ -945,20 +945,32 @@ fn GsPort.picture_by_card(mut g: GsPort, s: Screen) -> Picture needs { std.Unsaf
     }
     Picture { w, h, rgba: move rgba }
 }
+/// So many pictures in a row are left out before the console waits for the card. More, and the buttons would feel late.
+const LEFT_OUT_MOST: u32 = 8
 /// Lets the card put what is on the screen now into the window, without waiting. False when it can't.
+/// While the card is still busy with the pictures before, this one is left out: it is drawn all the same, but the
+/// console and its sound don't stop for it.
 @overflow(wrap)
 pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
     if !g.card { return false }
     let s = g.screen()
     if s.w == 0 || s.h == 0 { return true }
     if !s.fits_page(g.scale) { return false }
+    g.hand_out()
+    g.look_around()
+    if (g.slowest - g.shown).to_i32() < 0 {
+        g.behind += 1
+        g.left_out += 1
+        if g.behind <= LEFT_OUT_MOST { return true }
+        let begun = std.perf.now_ns()
+        while (g.slowest - g.shown).to_i32() < 0 { g.look_around() }
+        g.waited += std.perf.now_ns() - begun
+        g.left_out -= 1
+    }
+    g.behind = 0
     g.page = (g.page + 1) % 3
     g.order_picture(s, g.page, true)
     g.hand_out()
-    // The card may be one picture behind and not more, or the buttons would feel late.
-    let begun = std.perf.now_ns()
-    while (g.slowest - g.shown).to_i32() < 0 { g.look_around() }
-    g.waited += std.perf.now_ns() - begun
     g.shown = g.sent
     true
 }
