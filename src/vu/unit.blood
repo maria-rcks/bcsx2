@@ -1,0 +1,249 @@
+/// One vector unit: its registers, and the pipelines that decide when a result can be seen.
+///
+/// Registers get their new values at once, together with the time from which they may be read
+/// without waiting: an instruction that comes too early waits, so no program can tell. Flags, Q and P
+/// are different. Reading them never waits, so a program sees the old value until the time has come.
+namespace bcsx2
+
+/// Cycles from a floating-point instruction, load or store to its result.
+const LATENCY: u64 = 4
+
+/// Why a unit returned to the machine.
+@derive(Copy, Eq) pub enum Halt { Time, Ended, Kick, Window }
+
+pub struct Vu {
+    /// 0 or 1.
+    pub which: u32
+    /// Register `r`, field `f` (x, y, z, w) is at `r * 4 + f`.
+    pub vf: [u32; 128] = [0; 128]
+    pub vi: [u32; 16] = [0; 16]
+    pub acc: [u32; 4] = [0; 4]
+    pub q: u32 = 0
+    pub p: u32 = 0
+    pub i: u32 = 0
+    /// 23 bits.
+    pub r: u32 = 0
+    /// The flags as a program sees them at `time`.
+    pub status: u32 = 0
+    pub mac: u32 = 0
+    pub clip: u32 = 0
+    /// The instruction to run now and the one after it, counted in pairs of 8 bytes.
+    pub pc: u32 = 0
+    pub next: u32 = 1
+    pub time: u64 = 0
+    pub running: bool = false
+    /// The last value of CMSAR1.
+    pub started_at: u32 = 0
+    /// The program ends after the next instruction.
+    pub ending: bool = false
+    /// An instruction with the M bit has run since the unit was started or asked.
+    pub released: bool = false
+    /// Stop on the D and T bits, and whether one did.
+    pub on_d: bool = false
+    pub on_t: bool = false
+    pub stopped_by: u32 = 0
+    /// Where the vector interface put the data for this program.
+    pub top: u32 = 0
+    pub itop: u32 = 0
+    /// When each field, and each whole-number register that was loaded, may be read.
+    ready: [u64; 128] = [0; 128]
+    ready_i: [u64; 16] = [0; 16]
+    /// Flags on their way, oldest first. Times never go down.
+    mac_at: [u64; 8] = [0; 8]
+    mac_new: [u32; 8] = [0; 8]
+    mac_first: u64 = 0
+    mac_end: u64 = 0
+    clip_at: [u64; 8] = [0; 8]
+    clip_new: [u32; 8] = [0; 8]
+    clip_first: u64 = 0
+    clip_end: u64 = 0
+    /// The result of the divider and of the elementary functions, or time 0 for none.
+    q_at: u64 = 0
+    q_new: u32 = 0
+    q_flags: u32 = 0
+    p_at: u64 = 0
+    p_new: u32 = 0
+    /// The last calculation with whole numbers: a branch right after it still sees the old value.
+    late_at: u64 = 0
+    late: u32 = 0
+    late_old: u32 = 0
+    /// XGKICK takes effect one instruction later.
+    pub kick: u32 = 0
+    kick_in: u32 = 0
+    /// Path 1 is busy until then.
+    pub kick_until: u64 = 0
+    /// VU0 reaches VU1's registers through its data memory. The machine does that access.
+    pub window: u32 = 0
+}
+
+pub fn Vu.new(which: u32) -> Vu {
+    let v = Vu { which }
+    v.vf[3] = 0x3f800000
+    v
+}
+
+/// The unit's code and data in the host's memory.
+@inline fn Vu.code(v: Vu, mem: Mem) -> u64 { mem.vu + if v.which == 0 { 0 } else { 0x8000 } }
+@inline fn Vu.data(v: Vu, mem: Mem) -> u64 { mem.vu + if v.which == 0 { 0x4000 } else { 0xc000 } }
+@inline fn Vu.pairs(v: Vu) -> u32 { if v.which == 0 { 0x1ff } else { 0x7ff } }
+@inline fn Vu.quads(v: Vu) -> u32 { if v.which == 0 { 0xff } else { 0x3ff } }
+
+/// Starts the program at pair `pc` at time `now`.
+@overflow(wrap)
+pub fn Vu.start(mut v: Vu, pc: u32, now: u64) {
+    v.pc = pc & v.pairs()
+    v.next = (v.pc + 1) & v.pairs()
+    if now > v.time { v.time = now }
+    v.running = true
+    v.ending = false
+    v.released = false
+    v.stopped_by = 0
+}
+
+@inline pub fn Vu.set_vi(mut v: Vu, r: u32, x: u32) { if (r & 15) != 0 { v.vi[(r & 15).to_u64()] = x & 0xffff } }
+@inline pub fn Vu.get_vi(v: Vu, r: u32) -> u32 { v.vi[(r & 15).to_u64()] }
+@inline pub fn Vu.get(v: Vu, r: u32, f: u32) -> u32 { v.vf[((r & 31) * 4 + (f & 3)).to_u64()] }
+
+/// Writes the fields in `dest` (x is bit 3), to be read from `LATENCY` cycles on.
+@overflow(wrap)
+fn Vu.put(mut v: Vu, r: u32, dest: u32, x: [u32; 4]) {
+    if (r & 31) == 0 { return }
+    for f in 0u32..4u32 {
+        if (dest & (8u32 >> f)) != 0 {
+            let at = ((r & 31) * 4 + f).to_u64()
+            v.vf[at] = x[f.to_u64()]
+            v.ready[at] = v.time + LATENCY
+        }
+    }
+}
+
+/// A calculation with whole numbers.
+@inline fn Vu.put_vi(mut v: Vu, r: u32, x: u32) {
+    v.late_at = v.time
+    v.late = r & 15
+    v.late_old = v.get_vi(r)
+    v.set_vi(r, x)
+}
+
+/// What a conditional branch reads.
+@overflow(wrap)
+@inline fn Vu.branch_vi(v: Vu, r: u32) -> u32 {
+    if v.late_at + 1 == v.time && v.late == (r & 15) && v.late != 0 { v.late_old } else { v.get_vi(r) }
+}
+
+/// Puts everything into place that is finished by now.
+@overflow(wrap)
+fn Vu.settle(mut v: Vu) {
+    while v.mac_first != v.mac_end && v.mac_at[v.mac_first & 7] <= v.time {
+        v.set_mac(v.mac_new[v.mac_first & 7])
+        v.mac_first += 1
+    }
+    while v.clip_first != v.clip_end && v.clip_at[v.clip_first & 7] <= v.time {
+        v.clip = v.clip_new[v.clip_first & 7]
+        v.clip_first += 1
+    }
+    if v.q_at != 0 && v.q_at <= v.time {
+        v.q = v.q_new
+        v.status = (v.status & 0xfcf) | v.q_flags | (v.q_flags << 6)
+        v.q_at = 0
+    }
+    if v.p_at != 0 && v.p_at <= v.time {
+        v.p = v.p_new
+        v.p_at = 0
+    }
+}
+
+/// The status flags say whether any field has its flag, now and since they were last cleared.
+fn Vu.set_mac(mut v: Vu, mac: u32) {
+    let any: u32 = 0
+    if (mac & 0x000f) != 0 { any |= 1 }
+    if (mac & 0x00f0) != 0 { any |= 2 }
+    if (mac & 0x0f00) != 0 { any |= 4 }
+    if (mac & 0xf000) != 0 { any |= 8 }
+    v.mac = mac
+    v.status = (v.status & 0xff0) | any | (any << 6)
+}
+
+@overflow(wrap)
+fn Vu.push_mac(mut v: Vu, mac: u32) {
+    v.mac_at[v.mac_end & 7] = v.time + LATENCY
+    v.mac_new[v.mac_end & 7] = mac
+    v.mac_end += 1
+}
+
+/// Each test of a vector against a box moves the older results up by six.
+@overflow(wrap)
+fn Vu.push_clip(mut v: Vu, six: u32) {
+    let last = if v.clip_first == v.clip_end { v.clip } else { v.clip_new[(v.clip_end - 1) & 7] }
+    v.clip_at[v.clip_end & 7] = v.time + LATENCY
+    v.clip_new[v.clip_end & 7] = ((last << 6) | six) & 0xffffff
+    v.clip_end += 1
+}
+
+/// Lets everything finish that is on its way, as at the end of a program.
+@overflow(wrap)
+pub fn Vu.flush(mut v: Vu) {
+    let now = v.time
+    v.time = NEVER
+    v.settle()
+    v.time = now
+}
+
+/// Waits until the fields `dest` of register `r` can be read.
+@inline fn Vu.need(mut v: Vu, r: u32, dest: u32) {
+    if (r & 31) == 0 { return }
+    for f in 0u32..4u32 {
+        if (dest & (8u32 >> f)) != 0 {
+            let at = v.ready[((r & 31) * 4 + f).to_u64()]
+            if at > v.time { v.time = at }
+        }
+    }
+}
+@inline fn Vu.need_i(mut v: Vu, r: u32) {
+    let at = v.ready_i[(r & 15).to_u64()]
+    if at > v.time { v.time = at }
+}
+/// The bit of field `f` in a set of fields.
+@inline fn one(f: u32) -> u32 { 8u32 >> (f & 3) }
+
+/// Runs until `until`, the end of the program, or something that the machine has to do.
+@overflow(wrap)
+pub fn Vu.run(mut v: Vu, mem: Mem, until: u64) -> Halt needs { std.Unsafe } {
+    let code = v.code(mem)
+    while v.time < until {
+        let at = code + v.pc.to_u64() * 8
+        let lower = peek32(at)
+        let upper = peek32(at + 4)
+        let immediate = (upper >> 31) != 0
+        v.wait_upper(upper)
+        if !immediate { v.wait_lower(lower) }
+        v.settle()
+        let ends = v.ending
+        // A branch in the instruction after a branch works too, so both addresses move on first.
+        v.pc = v.next
+        v.next = (v.pc + 1) & v.pairs()
+        // Both halves read their registers before either writes. The upper one wins a tie.
+        let up = v.upper(upper)
+        if immediate { v.i = lower } else { v.lower(lower, mem) }
+        v.put(up.to, up.dest, up.x)
+        v.time += 1
+        if (upper & 0x20000000) != 0 { v.released = true }
+        if (upper & 0x40000000) != 0 { v.ending = true }
+        if ((upper & 0x10000000) != 0 && v.on_d) || ((upper & 0x08000000) != 0 && v.on_t) {
+            v.stopped_by = if (upper & 0x10000000) != 0 && v.on_d { 1 } else { 2 }
+            v.running = false
+            return .Ended
+        }
+        if ends {
+            v.running = false
+            v.ending = false
+        }
+        if v.kick_in != 0 {
+            v.kick_in -= 1
+            if v.kick_in == 0 || ends { return .Kick }
+        }
+        if v.window != 0 { return .Window }
+        if ends { return .Ended }
+    }
+    .Time
+}
