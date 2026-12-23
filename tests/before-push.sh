@@ -4,12 +4,15 @@
 #        tests/before-push.sh source    only names the source as it is now, by a checksum
 # When all of it passes, out/before-push says for which source and commit. tools/build-mac.sh looks
 # there and makes no package from any other source.
+# Needs Blood 0.0.19, clang, lld, git, and for arm64 qemu-user, gcc-aarch64-linux-gnu and
+# libc6-dev-arm64-cross (the names of Debian and Ubuntu).
 # Besides ps2autotests, which is fetched, it compares the programs of ps2sdk's samples in SAMPLES (or
 # ~/samples) and bench/*.elf, as far as they are there.
 set -u
 cd "$(dirname "$0")/.."
 source_now() { { echo package.blood; find src -type f; } | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16; }
 [ "${1:-}" != source ] || { source_now; exit; }
+for x in blood clang ld.lld qemu-aarch64 aarch64-linux-gnu-gcc; do command -v $x >/dev/null || { echo "NOT PASSED: $x is missing, see the top of this script"; exit 1; }; done
 begun=$(source_now); mkdir -p out; rm -f out/before-push
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 tests=${PS2AUTOTESTS:-$HOME/tests/ps2autotests}; samples=${SAMPLES:-$HOME/samples}
