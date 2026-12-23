@@ -11,6 +11,8 @@ pub shareable extern service Window {
     fn by_card() -> i32 = "bcsx2_app_by_card"
     /// Sets that: 1 or 0, or -1 when no card can draw.
     fn set_card(on: i32) = "bcsx2_app_set_card"
+    /// Begins without sound. The menu can turn it on.
+    fn mute() = "bcsx2_app_mute"
     fn end() = "bcsx2_app_end"
     fn show(@ptr rgba: [u8], w: u32, h: u32) = "bcsx2_app_show"
     /// The same for a picture that `commands`, a command buffer of Metal, will have written to `at`.

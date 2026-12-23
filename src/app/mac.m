@@ -195,6 +195,8 @@ uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) {
 int32_t bcsx2_app_by_card(void) { return atomic_load(&by_card); }
 // Sets that: 1 or 0, or -1 when no card can draw. The menu doesn't offer it then.
 void bcsx2_app_set_card(int32_t on) { if (on < 0) atomic_store(&no_card, true); atomic_store(&by_card, on > 0); }
+// Begins without sound. The menu can turn it on.
+void bcsx2_app_mute(void) { atomic_store(&muted, true); }
 // The console has ended by itself.
 void bcsx2_app_end(void) { dispatch_async(dispatch_get_main_queue(), ^{ stop(); }); }
 
