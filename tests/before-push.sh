@@ -13,6 +13,8 @@ cd "$(dirname "$0")/.."
 source_now() { { echo package.blood; find src -type f; } | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16; }
 [ "${1:-}" != source ] || { source_now; exit; }
 for x in blood clang ld.lld qemu-aarch64 aarch64-linux-gnu-gcc; do command -v $x >/dev/null || { echo "NOT PASSED: $x is missing, see the top of this script"; exit 1; }; done
+# Without our own programs everything else can still pass, so they have to be there: all that the Makefiles name.
+for t in tests/kernel tests/iop; do make -q -C $t >/dev/null 2>&1 || { echo "NOT PASSED: the programs of $t aren't built, or are older than their source. \`make -C $t\` builds them, see docs/parts.md"; exit 1; }; done
 begun=$(source_now); mkdir -p out; rm -f out/before-push
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 tests=${PS2AUTOTESTS:-$HOME/tests/ps2autotests}; samples=${SAMPLES:-$HOME/samples}
