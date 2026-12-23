@@ -31,9 +31,6 @@ static dispatch_queue_t presenter;   // waits for the display, so that the conso
 static _Atomic uint32_t presenting;
 static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
 static _Atomic int sharpness = 1, drawn;       // what the menu says, and what the card does instead if that is too much
-static _Atomic uint64_t missed;       // pictures left out, 21 bits for each reason: two were on their way,
-                                     // the display gave no place, there was no memory for it
-enum { BUSY = 0, NO_PLACE = 21, NO_PAGE = 42 };
 static _Atomic bool up;              // the window is there and has a size
 // Pictures that were left out: how many, and of the first ones which and why.
 enum { BUSY, NO_PLACE, NO_PAGE, NOTED = 64 };
