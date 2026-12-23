@@ -2,7 +2,8 @@
 namespace bcsx2
 
 const HELP: str = """
-    usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--png FILE] [--tape FILE] FILE.elf
+    usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace]
+                 [--png FILE] [--tape FILE] FILE.elf
            bcsx2 play [--png DIR] [--field N] [--sums] [--times N] TAPE
       --png FILE   write the last picture
       --tape FILE  record everything that the graphics chip gets, for `play`
