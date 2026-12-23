@@ -9,7 +9,7 @@ namespace bcsx2
 
 const PRIM: u64 = 280
 const PRIMS: u32 = 32768
-const STATE_SIZE: u64 = 1360
+const STATE_SIZE: u64 = 1368
 const STATES_HERE: u32 = 2048
 const PASS: u64 = 256
 const PASSES: u32 = 1024
@@ -58,9 +58,26 @@ struct Collected {
     bottom: i32 = -1
     /// The first primitive replaces all of that, so nobody needs what was there.
     fresh: bool = false
-    /// Primitives in a row that the same shader draws: which one (0 any, 1 plain rectangles) and how many.
+    /// Primitives in a row that the same shader draws: which one (0 any, 1 plain rectangles,
+    /// 2 triangles) and how many.
     runs: [u32; 32] = [0; 32]
     run: u32 = 0
+    /// Uploads that wait for the end of the pass, in their order.
+    images: Vec<Waiting> = []
+    /// The state has to be written again, because its texture may come from elsewhere now.
+    again: bool = true
+}
+/// `n` pixels of an upload, from number `first` on. Their data is at `data` in the card's memory.
+@derive(Copy, Eq) struct Waiting { psm: u32, base: u32, bw: u32, x: u32, y: u32, w: u32, h: u32, first: u64, n: u64, data: u64 }
+fn Waiting.place(i: Waiting) -> Waiting { Waiting { first: 0, n: 0, data: 0, ..i } }
+fn Waiting.whole(i: Waiting) -> bool { i.first == 0 && i.n == i.w.to_u64() * i.h.to_u64() }
+fn Waiting.blocks(i: Waiting) -> (u32, u32) { layout(i.psm).blocks(i.base, i.bw, i.x + i.w, i.y + i.h) }
+/// The pages that it reaches.
+@overflow(wrap)
+fn Waiting.pages(i: Waiting) -> (u32, u32) {
+    let l = layout(i.psm)
+    let p = l.pages(i.base, i.bw, i.y + i.h - 1)
+    (p.0, p.1 + ((i.x + i.w) >> l.wide))
 }
 const NOWHERE: i32 = 4096
 const RUNS: u32 = 16
@@ -123,26 +140,14 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
                 let from = team + STATES + peek32(at + 4).to_u64() * STATE
                 known = std.ffi.Ptr.from_raw<Known>(from).read()
                 hand.draw = known.draw
-                if c.states == STATES_HERE || c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
-                c.new_state(mut card, memory, known.draw)
-                write_state(memory + c.arena.to_u64() * ARENA + STATES_AT + c.states.to_u64() * STATE_SIZE, known, from + 1024)
-                c.states += 1
+                c.begin_state(mut card, memory, known, from + 1024)
             } else if peek32(at) == UPLOAD {
-                // Passes run one after the other, so nobody has to wait here.
                 let l = layout(peek32(at + 40))
-                let n = peek64(at + 32)
-                let size = (n * l.bits.to_u64() + 7) / 8
-                c.end_pass(mut card, memory)
-                if c.data + size > DATA_SIZE || c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
-                let arena = c.arena.to_u64() * ARENA
-                let _ = Host.copy(memory + arena + DATA_AT + c.data, peek64(at + 16), size)
-                let what = arena + PASSES_AT + c.passes.to_u64() * PASS
-                write_layout(memory + what, l)
-                let p = Pen { at: memory + what + 32 }
-                for x in [peek32(at + 44), peek32(at + 48), peek32(at + 52), peek32(at + 56), peek32(at + 64), peek64(at + 24).to_u32()] { p.u(x) }
-                card.upload(what, arena + DATA_AT + c.data, WHERE_AT, n)
-                c.passes += 1
-                c.data += (size + 255) & ~255u64
+                let i = Waiting {
+                    psm: peek32(at + 40), base: peek32(at + 44), bw: peek32(at + 48), x: peek32(at + 52), y: peek32(at + 56), w: peek32(at + 64), h: peek32(at + 68)
+                    first: peek64(at + 24), n: peek64(at + 32), data: 0
+                }
+                c.receive(mut card, memory, i, peek64(at + 16), (i.n * l.bits.to_u64() + 7) / 8)
             } else if peek32(at) == SHOW {
                 c.end_pass(mut card, memory)
                 if c.passes + 2 > PASSES { c.next_arena(mut card, memory) }
@@ -228,13 +233,9 @@ fn card_next(team: u64, old: u32, granted: u32) -> u32 needs { std.Unsafe, Host 
 @overflow(wrap)
 fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal: u64, j: Order, cover: u32, turn: u32) needs { std.Unsafe, Host, Metal } {
     if c.prims == PRIMS { c.next_arena(mut card, memory) }
-    // In a new arena, and after everything was drawn for somebody who waited, the same state goes on.
-    if !c.open { c.new_state(mut card, memory, known.draw) }
+    // In a new arena, after a pass has ended, and after an upload, the same state goes on.
+    if c.again || !c.open { c.begin_state(mut card, memory, known, pal) }
     let arena = memory + c.arena.to_u64() * ARENA
-    if c.states == 0 {
-        write_state(arena + STATES_AT, known, pal)
-        c.states = 1
-    }
     // Where it is, as far as it can be seen.
     let d = known.draw
     let shift = (turn * d.bw * 64).to_i32()
@@ -259,7 +260,7 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
     if right > c.right { c.right = right }
     if bottom > c.bottom { c.bottom = bottom }
     let plain = whole && (right - left + 1) * (bottom - top + 1) >= 4096 && d.plain(j.shape) is .Some(_)
-    c.count_run(if plain { 1 } else { 0 })
+    c.count_run(if plain { 1 } else if j.kind == 1 { 2 } else { 0 })
     write_prim(arena + c.prims.to_u64() * PRIM, j, c.states - 1, cover, turn)
     c.prims += 1
 }
@@ -300,37 +301,137 @@ fn Collected.count_run(mut c: Collected, kind: u32) {
 fn Collected.next_arena(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Metal } {
     c.end_pass(mut card, memory)
     card.commit(c.arena)
-    c = Collected { arena: (c.arena + 1) % ARENAS }
+    c = Collected { arena: (c.arena + 1) % ARENAS, new_ones: 0 }
     card.wait(c.arena)
 }
 
-/// Ends the open pass if the next primitives draw elsewhere, or read what was drawn in it.
+/// Writes a state for the next primitives.
 @overflow(wrap)
-fn Collected.new_state(mut c: Collected, mut card: Gpu, memory: u64, d: Draw) needs { std.Unsafe, Metal } {
+fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal: u64) needs { std.Unsafe, Host, Metal } {
+    if c.states == STATES_HERE || c.passes.to_u64() + c.images.len() + 2 > PASSES { c.next_arena(mut card, memory) }
+    let d = known.draw
+    if c.open && !c.goes_on(d) { c.end_pass(mut card, memory) }
     let deep = d.z_write || d.z_test != 1
-    if c.open {
-        let o = c.draw
-        let same = o.fb == d.fb && o.fb_base == d.fb_base && o.bw == d.bw && d.bottom.to_u32() < c.height &&
-            (!deep || (c.deep && o.zb == d.zb && o.z_base == d.z_base))
-        if same && (d.mode & TEXTURED) != 0 {
-            let f = o.fb.pages(o.fb_base, o.bw, c.height - 1)
-            let z = if c.deep { o.zb.pages(o.z_base, o.bw, c.height - 1) } else { (0u32, 0u32) }
-            for k in 0u32..d.tex.sizes() {
-                let t = d.tex.pages(k)
-                if !apart(t, f) || (c.deep && !apart(t, z)) { same = false }
-            }
-        }
-        if same { return }
-        c.end_pass(mut card, memory)
+    if !c.open {
+        // What waits for the end of a pass may lie where this one draws.
+        let f = d.fb.pages(d.fb_base, d.bw, d.bottom.to_u32())
+        let z = if deep { d.zb.pages(d.z_base, d.bw, d.bottom.to_u32()) } else { (0u32, 0u32) }
+        for i in c.images { if !apart(i.pages(), f) || (deep && !apart(i.pages(), z)) {
+            c.end_pass(mut card, memory)
+            break
+        } }
     }
-    c.open = true
-    c.forget(c.prims)
-    c.draw = d
-    c.deep = deep
-    c.height = d.bottom.to_u32() + 1
+    let from = if (d.mode & TEXTURED) != 0 { c.texture_from(d.tex) } else { (0u64, 0u32) }
+    if from.1 == ELSEWHERE {
+        c.end_pass(mut card, memory)
+        from = (0, 0)
+    }
+    if !c.open {
+        c.open = true
+        c.forget(c.prims)
+        c.draw = d
+        c.deep = deep
+        c.height = d.bottom.to_u32() + 1
+    }
+    let arena = memory + c.arena.to_u64() * ARENA
+    write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1)
+    c.states += 1
+    c.again = false
+}
+/// Whether primitives with state `d` can go into the open pass: they draw into the same picture and
+/// don't read what was drawn in it.
+@overflow(wrap)
+fn Collected.goes_on(c: Collected, d: Draw) -> bool {
+    let deep = d.z_write || d.z_test != 1
+    let o = c.draw
+    if o.fb != d.fb || o.fb_base != d.fb_base || o.bw != d.bw || d.bottom.to_u32() >= c.height || (deep && !(c.deep && o.zb == d.zb && o.z_base == d.z_base)) { return false }
+    if (d.mode & TEXTURED) == 0 { return true }
+    let f = o.fb.pages(o.fb_base, o.bw, c.height - 1)
+    let z = if c.deep { o.zb.pages(o.z_base, o.bw, c.height - 1) } else { (0u32, 0u32) }
+    for k in 0u32..d.tex.sizes() {
+        let t = d.tex.pages(k)
+        if !apart(t, f) || (c.deep && !apart(t, z)) { return false }
+    }
+    true
 }
 
+const ELSEWHERE: u32 = 0xffffffff
+/// Where the data of a texture is, in words of the card's memory, and its width, when it is still
+/// waiting to be written. (0, 0) when graphics memory has it, and ELSEWHERE when it is there in part.
+@overflow(wrap)
+fn Collected.texture_from(c: Collected, t: Texture) -> (u64, u32) {
+    let k = c.images.len()
+    while k > 0 {
+        k -= 1
+        let i = c.images[k]
+        let near = false
+        for m in 0u32..t.sizes() { if !apart(t.blocks(m), i.blocks()) { near = true } }
+        if !near { continue }
+        // The newest that lies there has to be exactly this texture.
+        let same = t.sizes() == 1 && i.whole() && i.psm == t.l.psm && i.base == t.base[0] && i.x == 0 && i.y == 0 && (i.bw == t.bw[0] || (i.w <= 64 && i.h <= 32)) &&
+            t.wrap_u < 2 && t.wrap_v < 2 && i.w >= 1u32 << t.tw && i.h >= 1u32 << t.th
+        return if same { (i.data / 4, i.w) } else { (0, ELSEWHERE) }
+    }
+    (0, 0)
+}
+
+/// Takes an upload. Its data goes into the card's memory now, and from there into graphics memory when
+/// the pass ends.
+@overflow(wrap)
+fn Collected.receive(mut c: Collected, mut card: Gpu, memory: u64, i: Waiting, from: u64, size: u64) needs { std.Unsafe, Host, Metal } {
+    if c.data + size + 256 > DATA_SIZE || c.passes.to_u64() + c.images.len() + 2 > PASSES { c.next_arena(mut card, memory) }
+    if c.open {
+        let o = c.draw
+        if !apart(i.pages(), o.fb.pages(o.fb_base, o.bw, c.height - 1)) || (c.deep && !apart(i.pages(), o.zb.pages(o.z_base, o.bw, c.height - 1))) { c.end_pass(mut card, memory) }
+    }
+    let arena = c.arena.to_u64() * ARENA + DATA_AT
+    let bits = layout(i.psm).bits.to_u64()
+    let last = c.images.len()
+    // The next part of the same upload lies right behind the one before.
+    if last > 0 && c.images[last - 1].place() == i.place() && c.images[last - 1].first + c.images[last - 1].n == i.first &&
+        c.images[last - 1].data + c.images[last - 1].n * bits / 8 == arena + c.data {
+        c.images[last - 1].n = c.images[last - 1].n + i.n
+    } else {
+        c.data = (c.data + 255) & ~255u64
+        c.images.push(Waiting { data: arena + c.data, ..i })
+    }
+    let _ = Host.copy(memory + arena + c.data, from, size)
+    c.data += size
+    c.again = true
+}
+
+/// Writes the uploads that waited into graphics memory, except those that a later one replaces.
+@overflow(wrap)
+fn Collected.write_images(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Metal } {
+    let n = c.images.len()
+    if n == 0 { return }
+    for k in 0..n {
+        let i = c.images[k]
+        let replaced = false
+        for m in k + 1..n { if c.images[m].whole() && c.images[m].place() == i.place() { replaced = true } }
+        if replaced { continue }
+        let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
+        write_layout(memory + what, layout(i.psm))
+        let p = Pen { at: memory + what + 32 }
+        for x in [i.base, i.bw, i.x, i.y, i.w, i.first.to_u32()] { p.u(x) }
+        card.upload(what, i.data, WHERE_AT, i.n)
+        c.passes += 1
+    }
+    c.images.clear()
+    c.again = true
+}
+
+/// Gives the open pass to the card, and then the uploads that waited for its end.
 fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Metal } {
+    c.draw_pass(mut card, memory)
+    c.write_images(mut card, memory)
+    // The card shouldn't have to wait for the end of everything.
+    if c.new_ones >= 4 {
+        card.commit(c.arena)
+        c.new_ones = 0
+    }
+}
+fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Metal } {
     let n = c.prims - c.first
     c.open = false
     if n == 0 { return }
@@ -349,12 +450,7 @@ fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.
     card.pass(memory, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, part, c.fresh, c.run)
     c.passes += 1
     c.forget(c.prims)
-    // The card shouldn't have to wait for the end of everything.
-    c.new_ones += 1
-    if c.new_ones >= 4 || n >= 4096 {
-        card.commit(c.arena)
-        c.new_ones = 0
-    }
+    c.new_ones += if n >= 4096 { 4 } else { 1 }
 }
 
 /// Pixels from one line of a finished picture to the next. The card wants them to begin at certain places.
@@ -429,7 +525,7 @@ fn write_layout(at: u64, l: Layout) needs { std.Unsafe } {
     for x in [l.table, l.flip, l.wide, l.high, l.units, l.bits, l.low, 0] { p.u(x) }
 }
 /// `State` in shader.blood.
-fn write_state(at: u64, k: Known, pal: u64) needs { std.Unsafe, Host } {
+fn write_state(at: u64, k: Known, pal: u64, data: u64, row: u32) needs { std.Unsafe, Host } {
     let d = k.draw
     let t = d.tex
     let p = Pen { at }
@@ -464,6 +560,8 @@ fn write_state(at: u64, k: Known, pal: u64) needs { std.Unsafe, Host } {
     p.b(t.fixed)
     p.u(t.lod_shift)
     p.u(t.lod_add.to_u32())
+    p.u(data.to_u32())
+    p.u(row)
     if k.indexed { let _ = Host.copy(p.at, pal, 1024) }
 }
 /// `Prim` in shader.blood.

@@ -90,6 +90,25 @@ fn GsPort.fill_tables(g: GsPort) needs { std.Unsafe } {
     let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
     (base >> 5, ((base + 31) >> 5) + ((last >> l.high) + 1) * (if across == 0 { 1 } else { across }))
 }
+/// The blocks that the first `w` by `h` pixels of a buffer may reach. Fairly exact inside a page, and
+/// otherwise all of the pages'.
+@overflow(wrap) fn Layout.blocks(l: Layout, base: u32, bw: u32, w: u32, h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 { return (base, base) }
+    if w > 1u32 << l.wide || h > 1u32 << l.high || l.flip != 0 {
+        let p = l.pages(base, bw, h - 1)
+        return (base, (p.1 + (w >> l.wide)) * 32)
+    }
+    // Inside a page, no block of a rectangle has a higher number than its last, if its sides are powers
+    // of two.
+    let last = (X_AT[(l.table + filled(w - 1)).to_u64()] | Y_AT[(l.table + filled(h - 1)).to_u64()]) >> (l.units - 14)
+    (base, base + last + 1)
+}
+/// All bits below the highest one of a number up to 127.
+@inline fn filled(n: u32) -> u32 {
+    let m = n | (n >> 1)
+    m |= m >> 2
+    m | (m >> 4)
+}
 @inline fn apart(a: (u32, u32), b: (u32, u32)) -> bool { a.1 <= b.0 || b.1 <= a.0 }
 
 /// Whether batches give the same as one pixel after the other: nothing is read that the same
@@ -130,6 +149,17 @@ fn Texture.pages(t: Texture, k: u32) -> (u32, u32) {
     let q = t.l.pages(t.base[i], t.bw[i], rows)
     (q.0, q.1 + (columns >> t.l.wide))
 }
+/// The blocks of size `k`.
+fn Texture.blocks(t: Texture, k: u32) -> (u32, u32) {
+    let i = (k % 7).to_u64()
+    if t.wrap_u >= 2 || t.wrap_v >= 2 {
+        let p = t.pages(k)
+        return (p.0 * 32, p.1 * 32)
+    }
+    t.l.blocks(t.base[i], t.bw[i], at_least_one(t.tw, k), at_least_one(t.th, k))
+}
+@inline fn at_least_one(size: u32, level: u32) -> u32 { if size > level { 1u32 << (size - level) } else { 1 } }
+
 /// Whether no part of the texture is in pages `p`.
 @overflow(wrap)
 fn GsPort.texture_apart(g: GsPort, p: (u32, u32)) -> bool {

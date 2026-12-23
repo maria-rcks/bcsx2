@@ -78,6 +78,7 @@ pub struct Gpu {
     draw: Obj = NOTHING
     store: Obj = NOTHING
     flat: Obj = NOTHING
+    triangles: Obj = NOTHING
     screen: Obj = NOTHING
     fill: Obj = NOTHING
     /// The tiles' two images, and their size.
@@ -161,6 +162,8 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
             c.fill = fill
             let .Some(flat) = pipeline(device, library, c"prim_v", c"flat_f", memory) else { return c }
             c.flat = flat
+            let .Some(triangles) = pipeline(device, library, c"tri_v", c"prim_f", memory) else { return c }
+            c.triangles = triangles
             c.load = load
             c.draw = draw
             c.store = store
@@ -216,6 +219,7 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         Metal.fragment_buffer(e, c.memory, states, 2)
         Metal.fragment_buffer(e, c.memory, pass, 3)
         Metal.fragment_buffer(e, c.memory, places, 4)
+        Metal.fragment_buffer(e, c.memory, 0, 5)
         Metal.scissor(e, part)
         if !fresh {
             Metal.use_pipeline(e, c.load)
@@ -224,8 +228,14 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         let first: u64 = 0
         for k in 0u64..runs.to_u64() {
             let n = peek32(memory + pass + RUNS_AT + k * 8 + 4).to_u64()
-            Metal.use_pipeline(e, if peek32(memory + pass + RUNS_AT + k * 8) == 1 { c.flat } else { c.draw })
-            Metal.draw(e, 3, first * 6, n * 6)
+            let kind = peek32(memory + pass + RUNS_AT + k * 8)
+            Metal.use_pipeline(e, if kind == 1 { c.flat } else if kind == 2 { c.triangles } else { c.draw })
+            // Each run counts its primitives from 0.
+            if k > 0 {
+                Metal.vertex_buffer(e, c.memory, prims + first * PRIM, 1)
+                Metal.fragment_buffer(e, c.memory, prims + first * PRIM, 1)
+            }
+            Metal.draw(e, 3, 0, n * if kind == 2 { 3 } else { 6 })
             first += n
         }
         Metal.use_pipeline(e, c.store)
