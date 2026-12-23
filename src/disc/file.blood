@@ -3,7 +3,6 @@ namespace bcsx2
 
 pub extern service HostFile {
     fn open_file(path: std.ffi.CStr, flags: i32) -> i32 = "open"
-    fn close_file(fd: i32) -> i32 = "close"
 }
 
 /// Where the `size` bytes of a file lie, or 0. What is written there goes into the file.
@@ -12,8 +11,50 @@ pub fn map_file(path: std.ffi.CStr, size: u64, write: bool) -> u64 needs { Host,
     let fd = HostFile.open_file(path, if write { 2 } else { 0 })
     if fd < 0 { return 0 }
     let at = Host.map(0, size, if write { 3 } else { 1 }, 1, fd, 0)
-    let _ = HostFile.close_file(fd)
+    let _ = Host.close(fd)
     if at == std.u64.MAX { 0 } else { at }
+}
+
+// ---- host:, the folder of the program that was started
+
+/// Flags of `open` for looking at a file: never through a link, never waiting for a pipe. They differ by system
+/// and processor.
+fn look_flags(folder: bool) -> i32 {
+    if std.os.target() is .MacOs { return 0x1000104 | (if folder { 0x100000 } else { 0 }) }
+    let arm = is_arm()
+    0x80800 | (if arm { 0x8000 } else { 0x20000 }) | (if folder { if arm { 0x4000 } else { 0x10000 } } else { 0 })
+}
+
+/// Opens a file below `root` for reading: its number and size. Each folder on the way is opened from the one
+/// before, and none may be a link or lead up. So nothing outside is ever reached, even if somebody changes the
+/// folders meanwhile.
+pub fn open_below(root: i32, path: str) -> Option<(i32, u64)> needs { Host } {
+    if root < 0 || path.len() > 1024 { return .None }
+    let names: Vec<str> = []
+    for part in path.replace("\\", "/").split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return .None }
+        names.push(part.clone())
+    }
+    if names.is_empty() { return .None }
+    let at = root
+    for i in 0..names.len() {
+        let last = i + 1 == names.len()
+        let next: i32 = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(names[i]) ?? c""
+            Host.open_in(at, name, look_flags(!last))
+        }
+        if at != root { let _ = Host.close(at) }
+        if next < 0 { return .None }
+        at = next
+    }
+    // Pipes and the like have no size, and an empty file has nothing to read either.
+    let size = Host.seek(at, 0, 2)
+    if size < 0 || size > 0x7fffffff {
+        let _ = Host.close(at)
+        return .None
+    }
+    .Some((at, size.to_u64()))
 }
 
 /// Bytes of a memory card with 8 MB: 16384 pages of 512, each with 16 more to find errors.

@@ -113,6 +113,8 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     let sio = std.mem.replace(mut m.iop.sio, Sio2.new())
     // Starting this processor again leaves the other chips as they are.
     let spu = std.mem.replace(mut m.iop.spu, Spu.new())
+    let folder = m.iop.host_folder
+    for i in 0..m.iop.k.files.len() { if m.iop.k.files[i].kind == .Host { m.file_free(i) } }
     let turning = m.iop.turning
     let alone = m.iop.k.alone
     m.iop = Iop.new()
@@ -122,6 +124,7 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop.disc.stop_reading()
     m.iop.sio = move sio
     m.iop.spu = move spu
+    m.iop.host_folder = folder
     m.iop.k.alone = alone
     m.iop.i_mask = (1u32 << IRQ_DMA) | (1u32 << IRQ_VBLANK) | (1u32 << IRQ_VBLANK_END)
     m.iop.dicr = 0x800000

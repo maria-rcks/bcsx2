@@ -28,6 +28,8 @@ pub struct Iop {
     pub now: u64 = 0
     pub limit: u64 = 0
     pub halted: bool = false
+    /// The folder of the host that programs may read as host:, or -1.
+    pub host_folder: i32 = -1
     /// It is running now, so events need no wake-up from the main loop.
     pub turning: bool = false
     due: [u64; 10] = [NEVER; 10]

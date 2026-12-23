@@ -99,6 +99,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 return 1
             }
         }
+        if !path.is_empty() { m.iop.host_folder = folder_of(path) }
         m.iop_boot()
         if path.is_empty() {
             let program = m.disc_program() ?? ""
@@ -193,6 +194,15 @@ fn out_of_time(since: u64, within: u64) -> bool { within != 0 && std.perf.now_ns
 
 fn save(path: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Fs.write(path, data.to_vec()) catch { _ => std.sys.Stdio.eprintln("bcsx2: can't write $path") }
+}
+
+/// Opens the folder that a program lies in, for what it reads from host:.
+fn folder_of(path: str) -> i32 needs { HostFile } {
+    let folder = std.path.parent(path) ?? "."
+    provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str(if folder.is_empty() { "." } else { folder })? } catch { _ => return -1 }
+        HostFile.open_file(name, 0)
+    }
 }
 
 /// Maps a file and puts it into port `where` for memory cards, or into the disc drive (2).
