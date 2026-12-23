@@ -34,6 +34,11 @@ pub fn Machine.vu_address(mut m: Machine, which: u32) -> u64 needs { Host } { Ho
 
 /// The time that was planned with `Event.Vu` has come.
 pub fn Machine.vu_due(mut m: Machine) needs { std.Unsafe, Host } {
+    let was = m.spend(SPENT_VU)
+    let _ = m.vu_due_work()
+    let _ = m.spend(was)
+}
+fn Machine.vu_due_work(mut m: Machine) needs { std.Unsafe, Host } {
     m.vu_catch_up(0)
     m.vu_catch_up(1)
     for which in 0u32..2u32 {
@@ -44,7 +49,12 @@ pub fn Machine.vu_due(mut m: Machine) needs { std.Unsafe, Host } {
 }
 
 /// Runs unit `which` up to now.
-pub fn Machine.vu_catch_up(mut m: Machine, which: u32) needs { std.Unsafe, Host } { m.vu_run(which, m.cpu.cycles) }
+pub fn Machine.vu_catch_up(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
+    let was = m.spend(SPENT_VU)
+    let _ = m.vu_catch_up_work(which)
+    let _ = m.spend(was)
+}
+fn Machine.vu_catch_up_work(mut m: Machine, which: u32) needs { std.Unsafe, Host } { m.vu_run(which, m.cpu.cycles) }
 
 fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()

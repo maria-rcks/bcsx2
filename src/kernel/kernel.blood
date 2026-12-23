@@ -132,6 +132,7 @@ fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.tlb = m.cpu.tlb
     saved.table = m.cpu.table
     saved.vu0 = m.cpu.vu0
+    saved.cond0 = m.cpu.cond0
     m.cpu = move saved
 }
 
@@ -412,6 +413,7 @@ pub fn Machine.interrupts(mut m: Machine) -> bool {
     } else {
         let cause = dma.trailing_zeros()
         m.dmac.stat &= ~(1u32 << cause)
+        m.dma_condition()
         for h in m.kernel.handlers { if h.on && h.dma && h.cause == cause { calls.push(Call { entry: h.entry, a0: cause, a1: h.arg, a2: 0, gp: h.gp }) } }
     }
     m.run_calls(move calls)

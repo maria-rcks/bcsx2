@@ -155,12 +155,24 @@ pub fn Machine.gs_news(mut m: Machine) {
 /// `n` times 16 bytes at host address `at` for the graphics chip, on path 1, 2 or 3. Says how many
 /// were taken. The rest comes again after `dma_go`.
 pub fn Machine.gif_feed(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let was = m.spend(SPENT_GS)
+    let out = m.gif_feed_work(path, at, n)
+    let _ = m.spend(was)
+    out
+}
+fn Machine.gif_feed_work(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
     let took = m.gs.feed(path, at, n)
     if m.gs.news != 0 || m.gs.gif.come_again { m.gs_news() }
     took
 }
 /// `n` times 16 bytes from the graphics chip's memory to `at`.
 pub fn Machine.gs_download(mut m: Machine, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let was = m.spend(SPENT_GS)
+    let out = m.gs_download_work(at, n)
+    let _ = m.spend(was)
+    out
+}
+fn Machine.gs_download_work(mut m: Machine, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
     m.gs.download(at, n)
     if m.gs.tape.on { m.gs.tape.download(n) }
     n

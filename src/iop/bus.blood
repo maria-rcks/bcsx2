@@ -111,8 +111,13 @@ fn Machine.iop_plan_turn(mut m: Machine) {
     if at < m.queue.due[Event.Iop.slot()] { m.plan_at(.Iop, at) }
 }
 
-@overflow(wrap)
 pub fn Machine.iop_catch_up(mut m: Machine) needs { std.Unsafe, Host } {
+    let was = m.spend(SPENT_IOP)
+    let _ = m.iop_catch_up_work()
+    let _ = m.spend(was)
+}
+@overflow(wrap)
+fn Machine.iop_catch_up_work(mut m: Machine) needs { std.Unsafe, Host } {
     if m.iop.turning { return }
     m.iop.turning = true
     let end = m.cpu.cycles / 8

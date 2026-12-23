@@ -38,6 +38,7 @@ pub struct Machine {
     pub sif: Sif
     pub iop: Iop
     pub frames: u64 = 0
+    pub spent: Spent = Spent {}
     /// How many events and interrupts there were.
     pub events: u64 = 0
     /// Something was read that changes with time alone, such as a timer.
@@ -176,7 +177,28 @@ pub fn Machine.run_compared(mut m: Machine, mut check: Machine, cycles: u64) -> 
             // Where a waiting loop was skipped, the interpreter gets the time after its last round.
             let ran = m.cpu.cycles - (m.jit.skipped - skipped)
             while check.cpu.cycles < ran && !check.stopped { check.interpret_one() }
-            check.cpu.cycles += m.cpu.cycles - ran
+            let rest = m.cpu.cycles - ran
+            if rest > 0 {
+                // It has to stay in that loop by itself too, for some rounds, and end where it began.
+                let top = check.cpu.pc
+                let tried: u64 = 0
+                while tried < rest && tried < 600 && !(tried > 500 && check.cpu.pc == top && check.cpu.next == top + 4) {
+                    check.interpret_one()
+                    tried += 1
+                    if check.cpu.pc < top || check.cpu.pc > top + 72 { return "the loop at ${hex(top)} was skipped at $ran cycles, but it doesn't only wait" }
+                }
+                while tried < rest && !(check.cpu.pc == top && check.cpu.next == top + 4) {
+                    check.interpret_one()
+                    tried += 1
+                }
+                if tried >= rest && !(check.cpu.pc == top && check.cpu.next == top + 4) {
+                    // Too short a wait for whole rounds: the loop's registers may be on their way.
+                    check.cpu.gpr = m.cpu.gpr
+                    check.cpu.pc = m.cpu.pc
+                    check.cpu.next = m.cpu.next
+                }
+                check.cpu.cycles = m.cpu.cycles
+            }
             if check.stopped {
                 // The program ended, or did something that the console wouldn't have gone on after.
                 m.stopped = true
