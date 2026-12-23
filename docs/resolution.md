@@ -4,7 +4,14 @@ The card can draw 2 or 3 times as fine in each direction. 1x stays the default, 
 
 In a window the menu has it as "Sharpness: Original, 2x, 3x", at any time while a game runs. `--scale 2` or `3` begins with it, in the emulator and in `bcsx2 play --card`.
 
-When pictures come late only because of the card, it goes down one step by itself, and the menu says so at the chosen entry. It stays there until something else is chosen. That happens after 6 late pictures within a second, or after 30 if the general shader had to stand in for a pipeline, since that one is slower. What the lower step needs is built beforehand. While the card is behind, pictures are left out, up to 8 in a row, so that the console and its sound go on.
+When the card can't keep up, it goes one step down by itself, and the menu says so at the chosen entry. With room again it comes back up. `src/app/pace.blood` decides that and has the numbers:
+
+- **Down** only for pictures that were late or left out because of the card: 6 within a second, 15 within ten, or 3 within a second when even the card's shortest time of the last 30 pictures is longer than a picture lasts. In the first second it takes 6 of the last 20. The first 15 pictures after each change don't count.
+- **The card's own time alone is no reason.** macOS lowers the clock while there is room, until a picture only just fits. On an M2 the same scene took 7.4 to 17 ms, up and down every 20 pictures, and none was late.
+- **Up** when that shortest time leaves room for the next step. Each try that fails doubles the wait before the next.
+- While the card is behind, pictures are left out, up to 8 in a row, so that the console and its sound go on.
+
+Before the card says that it is there, it draws up to 8 pictures of real size that nobody sees, in memory of its own. And its worker waits up to 30 ms for a missing pipeline. macOS mostly needs one millisecond for it, while the general shader took an M2 seven to ten times as long for a picture, 50 to 60 ms at 2x.
 
 ## The idea: more graphics memories, not larger pictures
 
