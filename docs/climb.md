@@ -125,4 +125,6 @@ What was tried to make its translated code faster, and what it brought. Measured
 | Give the main processor's division a routine of its own, with its numbers in registers, the host's quotient cut off to a float, and one added when the digits say so | floats | 112.0 | 101.2 | yes: the same as the interpreter in 16 million divisions |
 | | the dungeon game | 3.39, on a slower day of the machine | 3.12 | |
 
+On an Apple M2 the last two together took the dungeon game's main processor from 2.71 (3.10) to 2.36 (2.56) ms per picture, median (99%), measured in the order new, old, new. With the graphics card the whole picture went from 3.09 (3.49) to 2.71 (2.92) ms, and none was late. `bench/ee-float.elf` went from 29 to 26 ms.
+
 What the time goes into now: in the dungeon game the largest part is the vector unit's instructions in the main processor's code. About 36 of roughly 85 host instructions for each only make flags that the next one overwrites.
