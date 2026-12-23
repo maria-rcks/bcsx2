@@ -389,5 +389,10 @@ pub fn Vu.freeze(mut v: Vu) {
     let clips = v.clip_new
     for i in 0..v.mac_end - v.mac_first { v.stand_for(i, macs[(v.mac_first + i) & 7]) }
     for i in 0..v.clip_end - v.clip_first { v.clip_new[i & 7] = clips[(v.clip_first + i) & 7] }
+    // From here on `held` says what is on its way, and nobody may deliver it a second time.
+    v.mac_first = v.mac_end
+    v.clip_first = v.clip_end
+    v.q_at = 0
+    v.p_at = 0
     v.frozen = true
 }

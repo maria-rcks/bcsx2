@@ -219,6 +219,11 @@ pub fn Machine.cop2(mut m: Machine, op: u32, pc: u32) -> bool needs { std.Unsafe
     // With the interlock bit it waits for the program, and moving into VU0 waits for its M bit too.
     if (op & 1) != 0 && !m.vu0_wait(pc, rs == 5 || rs == 6) { return true }
     m.vu_catch_up(0)
+    if !m.vu.unit[0].running {
+        // A quotient may have arrived meanwhile.
+        if m.vu.unit[0].time < m.cpu.cycles { m.vu.unit[0].time = m.cpu.cycles }
+        m.vu.unit[0].settle()
+    }
     match rs {
         1 => m.cpu.set_q(rt, m.vu.unit[0].quadword(rd))
         2 => {

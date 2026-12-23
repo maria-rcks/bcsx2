@@ -74,7 +74,8 @@ fn Work.q_leave(mut w: Work) -> bool {
         return false
     }
     let state = w.vu0()
-    w.a.imm(w.a.plan.t0, (w.q_due - w.done).to_u64())
+    // The block counts the cycles before an instruction, and the interpreter also its own.
+    w.a.imm(w.a.plan.t0, (w.q_due - w.done + 1).to_u64())
     w.a.word_at(true, w.a.plan.t0, state, VU_Q_SOON)
     true
 }
