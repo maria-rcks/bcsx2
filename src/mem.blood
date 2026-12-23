@@ -14,6 +14,13 @@ pub shareable extern service Host {
     fn copy_in(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
     fn compare(a: u64, b: u64, len: u64) -> i32 = "memcmp"
     fn fill(to: u64, byte: i32, len: u64) -> u64 = "memset"
+    fn open_in(folder: i32, name: std.ffi.CStr, flags: i32) -> i32 = "openat"
+    fn read_at(fd: i32, to: u64, len: u64, off: i64) -> i64 = "pread"
+    fn read_into(fd: i32, @ptr mut to: [u8], len: u64, off: i64) -> i64 = "pread"
+    fn seek(fd: i32, off: i64, from: i32) -> i64 = "lseek"
+    fn close(fd: i32) -> i32 = "close"
+    /// The address of a vector unit's state, for machine code. Copies nothing when `len` is 0.
+    fn vu_address(mut vu: Vu, from: u64, len: u64) -> u64 = "memcpy"
     // The system's lock and condition, for threads that have had nothing to do for a while.
     fn lock_init(m: u64, how: u64) -> i32 = "pthread_mutex_init"
     fn lock(m: u64) -> i32 = "pthread_mutex_lock"

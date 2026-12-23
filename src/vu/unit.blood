@@ -11,13 +11,14 @@ const LATENCY: u64 = 4
 /// Why a unit returned to the machine.
 @derive(Copy, Eq) pub enum Halt { Time, Ended, Kick, Window }
 
+/// Laid out for machine code: the first fields have fixed places, named below.
+@repr(C)
 pub struct Vu {
-    /// 0 or 1.
-    pub which: u32
     /// Register `r`, field `f` (x, y, z, w) is at `r * 4 + f`.
     pub vf: [u32; 128] = [0; 128]
-    pub vi: [u32; 16] = [0; 16]
     pub acc: [u32; 4] = [0; 4]
+    /// 16 bits each.
+    pub vi: [u32; 16] = [0; 16]
     pub q: u32 = 0
     pub p: u32 = 0
     pub i: u32 = 0
@@ -27,11 +28,23 @@ pub struct Vu {
     pub status: u32 = 0
     pub mac: u32 = 0
     pub clip: u32 = 0
+    /// Not 0 while a program runs.
+    pub running: bool = false
+    /// The result of the divider, and when it is there, or 0 for none.
+    q_new: u32 = 0
+    q_at: u64 = 0
+    q_flags: u32 = 0
+    p_new: u32 = 0
+    p_at: u64 = 0
+    /// Room for machine code, and the numbers it needs, each four times.
+    spare: [u32; 64] = [0; 64]
+    numbers: [u32; 32] = VU_NUMBERS
+    /// 0 or 1.
+    pub which: u32
     /// The instruction to run now and the one after it, counted in pairs of 8 bytes.
     pub pc: u32 = 0
     pub next: u32 = 1
     pub time: u64 = 0
-    pub running: bool = false
     /// The last value of CMSAR1.
     pub started_at: u32 = 0
     /// The program ends after the next instruction.
@@ -57,12 +70,6 @@ pub struct Vu {
     clip_new: [u32; 8] = [0; 8]
     clip_first: u64 = 0
     clip_end: u64 = 0
-    /// The result of the divider and of the elementary functions, or time 0 for none.
-    q_at: u64 = 0
-    q_new: u32 = 0
-    q_flags: u32 = 0
-    p_at: u64 = 0
-    p_new: u32 = 0
     /// The last calculation with whole numbers: a branch right after it still sees the old value.
     late_at: u64 = 0
     late: u32 = 0
@@ -75,6 +82,36 @@ pub struct Vu {
     /// VU0 reaches VU1's registers through its data memory. The machine does that access.
     pub window: u32 = 0
 }
+
+/// Places in `Vu`, in bytes. Vector register r is at 16 * r.
+pub const VU_ACC: u32 = 512
+pub const VU_VI: u32 = 528
+pub const VU_Q: u32 = 592
+pub const VU_P: u32 = 596
+pub const VU_I: u32 = 600
+pub const VU_R: u32 = 604
+pub const VU_STATUS: u32 = 608
+pub const VU_MAC: u32 = 612
+pub const VU_CLIP: u32 = 616
+pub const VU_RUNNING: u32 = 620
+pub const VU_Q_NEW: u32 = 624
+/// 64 bits, 0 when no quotient is on its way.
+pub const VU_Q_AT: u32 = 632
+const VU_SPARE: u32 = 656
+const VU_23: u32 = 912
+const VU_LIMIT: u32 = 928
+const VU_MANTISSA: u32 = 944
+const VU_HIDDEN: u32 = 960
+const VU_126: u32 = 976
+const VU_ONE: u32 = 992
+/// The powers of two of the fixed-point formats, down and up, one word each.
+const VU_DOWN: u32 = 1008
+const VU_UP: u32 = 1024
+const VU_NUMBERS: [u32; 32] = [
+    23, 23, 23, 23, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7fffff, 0x7fffff, 0x7fffff, 0x7fffff,
+    0x800000, 0x800000, 0x800000, 0x800000, 126, 126, 126, 126, 1, 1, 1, 1,
+    0x3f800000, 0x3d800000, 0x39800000, 0x38000000, 0x3f800000, 0x41800000, 0x45800000, 0x47000000
+]
 
 pub fn Vu.new(which: u32) -> Vu {
     let v = Vu { which }
@@ -96,6 +133,10 @@ pub fn Vu.start(mut v: Vu, pc: u32, now: u64) {
     if now > v.time { v.time = now }
     v.running = true
     v.ending = false
+    // Whatever was written before has arrived by now.
+    v.ready = [0; 128]
+    v.ready_i = [0; 16]
+    v.late = 0
     v.released = false
     v.stopped_by = 0
 }

@@ -11,6 +11,8 @@ const MAGIC: u64 = 0x32787363626a6974
 
 pub extern service Code {
     @indirect fn visit(at: u64, mut cpu: Cpu, memory: u64, left: i64, code: u64) -> u64
+    /// The same for other state than the main processor's: its address in the host.
+    @indirect fn visit_state(at: u64, state: u64, memory: u64, left: i64, code: u64) -> u64
 }
 pub extern service Signals {
     fn sigaction(signal: i32, @ptr act: [u64], old: u64) -> i32 = "sigaction"
@@ -38,6 +40,8 @@ pub struct Jit {
     end: u64 = 0
     find: u64 = 0
     lost: u64 = 0
+    /// The same for four floats at once, `vu_carry_routine`.
+    vu_lost: u64 = 0
     first: u64 = 0
     table: u64 = 0
     faults: u64 = 0
@@ -82,6 +86,7 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     m.jit.table = table
     m.jit.faults = (area + FAULT_STACK - 1) & ~(FAULT_STACK - 1)
     m.cpu.table = table
+    m.cpu.vu0 = m.vu_address(0)
     poke64(m.jit.faults, MAGIC)
     poke64(m.jit.faults + 8, base)
     poke64(m.jit.faults + 16, 0)
@@ -128,10 +133,13 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     a.aim(last, end)
     let lost = a.here()
     a.lost_carry_routine()
+    let vu_lost = a.here()
+    a.vu_carry_routine()
     m.write_code(base, a.out)
     m.jit.end = base + end.to_u64()
     m.jit.find = base + find.to_u64()
     m.jit.lost = base + lost.to_u64()
+    m.jit.vu_lost = base + vu_lost.to_u64()
     // The shared pieces come first, the blocks behind them.
     m.jit.first = (a.out.len() + 63) & ~63u64
     m.jit.used = m.jit.first
@@ -172,6 +180,8 @@ fn Machine.connect(mut m: Machine, at: u64, to: u64) needs { Host, CacheLinux, C
     m.write_code(at, out)
 }
 
+/// Drops all translated code, also that of the vector units: it lies in the same memory. Whoever
+/// keeps a list of blocks compares `m.jit.resets` with the value from when it was made.
 fn Machine.forget_all(mut m: Machine) needs { std.Unsafe, Host } {
     m.jit.used = m.jit.first
     m.jit.blocks.clear()
@@ -228,7 +238,7 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     for s in t.sites { m.jit.sites.push(Far { at: at + s.at.to_u64(), pc: s.stub }) }
     // Jumps out of the block need its place.
     let code = std.mem.take(mut t.code)
-    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32)] {
+    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32), (t.vu_losts.clone(), m.jit.vu_lost, 0x94000000u32)] {
         for from in list {
             let here = at + from.to_u64()
             if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(arm, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }

@@ -131,7 +131,7 @@ fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.perf_since = m.cpu.perf_since
     saved.tlb = m.cpu.tlb
     saved.table = m.cpu.table
-    saved.host_floats = m.cpu.host_floats
+    saved.vu0 = m.cpu.vu0
     m.cpu = move saved
 }
 
@@ -392,18 +392,18 @@ fn Machine.switch_handlers(mut m: Machine, dma: bool, cause: u32, on: bool) {
     for h in mut m.kernel.handlers { if h.dma == dma && h.cause == cause { h.on = on } }
 }
 
-/// Starts the handlers of whatever is pending, if interrupts are allowed now.
+/// Starts the handlers of whatever is pending, if interrupts are allowed now. True when one has to
+/// wait for the instruction after a branch: then the caller comes back right behind it.
 @overflow(wrap)
-pub fn Machine.interrupts(mut m: Machine) {
-    if m.kernel.in_handler { return }
+pub fn Machine.interrupts(mut m: Machine) -> bool {
+    if m.kernel.in_handler { return false }
     let status = m.cpu.cop0[12]
     let idle = m.kernel.idle()
-    if !idle && (status & 0x10007) != 0x10001 { return }
-    // Between a branch and the instruction after it, wait one more.
-    if !idle && m.cpu.next != m.cpu.pc + 4 { return }
+    if !idle && (status & 0x10007) != 0x10001 { return false }
     let intc = m.intc_stat & m.intc_mask
     let dma = m.dmac.stat & (m.dmac.stat >> 16) & 0x63ff
-    if intc == 0 && dma == 0 { return }
+    if intc == 0 && dma == 0 { return false }
+    if !idle && m.cpu.next != m.cpu.pc + 4 { return true }
     let calls: Vec<Call> = []
     if intc != 0 {
         let cause = intc.trailing_zeros()
@@ -415,6 +415,7 @@ pub fn Machine.interrupts(mut m: Machine) {
         for h in m.kernel.handlers { if h.on && h.dma && h.cause == cause { calls.push(Call { entry: h.entry, a0: cause, a1: h.arg, a2: 0, gp: h.gp }) } }
     }
     m.run_calls(move calls)
+    false
 }
 
 fn Machine.run_calls(mut m: Machine, move calls: Vec<Call>) {

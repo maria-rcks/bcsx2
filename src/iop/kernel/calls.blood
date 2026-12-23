@@ -18,7 +18,7 @@ const LIBRARY_VERSIONS: [u32; 30] = [
 ]
 const LIBRARY_SIZES: [u32; 30] = [
     16, 16, 28, 10, 34, 20, 40, 26, 46, 18
-    50, 16, 14, 14, 16, 14, 10, 21, 32, 15
+    50, 16, 14, 14, 16, 14, 10, 24, 32, 15
     36, 34, 120, 22, 64, 28, 4, 8, 32, 6,
 ]
 /// Libraries that are only there after a program has loaded their module from the ROM.
@@ -39,7 +39,7 @@ const CALL_THREAD_END: u32 = 2
 @derive(Copy, Eq) pub enum After {
     /// Its answer is the answer.
     Answer
-    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded, CardDone
+    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded
 }
 /// One function of a module that we called, or a pause of ours, and where the thread goes on.
 @derive(Copy) pub struct Frame { pub after: After, pub ra: u32 = 0, pub sp: u32 = 0, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0 }
@@ -111,6 +111,10 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     let now = m.cpu.cycles / 8
     let disc = std.mem.replace(mut m.iop.disc, Drive.new())
     let sio = std.mem.replace(mut m.iop.sio, Sio2.new())
+    // Starting this processor again leaves the other chips as they are.
+    let spu = std.mem.replace(mut m.iop.spu, Spu.new())
+    let folder = m.iop.host_folder
+    for i in 0..m.iop.k.files.len() { if m.iop.k.files[i].kind == .Host { m.file_free(i) } }
     let turning = m.iop.turning
     let alone = m.iop.k.alone
     m.iop = Iop.new()
@@ -119,6 +123,8 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop.disc = move disc
     m.iop.disc.stop_reading()
     m.iop.sio = move sio
+    m.iop.spu = move spu
+    m.iop.host_folder = folder
     m.iop.k.alone = alone
     m.iop.i_mask = (1u32 << IRQ_DMA) | (1u32 << IRQ_VBLANK) | (1u32 << IRQ_VBLANK_END)
     m.iop.dicr = 0x800000
@@ -271,7 +277,6 @@ fn Machine.frame_end(mut m: Machine) needs { std.Unsafe, Host } {
         .FileDone => m.file_done(f, x)
         .Loaded => m.module_loaded(f)
         .ElfLoaded => m.elf_loaded(f)
-        .CardDone => m.card_done(f)
     }
 }
 

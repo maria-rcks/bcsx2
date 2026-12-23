@@ -1,0 +1,346 @@
+/// The shared assembler's operations on 128-bit registers, for the main processor's 128-bit
+/// instructions and for the vector units. d = n op m everywhere, and d may be n or m. Vector
+/// registers 0 to 5 are free on both hosts for the length of one instruction. An operation that uses
+/// one of them says so.
+namespace bcsx2
+
+/// An instruction of x86-64 with three operands: prefix (0 none, 1 66, 2 F3, 3 F2), opcode table
+/// (1 0F, 2 0F38, 3 0F3A), opcode, registers.
+@overflow(wrap)
+fn Asm.vex(mut a: Asm, pp: u32, table: u32, op: u32, d: u32, n: u32, m: u32) {
+    a.b(0xc4)
+    a.b((if d < 8 { 0x80u32 } else { 0 }) | 0x40 | (if m < 8 { 0x20u32 } else { 0 }) | table)
+    a.b(((~n & 15) << 3) | pp)
+    a.b(op)
+    a.b(0xc0 | ((d & 7) << 3) | (m & 7))
+}
+/// A shift by a constant, which has its result where others have the first operand.
+fn Asm.vex_shift(mut a: Asm, op: u32, ext: u32, d: u32, n: u32, by: u32) {
+    a.vex(1, 1, op, ext, d, n)
+    a.b(by)
+}
+
+@derive(Copy, Eq) pub enum Vop {
+    Add, Sub, AddS, SubS, AddU, SubU, Greater, Equal, Max, Min, And, Or, Xor, AndNot
+    /// The low or the high halves of both, in turn: n0 m0 n1 m1 ...
+    WeaveLow, WeaveHigh
+    FAdd, FSub, FMul, FMax, FMin, FGreater, FGreaterEqual, FEqual
+}
+
+/// d = n op m on parts of size `part`: 0 bytes, 1 halves, 2 words, 3 doublewords. Sums and differences of words with a limit aren't here for
+/// x86-64: see `q_word_limit`. AndNot is n and not m.
+@overflow(wrap)
+pub fn Asm.q(mut a: Asm, op: Vop, part: u32, d: u32, n: u32, m: u32) {
+    if a.arm {
+        let size = part << 22
+        let code: u32 = match op {
+            .Add => 0x4e208400 | size, .Sub => 0x6e208400 | size
+            .AddS => 0x4e200c00 | size, .SubS => 0x4e202c00 | size, .AddU => 0x6e200c00 | size, .SubU => 0x6e202c00 | size
+            .Greater => 0x4e203400 | size, .Equal => 0x6e208c00 | size, .Max => 0x4e206400 | size, .Min => 0x4e206c00 | size
+            .And => 0x4e201c00, .Or => 0x4ea01c00, .Xor => 0x6e201c00, .AndNot => 0x4e601c00
+            .WeaveLow => 0x4e003800 | size, .WeaveHigh => 0x4e007800 | size
+            .FAdd => 0x4e20d400, .FSub => 0x4ea0d400, .FMul => 0x6e20dc00, .FMax => 0x4e20f400, .FMin => 0x4ea0f400
+            .FGreater => 0x6ea0e400, .FGreaterEqual => 0x6e20e400, .FEqual => 0x4e20e400
+        }
+        return a.rrr(code, d, n, m)
+    }
+    let p = part & 3
+    match op {
+        .Add => a.vex(1, 1, match p { 0 => 0xfc, 1 => 0xfd, 2 => 0xfe, _ => 0xd4 }, d, n, m)
+        .Sub => a.vex(1, 1, match p { 0 => 0xf8, 1 => 0xf9, 2 => 0xfa, _ => 0xfb }, d, n, m)
+        .AddS => a.vex(1, 1, if p == 0 { 0xec } else { 0xed }, d, n, m)
+        .SubS => a.vex(1, 1, if p == 0 { 0xe8 } else { 0xe9 }, d, n, m)
+        .AddU => a.vex(1, 1, if p == 0 { 0xdc } else { 0xdd }, d, n, m)
+        .SubU => a.vex(1, 1, if p == 0 { 0xd8 } else { 0xd9 }, d, n, m)
+        .Greater => a.vex(1, 1, 0x64 + p, d, n, m)
+        .Equal => a.vex(1, 1, 0x74 + p, d, n, m)
+        .Max => if p == 1 { a.vex(1, 1, 0xee, d, n, m) } else { a.vex(1, 2, if p == 0 { 0x3c } else { 0x3d }, d, n, m) }
+        .Min => if p == 1 { a.vex(1, 1, 0xea, d, n, m) } else { a.vex(1, 2, if p == 0 { 0x38 } else { 0x39 }, d, n, m) }
+        .And => a.vex(1, 1, 0xdb, d, n, m)
+        .Or => a.vex(1, 1, 0xeb, d, n, m)
+        .Xor => a.vex(1, 1, 0xef, d, n, m)
+        .AndNot => a.vex(1, 1, 0xdf, d, m, n)
+        .WeaveLow => a.vex(1, 1, if p == 3 { 0x6c } else { 0x60 + p }, d, n, m)
+        .WeaveHigh => a.vex(1, 1, if p == 3 { 0x6d } else { 0x68 + p }, d, n, m)
+        .FAdd => a.vex(0, 1, 0x58, d, n, m)
+        .FSub => a.vex(0, 1, 0x5c, d, n, m)
+        .FMul => a.vex(0, 1, 0x59, d, n, m)
+        .FMax => a.vex(0, 1, 0x5f, d, n, m)
+        .FMin => a.vex(0, 1, 0x5d, d, n, m)
+        // cmpps with the operands turned round: m < n, m <= n
+        .FGreater => {
+            a.vex(0, 1, 0xc2, d, m, n)
+            a.b(1)
+        }
+        .FGreaterEqual => {
+            a.vex(0, 1, 0xc2, d, m, n)
+            a.b(2)
+        }
+        .FEqual => {
+            a.vex(0, 1, 0xc2, d, n, m)
+            a.b(0)
+        }
+    }
+}
+
+pub fn Asm.q_mov(mut a: Asm, d: u32, n: u32) { if d != n { if a.arm { a.rrr(0x4ea01c00, d, n, n) } else { a.sse(0, 0x28, false, d, n) } } }
+pub fn Asm.q_zero(mut a: Asm, d: u32) { a.q(.Xor, 0, d, d, d) }
+
+/// Each part moved by a constant. Not for bytes.
+@overflow(wrap)
+pub fn Asm.q_shift(mut a: Asm, how: Shift, part: u32, d: u32, n: u32, by: u32) {
+    if by == 0 { return a.q_mov(d, n) }
+    let bits = 8u32 << part
+    if a.arm {
+        let nd = (n << 5) | d
+        return match how {
+            .Left => a.i(0x4f005400 | ((bits + by) << 16) | nd)
+            .Right => a.i(0x6f000400 | ((bits * 2 - by) << 16) | nd)
+            .Signed => a.i(0x4f000400 | ((bits * 2 - by) << 16) | nd)
+        }
+    }
+    a.vex_shift(0x70 + part, match how { .Left => 6, .Right => 2, .Signed => 4 }, d, n, by)
+}
+
+/// d = bytes `by` to `by` + 15 of m above n: the low end of n is dropped.
+@overflow(wrap)
+pub fn Asm.q_funnel(mut a: Asm, d: u32, n: u32, m: u32, by: u32) {
+    if a.arm { return a.i(0x6e000000 | (m << 16) | ((by & 15) << 11) | (n << 5) | d) }
+    a.vex(1, 3, 0x0f, d, m, n)
+    a.b(by & 15)
+}
+
+/// The two doublewords as whole numbers in t0 and t1 on the way: d = lo, hi.
+pub fn Asm.q_const(mut a: Asm, d: u32, lo: u64, hi: u64) {
+    let t = a.plan.t0
+    a.imm(t, lo)
+    a.double_of_bits(d, t)
+    if hi == 0 { return }
+    if hi != lo { a.imm(t, hi) }
+    a.q_insert(d, t, 1)
+}
+/// Puts whole-number register `s` into doubleword `i` of d.
+pub fn Asm.q_insert(mut a: Asm, d: u32, s: u32, i: u32) {
+    if a.arm { return a.i((if i == 0 { 0x4e081c00u32 } else { 0x4e181c00 }) | (s << 5) | d) }
+    // pinsrq d, s, i
+    a.b(0x66)
+    a.b(0x48 | ((d >> 3) << 2) | (s >> 3))
+    for x in [0x0fu32, 0x3au32, 0x22u32, 0xc0u32 | ((d & 7) << 3) | (s & 7), i] { a.b(x) }
+}
+
+/// Byte `i` of d is byte `at[i]` of n. Uses register 5 and t0.
+@overflow(wrap)
+pub fn Asm.q_pick(mut a: Asm, d: u32, n: u32, at: [u8; 16]) {
+    let half: [u64; 2] = [0; 2]
+    for i in 0u64..16u64 { half[i >> 3] |= at[i].to_u64() << ((i & 7) * 8) }
+    a.q_const(5, half[0], half[1])
+    if a.arm { a.rrr(0x4e000000, d, n, 5) } else { a.vex(1, 2, 0x00, d, n, 5) }
+}
+/// Word `i` of d is word `at[i]` of n.
+@overflow(wrap)
+pub fn Asm.q_words(mut a: Asm, d: u32, n: u32, at: [u32; 4]) {
+    if !a.arm {
+        a.vex(1, 1, 0x70, d, 0, n)
+        return a.b((at[0] & 3) | ((at[1] & 3) << 2) | ((at[2] & 3) << 4) | ((at[3] & 3) << 6))
+    }
+    if at[0] == at[1] && at[1] == at[2] && at[2] == at[3] { return a.i(0x4e040400 | ((at[0] & 3) << 19) | (n << 5) | d) }
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0u32..16u32 { bytes[i.to_u64()] = (at[(i / 4).to_u64()] * 4 + (i & 3)).to_u8() }
+    a.q_pick(d, n, bytes)
+}
+
+/// d = the parts of n where m has ones and those of o where it has zeros. d may be m, not n or o.
+pub fn Asm.q_choose(mut a: Asm, d: u32, m: u32, n: u32, o: u32) {
+    if a.arm {
+        a.q_mov(d, m)
+        return a.rrr(0x6e601c00, d, n, o)
+    }
+    // vpblendvb d, o, n, m
+    a.vex(1, 3, 0x4c, d, o, n)
+    a.b(m << 4)
+}
+/// d = the words of n whose bit is set in `mask` (bit 0 is the lowest word), and else those of d.
+@overflow(wrap)
+pub fn Asm.q_blend_words(mut a: Asm, d: u32, n: u32, mask: u32) {
+    if !a.arm {
+        let halves: u32 = 0
+        for i in 0u32..4u32 { if ((mask >> i) & 1) != 0 { halves |= 3u32 << (i * 2) } }
+        a.vex(1, 3, 0x0e, d, d, n)
+        return a.b(halves)
+    }
+    if mask == 15 { return a.q_mov(d, n) }
+    for i in 0u32..4u32 { if ((mask >> i) & 1) != 0 { a.i(0x6e000400 | ((i * 8 + 4) << 16) | ((i * 4) << 11) | (n << 5) | d) } }
+}
+
+/// The low halves of the words, or bytes of the halves, of n and then of m. Uses registers 3 and 4.
+@overflow(wrap)
+pub fn Asm.q_pack(mut a: Asm, part: u32, d: u32, n: u32, m: u32) {
+    if a.arm { return a.rrr(0x4e001800 | (part << 22), d, n, m) }
+    if part == 2 {
+        a.vex(0, 1, 0xc6, d, n, m)
+        return a.b(0x88)
+    }
+    // Cut each to its low part first, so that the limits of the packing instruction don't matter.
+    let up: u32 = if part == 1 { 16 } else { 8 }
+    let how: Shift = if part == 1 { .Signed } else { .Right }
+    a.q_shift(.Left, part + 1, 3, n, up)
+    a.q_shift(how, part + 1, 3, 3, up)
+    a.q_shift(.Left, part + 1, 4, m, up)
+    a.q_shift(how, part + 1, 4, 4, up)
+    a.vex(1, 1, if part == 1 { 0x6b } else { 0x67 }, d, 3, 4)
+}
+
+/// The size of each signed half or word, where the most negative one becomes the largest. Uses
+/// registers 4 and 5.
+pub fn Asm.q_abs(mut a: Asm, part: u32, d: u32, n: u32) {
+    if a.arm { return a.i(0x4e207800 | (part << 22) | (n << 5) | d) }
+    a.vex(1, 2, if part == 1 { 0x1d } else { 0x1e }, 4, 0, n)
+    // Only that one still has its sign, and all ones are below it.
+    a.q_shift(.Signed, part, 5, 4, if part == 1 { 15 } else { 31 })
+    a.q(.Add, part, d, 4, 5)
+}
+
+/// Words added or taken away with a limit. Uses registers 2 to 5.
+pub fn Asm.q_word_limit(mut a: Asm, op: Vop, d: u32, n: u32, m: u32) {
+    if a.arm { return a.q(op, 2, d, n, m) }
+    match op {
+        .AddU => {
+            // min(n, ~m) + m
+            a.q(.Equal, 2, 5, 5, 5)
+            a.q(.Xor, 0, 5, 5, m)
+            a.vex(1, 2, 0x3b, 5, n, 5)
+            a.q(.Add, 2, d, 5, m)
+        }
+        .SubU => {
+            // max(n, m) - m
+            a.vex(1, 2, 0x3f, 5, n, m)
+            a.q(.Sub, 2, d, 5, m)
+        }
+        _ => {
+            let adds = op == .AddS
+            a.q(if adds { .Add } else { .Sub }, 2, 3, n, m)
+            // It went over where the sign of the result is wrong: other than n's, and for a sum other
+            // than m's, for a difference with n and m unlike.
+            a.q(.Xor, 0, 4, n, 3)
+            a.q(.Xor, 0, 5, if adds { 3 } else { n }, m)
+            a.q(.And, 0, 4, 4, 5)
+            a.q_shift(.Signed, 2, 4, 4, 31)
+            // The limit is 0x7fffffff, or one more for a negative n: 0x7fffffff xor n's sign.
+            a.q_shift(.Signed, 2, 5, n, 31)
+            a.q(.Equal, 2, 2, 2, 2)
+            a.q_shift(.Right, 2, 2, 2, 1)
+            a.q(.Xor, 0, 5, 5, 2)
+            a.vex(1, 3, 0x4c, d, 3, 5)
+            a.b(4u32 << 4)
+        }
+    }
+}
+
+/// Halves 0 to 3 (`high` false) or 4 to 7, multiplied to words. Uses register 5.
+pub fn Asm.q_multiply_halves(mut a: Asm, high: bool, d: u32, n: u32, m: u32) {
+    if a.arm { return a.rrr(if high { 0x4e60c000 } else { 0x0e60c000 }, d, n, m) }
+    a.vex(1, 1, 0xd5, 5, n, m)
+    a.vex(1, 1, 0xe5, d, n, m)
+    a.q(if high { .WeaveHigh } else { .WeaveLow }, 1, d, 5, d)
+}
+/// Words 0 and 2 of n between words 0 and 2 of m, or (`odd`) 1 and 3. Uses register 5.
+pub fn Asm.q_pairs(mut a: Asm, odd: bool, d: u32, n: u32, m: u32) {
+    if a.arm { return a.rrr(if odd { 0x4e806800 } else { 0x4e802800 }, d, n, m) }
+    if odd {
+        a.q_shift(.Right, 3, 5, n, 32)
+        a.vex(1, 3, 0x0e, d, 5, m)
+    } else {
+        a.q_shift(.Left, 3, 5, m, 32)
+        a.vex(1, 3, 0x0e, d, n, 5)
+    }
+    a.b(0xcc)
+}
+/// Four whole numbers to floats, cut off while translated code runs, and floats to whole numbers.
+/// Past the limits the hosts differ: arm64 stays at the limit, x86-64 gives 0x80000000.
+pub fn Asm.q_from_int(mut a: Asm, d: u32, n: u32) { if a.arm { a.i(0x4e21d800 | (n << 5) | d) } else { a.vex(0, 1, 0x5b, d, 0, n) } }
+pub fn Asm.q_to_int(mut a: Asm, d: u32, n: u32) { if a.arm { a.i(0x4ea1b800 | (n << 5) | d) } else { a.vex(2, 1, 0x5b, d, 0, n) } }
+
+/// Between a vector register and the console's registers at `off`, which is a multiple of 16.
+@overflow(wrap)
+pub fn Asm.q_get(mut a: Asm, d: u32, off: u32) { if a.arm { a.i(0x3dc00000 | ((off / 16) << 10) | (a.plan.cpu << 5) | d) } else { a.xs(false, 0x0f10, d, off) } }
+@overflow(wrap)
+pub fn Asm.q_put(mut a: Asm, s: u32, off: u32) { if a.arm { a.i(0x3d800000 | ((off / 16) << 10) | (a.plan.cpu << 5) | s) } else { a.xs(false, 0x0f11, s, off) } }
+/// Between a vector register and the console's memory at the address set before. Returns where the
+/// instruction is that can fault.
+pub fn Asm.q_load(mut a: Asm, d: u32) -> u32 {
+    let at = a.here()
+    if a.arm { a.rrr(0x3ce04800, d, a.plan.mem, 16) } else { a.xm(0, false, false, 0x0f10, d) }
+    at
+}
+pub fn Asm.q_store(mut a: Asm, s: u32) -> u32 {
+    let at = a.here()
+    if a.arm { a.rrr(0x3ca04800, s, a.plan.mem, 16) } else { a.xm(0, false, false, 0x0f11, s) }
+    at
+}
+
+// ---- For the vector units
+
+/// The low 32 bits of each product of words.
+pub fn Asm.q_multiply_words(mut a: Asm, d: u32, n: u32, m: u32) { if a.arm { a.rrr(0x4ea09c00, d, n, m) } else { a.vex(1, 2, 0x40, d, n, m) } }
+
+/// Each word of n moved by the word of m in the same place. From 32 on the result is 0, or for
+/// `Signed` all sign. Uses registers 4 and 5.
+pub fn Asm.q_shift_each(mut a: Asm, how: Shift, d: u32, n: u32, m: u32) {
+    if !a.arm { return a.vex(1, 2, match how { .Left => 0x47, .Right => 0x45, .Signed => 0x46 }, d, n, m) }
+    // arm64 looks only at the low byte, as a signed number, and moves right for a negative one. So
+    // hold the count at 32 first: movi v5.4s, #32; umin v4.4s, m, v5
+    a.i(0x4f010405)
+    a.rrr(0x6ea06c00, 4, m, 5)
+    if how != .Left { a.i(0x6ea0b800 | (4u32 << 5) | 4) }
+    // ushl or sshl
+    a.rrr(if how == .Signed { 0x4ea04400 } else { 0x6ea04400 }, d, n, 4)
+}
+
+/// Between a vector register and memory of the host at whole-number register `base` plus `off`, a
+/// multiple of 16 below 65536.
+@overflow(wrap)
+pub fn Asm.q_get_at(mut a: Asm, d: u32, base: u32, off: u32) { if a.arm { a.i(0x3dc00000 | ((off / 16) << 10) | (base << 5) | d) } else { a.x_at(0, 0x0f10, d, base, off) } }
+@overflow(wrap)
+pub fn Asm.q_put_at(mut a: Asm, s: u32, base: u32, off: u32) { if a.arm { a.i(0x3d800000 | ((off / 16) << 10) | (base << 5) | s) } else { a.x_at(0, 0x0f11, s, base, off) } }
+/// One word of memory at `base` plus `off`, a multiple of 4 below 4096, into all four. Uses t0.
+@overflow(wrap)
+pub fn Asm.q_get_all(mut a: Asm, d: u32, base: u32, off: u32) {
+    if a.arm {
+        // ldr s, then dup
+        a.i(0xbd400000 | ((off / 4) << 10) | (base << 5) | d)
+        return a.q_words(d, d, [0, 0, 0, 0])
+    }
+    a.x_at(0xf3, 0x0f10, d, base, off)
+    a.q_words(d, d, [0, 0, 0, 0])
+}
+/// An instruction of x86-64 with a register and memory at `base` plus `off`.
+@overflow(wrap)
+fn Asm.x_at(mut a: Asm, before: u32, op: u32, reg: u32, base: u32, off: u32) {
+    if before != 0 { a.b(before) }
+    let rex = 0x40 | ((reg >> 3) << 2) | (base >> 3)
+    if rex != 0x40 { a.b(rex) }
+    a.b(op >> 8)
+    a.b(op)
+    a.b(0x80 | ((reg & 7) << 3) | (base & 7))
+    if (base & 7) == 4 { a.b(0x24) }
+    a.out.push_u32_le(off)
+}
+
+/// d = the sign bits of the four words of n, that of word 0 lowest. Uses registers 4 and 5, and t1 on arm64.
+@overflow(wrap)
+pub fn Asm.q_signs(mut a: Asm, d: u32, n: u32) {
+    if !a.arm {
+        // movmskps
+        return a.sse(0, 0x50, false, d, n)
+    }
+    // Each sign becomes a one in the place it is wanted, and the four are added up.
+    a.imm(17, 0x0000000100000000)
+    a.double_of_bits(5, 17)
+    a.imm(17, 0x0000000300000002)
+    a.q_insert(5, 17, 1)
+    a.i(0x6f210400 | (n << 5) | 4)
+    a.rrr(0x6ea04400, 4, 4, 5)
+    // addv s4, v4.4s; fmov w, s4
+    a.i(0x4eb1b800 | (4u32 << 5) | 4)
+    a.i(0x1e260000 | (4u32 << 5) | d)
+}

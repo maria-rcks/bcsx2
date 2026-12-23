@@ -1,0 +1,427 @@
+/// The main processor's 128-bit instructions in machine code. A register of the console can be kept
+/// in one of ours for whole numbers (its low half) or in a vector register (all of it). Only one of
+/// the two may be newer than the console's memory for it.
+namespace bcsx2
+
+const Q_MOST: u64 = 8
+const Q_ARM: [u32; 8] = [26, 27, 28, 29, 30, 31, 6, 7]
+const Q_X64: [u32; 8] = [12, 13, 14, 15, 0, 0, 0, 0]
+fn Work.q_pool(w: Work) -> u64 { if w.a.arm { 8 } else { 4 } }
+fn Work.q_host(w: Work, k: u64) -> u32 { if w.a.arm { Q_ARM[k & 7] } else { Q_X64[k & 7] } }
+
+/// Which place of the pool has register `g`, or 8.
+@overflow(wrap)
+fn Work.q_find(w: Work, g: u32) -> u64 {
+    for k in 0..Q_MOST { if w.h.q_owner[k].to_u32() == g + 1 { return k } }
+    Q_MOST
+}
+/// Writes the vector copy of `g` back if it is newer, and forgets it unless `keep`.
+@overflow(wrap)
+fn Work.q_release(mut w: Work, g: u32, keep: bool) {
+    let k = w.q_find(g)
+    if k == Q_MOST { return }
+    if (w.h.q_dirty >> g) & 1 != 0 {
+        w.a.q_put(w.q_host(k), g * 16)
+        w.h.q_dirty &= ~(1u32 << g)
+    }
+    if !keep { w.h.q_owner[k] = 0 }
+}
+fn Work.q_store_all(mut w: Work) { for g in 1u32..32u32 { w.q_release(g, true) } }
+
+@overflow(wrap)
+fn Work.q_place(mut w: Work, g: u32) -> u64 {
+    let best: u64 = 0
+    let oldest = 0xffffffffu32
+    for k in 0..w.q_pool() {
+        let age = if w.h.q_owner[k] == 0 { 0 } else { w.h.q_used[k] }
+        if age < oldest {
+            oldest = age
+            best = k
+        }
+    }
+    if w.h.q_owner[best] != 0 { w.q_release((w.h.q_owner[best] - 1).to_u32(), false) }
+    w.h.q_owner[best] = (g + 1).to_u8()
+    w.h.q_used[best] = w.clock
+    best
+}
+/// A vector register with all of `g`. Register 0 comes in `zero`, one of the free ones.
+@overflow(wrap)
+fn Work.q_read(mut w: Work, g: u32, zero: u32) -> u32 {
+    w.clock += 1
+    if g == 0 {
+        w.a.q_zero(zero)
+        return zero
+    }
+    let k = w.q_find(g)
+    if k != Q_MOST {
+        w.h.q_used[k] = w.clock
+        return w.q_host(k)
+    }
+    let newer = (w.h.dirty >> g) & 1 != 0
+    let low = if newer { w.read(g) } else { 0 }
+    k = w.q_place(g)
+    let host = w.q_host(k)
+    w.a.q_get(host, g * 16)
+    if newer {
+        w.a.q_insert(host, low, 0)
+        w.h.dirty &= ~(1u32 << g)
+        w.h.q_dirty |= 1u32 << g
+    }
+    host
+}
+/// For a result of 128 bits, after the operands were read.
+@overflow(wrap)
+fn Work.q_write(mut w: Work, g: u32) -> u32 {
+    if g == 0 { return 5 }
+    w.forget_low(g)
+    w.clock += 1
+    let k = w.q_find(g)
+    if k == Q_MOST { k = w.q_place(g) }
+    w.h.q_used[k] = w.clock
+    w.h.q_dirty |= 1u32 << g
+    w.q_host(k)
+}
+
+/// Whether MMI instruction `op` can stand in translated code.
+fn can_mmi(op: u32, arm: bool) -> bool {
+    let _ = arm
+    let sa = (op >> 6) & 31
+    match op & 63 {
+        0x00 | 0x01 | 0x20 | 0x21 | 0x10 | 0x11 | 0x12 | 0x13 | 0x18 | 0x19 | 0x1a | 0x1b | 0x34 | 0x36 | 0x37 | 0x3c | 0x3e | 0x3f => true
+        0x04 => true
+        0x30 => sa == 0 || sa == 1 || sa == 3
+        0x08 => match sa { 0x03 | 0x07 | 0x00 | 0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x08 | 0x09 | 0x0a | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1e | 0x1f => true, _ => false }
+        0x28 => match sa { 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x0a | 0x10 | 0x11 | 0x12 | 0x14 | 0x15 | 0x16 | 0x18 | 0x19 | 0x1a | 0x1b => true, _ => false }
+        0x09 => match sa { 0x08 | 0x09 | 0x0a | 0x0e | 0x10 | 0x14 | 0x1c | 0x12 | 0x13 | 0x1a | 0x1b | 0x1e | 0x1f => true, _ => false }
+        0x29 => match sa { 0x08 | 0x09 | 0x0a | 0x0e | 0x12 | 0x13 | 0x1a | 0x1b | 0x1e => true, _ => false }
+        _ => false
+    }
+}
+
+@overflow(wrap)
+fn Work.mmi(mut w: Work, op: u32) {
+    let rs = (op >> 21) & 31
+    let rt = (op >> 16) & 31
+    let rd = (op >> 11) & 31
+    let sa = (op >> 6) & 31
+    match op & 63 {
+        // The second pair of result registers lies 8 bytes behind the first.
+        0x18 | 0x19 | 0x1a | 0x1b | 0x10 | 0x11 | 0x12 | 0x13 => {
+            w.upper = 8
+            w.special(op, rs, rt, rd)
+            w.upper = 0
+        }
+        0x00 | 0x01 | 0x20 | 0x21 => w.add_product(rs, rt, rd, (op & 1) == 0, if (op & 0x20) != 0 { 8 } else { 0 })
+        0x04 => {
+            if rd == 0 { return }
+            let s = w.read(rs)
+            let x = w.a.plan.t0
+            let y = w.a.plan.t1
+            w.a.shift(.Signed, true, y, s, 32)
+            w.a.same_as_sign(x, y)
+            w.a.shift(.Left, true, x, x, 32)
+            // t2 is free here: register 0 as an operand was used above.
+            w.a.mov(w.a.plan.t2, x)
+            w.a.sign32(y, s)
+            w.a.same_as_sign(x, y)
+            w.a.alu(.Or, x, x, w.a.plan.t2)
+            let d = w.write(rd)
+            w.a.mov(d, x)
+        }
+        0x30 => {
+            w.a.q_get(0, AT_LO)
+            w.a.q_get(1, AT_HI)
+            let d = w.q_write(rd)
+            if sa < 2 { return w.a.q_pairs(sa == 1, d, 0, 1) }
+            w.a.q_pack(1, 2, 0, 1)
+            w.a.q_words(d, 2, [0, 2, 1, 3])
+        }
+        0x34 | 0x36 | 0x37 | 0x3c | 0x3e | 0x3f => {
+            let how: Shift = match op & 3 { 0 => .Left, 2 => .Right, _ => .Signed }
+            let t = w.q_read(rt, 1)
+            let d = w.q_write(rd)
+            if (op & 63) >= 0x3c { w.a.q_shift(how, 2, d, t, sa) } else { w.a.q_shift(how, 1, d, t, sa & 15) }
+        }
+        0x08 => w.mmi_0(sa, rd, rs, rt)
+        0x28 => w.mmi_1(sa, rd, rs, rt)
+        0x09 => w.mmi_2(sa, rd, rs, rt)
+        _ => w.mmi_3(sa, rd, rs, rt)
+    }
+}
+
+/// d = how many bits after the first of the 32 in n are equal to it. Changes n.
+@overflow(wrap)
+fn Asm.same_as_sign(mut a: Asm, d: u32, n: u32) {
+    if a.arm {
+        // cls w, w
+        return a.i(0x5ac01400 | (n << 5) | d)
+    }
+    // The number xor its sign, then the zeros above: lzcnt
+    a.xr(false, 0x89, n, d)
+    a.xshift(false, 7, d, 31)
+    a.xr(false, 0x31, d, n)
+    a.b(0xf3)
+    a.xr(false, 0x0fbd, d, n)
+    a.xi(false, 0, d, 0xffffffff)
+}
+
+/// MADD and its relatives: HI:LO plus the product.
+@overflow(wrap)
+fn Work.add_product(mut w: Work, rs: u32, rt: u32, rd: u32, signed: bool, upper: u32) {
+    let s = w.read_kept(rs)
+    let t = w.read(rt)
+    let x = w.a.plan.t0
+    let y = w.a.plan.t1
+    let z = w.a.plan.t2
+    w.a.multiply(signed, x, s, t)
+    w.a.get32(z, AT_LO + upper)
+    w.a.get32(y, AT_HI + upper)
+    w.a.shift(.Left, true, y, y, 32)
+    w.a.alu(.Or, y, y, z)
+    w.a.alu(.Add, x, x, y)
+    w.a.sign32(y, x)
+    w.a.put64(y, AT_LO + upper)
+    w.a.shift(.Signed, true, x, x, 32)
+    w.a.put64(x, AT_HI + upper)
+    if rd != 0 {
+        let d = w.write(rd)
+        w.a.mov(d, y)
+    }
+}
+
+fn Work.q_simple(mut w: Work, op: Vop, part: u32, rd: u32, rs: u32, rt: u32) {
+    let s = w.q_read(rs, 0)
+    let t = w.q_read(rt, 1)
+    let d = w.q_write(rd)
+    w.a.q(op, part, d, s, t)
+}
+/// The parts of rt and rs in turn, rt first.
+fn Work.q_weave(mut w: Work, high: bool, part: u32, rd: u32, rs: u32, rt: u32) {
+    w.q_simple(if high { .WeaveHigh } else { .WeaveLow }, part, rd, rt, rs)
+}
+fn Work.q_limit(mut w: Work, op: Vop, rd: u32, rs: u32, rt: u32) {
+    let s = w.q_read(rs, 0)
+    let t = w.q_read(rt, 1)
+    let d = w.q_write(rd)
+    w.a.q_word_limit(op, d, s, t)
+}
+
+fn Work.mmi_0(mut w: Work, sa: u32, rd: u32, rs: u32, rt: u32) {
+    let part = 2 - ((sa >> 2) & 3).to_i32()
+    match sa {
+        0x00 | 0x04 | 0x08 => w.q_simple(.Add, part.to_u32(), rd, rs, rt)
+        0x01 | 0x05 | 0x09 => w.q_simple(.Sub, part.to_u32(), rd, rs, rt)
+        0x02 | 0x06 | 0x0a => w.q_simple(.Greater, part.to_u32(), rd, rs, rt)
+        0x03 | 0x07 => w.q_simple(.Max, part.to_u32(), rd, rs, rt)
+        0x10 => w.q_limit(.AddS, rd, rs, rt)
+        0x11 => w.q_limit(.SubS, rd, rs, rt)
+        0x14 | 0x18 => w.q_simple(.AddS, part.to_u32(), rd, rs, rt)
+        0x15 | 0x19 => w.q_simple(.SubS, part.to_u32(), rd, rs, rt)
+        0x12 | 0x16 | 0x1a => w.q_weave(false, part.to_u32(), rd, rs, rt)
+        0x13 | 0x17 | 0x1b => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            let d = w.q_write(rd)
+            w.a.q_pack(part.to_u32(), d, t, s)
+        }
+        _ => {
+            // Colours of 5, 5, 5 and 1 bit in each word, to 8 bits each (0x1e) and back.
+            let t = w.q_read(rt, 1)
+            let wide = sa == 0x1e
+            w.a.q_zero(4)
+            for (mask, by) in [(0x1fu32, 3u32), (0x3e0u32, 6u32), (0x7c00u32, 9u32), (0x8000u32, 16u32)] {
+                let x = mask.to_u64() | (mask.to_u64() << 32)
+                w.a.q_const(3, x, x)
+                if wide {
+                    w.a.q(.And, 0, 3, 3, t)
+                    w.a.q_shift(.Left, 2, 3, 3, by)
+                } else {
+                    w.a.q_shift(.Right, 2, 2, t, by)
+                    w.a.q(.And, 0, 3, 3, 2)
+                }
+                w.a.q(.Or, 0, 4, 4, 3)
+            }
+            let d = w.q_write(rd)
+            w.a.q_mov(d, 4)
+        }
+    }
+}
+
+fn Work.mmi_1(mut w: Work, sa: u32, rd: u32, rs: u32, rt: u32) {
+    let part = (2 - ((sa >> 2) & 3).to_i32()).to_u32()
+    match sa {
+        0x01 | 0x05 => {
+            let t = w.q_read(rt, 1)
+            let d = w.q_write(rd)
+            w.a.q_abs(part, d, t)
+        }
+        0x02 | 0x06 | 0x0a => w.q_simple(.Equal, part, rd, rs, rt)
+        0x03 | 0x07 => w.q_simple(.Min, part, rd, rs, rt)
+        0x04 => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            w.a.q(.Sub, 1, 2, s, t)
+            w.a.q(.Add, 1, 3, s, t)
+            w.a.q_blend_words(2, 3, 12)
+            let d = w.q_write(rd)
+            w.a.q_mov(d, 2)
+        }
+        0x10 => w.q_limit(.AddU, rd, rs, rt)
+        0x11 => w.q_limit(.SubU, rd, rs, rt)
+        0x14 | 0x18 => w.q_simple(.AddU, part, rd, rs, rt)
+        0x15 | 0x19 => w.q_simple(.SubU, part, rd, rs, rt)
+        0x12 | 0x16 | 0x1a => w.q_weave(true, part, rd, rs, rt)
+        _ => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            if w.shift_known {
+                let by = w.shift_bytes
+                let d = w.q_write(rd)
+                return if by == 0 { w.a.q_mov(d, t) } else { w.a.q_funnel(d, t, s, by) }
+            }
+            // Both side by side in memory, read from the byte on that the shift says.
+            w.a.q_put(t, AT_SIDE)
+            w.a.q_put(s, AT_SIDE + 16)
+            w.a.get32(w.a.plan.t0, AT_SA)
+            w.a.alu_imm(.And, w.a.plan.t0, w.a.plan.t0, 15)
+            let d = w.q_write(rd)
+            w.a.q_get_side(d)
+        }
+    }
+}
+/// d = 16 bytes from AT_SIDE + t0 on.
+@overflow(wrap)
+fn Asm.q_get_side(mut a: Asm, d: u32) {
+    a.alu(.Add, a.plan.t0, a.plan.t0, a.plan.cpu)
+    a.alu_imm(.Add, a.plan.t0, a.plan.t0, AT_SIDE)
+    if a.arm { return a.i(0x3dc00000 | (16u32 << 5) | d) }
+    // movups d, [rax]
+    if d > 7 { a.b(0x44) }
+    a.b(0x0f)
+    a.b(0x10)
+    a.b((d & 7) << 3)
+}
+
+@overflow(wrap)
+fn Work.mmi_2(mut w: Work, sa: u32, rd: u32, rs: u32, rt: u32) {
+    match sa {
+        0x08 | 0x09 => {
+            let d = w.q_write(rd)
+            w.a.q_get(d, if sa == 8 { AT_HI } else { AT_LO })
+        }
+        0x0a => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            w.a.q_funnel(2, s, s, 8)
+            let d = w.q_write(rd)
+            w.a.q(.WeaveLow, 1, d, t, 2)
+        }
+        0x0e => w.q_weave(false, 3, rd, rs, rt)
+        0x12 => w.q_simple(.And, 0, rd, rs, rt)
+        0x13 => w.q_simple(.Xor, 0, rd, rs, rt)
+        0x10 | 0x14 | 0x1c => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            // The eight products, sorted into LO and HI as pairs.
+            w.a.q_multiply_halves(false, 2, s, t)
+            w.a.q_multiply_halves(true, 3, s, t)
+            w.a.q(.WeaveLow, 3, 4, 2, 3)
+            w.a.q(.WeaveHigh, 3, 3, 2, 3)
+            if sa != 0x1c {
+                let how: Vop = if sa == 0x10 { .Add } else { .Sub }
+                w.a.q_get(5, AT_LO)
+                w.a.q(how, 2, 4, 5, 4)
+                w.a.q_get(5, AT_HI)
+                w.a.q(how, 2, 3, 5, 3)
+            }
+            w.a.q_put(4, AT_LO)
+            w.a.q_put(3, AT_HI)
+            let d = w.q_write(rd)
+            w.a.q_pairs(false, d, 4, 3)
+        }
+        0x1e => w.q_reorder(rd, rt, [2, 1, 0, 3])
+        0x1f => w.q_reorder(rd, rt, [1, 2, 0, 3])
+        _ => w.q_reorder_halves(rd, rt, if sa == 0x1a { [2, 1, 0, 3] } else { [3, 2, 1, 0] })
+    }
+}
+fn Work.mmi_3(mut w: Work, sa: u32, rd: u32, rs: u32, rt: u32) {
+    match sa {
+        0x08 | 0x09 => {
+            let s = w.q_read(rs, 0)
+            w.a.q_put(s, if sa == 8 { AT_HI } else { AT_LO })
+        }
+        0x0a => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            // The even halves of both in turn.
+            w.a.q_shift(.Left, 2, 2, s, 16)
+            w.a.q_shift(.Left, 2, 3, t, 16)
+            w.a.q_shift(.Right, 2, 3, 3, 16)
+            let d = w.q_write(rd)
+            w.a.q(.Or, 0, d, 2, 3)
+        }
+        0x0e => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            let d = w.q_write(rd)
+            w.a.q(.WeaveHigh, 3, d, s, t)
+        }
+        0x12 => w.q_simple(.Or, 0, rd, rs, rt)
+        0x13 => {
+            let s = w.q_read(rs, 0)
+            let t = w.q_read(rt, 1)
+            w.a.q(.Or, 0, 2, s, t)
+            w.a.q(.Equal, 2, 3, 3, 3)
+            let d = w.q_write(rd)
+            w.a.q(.Xor, 0, d, 2, 3)
+        }
+        0x1e => w.q_reorder(rd, rt, [0, 2, 1, 3])
+        _ => w.q_reorder_halves(rd, rt, if sa == 0x1a { [0, 2, 1, 3] } else { [0, 0, 0, 0] })
+    }
+}
+fn Work.q_reorder(mut w: Work, rd: u32, rt: u32, at: [u32; 4]) {
+    let t = w.q_read(rt, 1)
+    let d = w.q_write(rd)
+    w.a.q_words(d, t, at)
+}
+/// The halves of each doubleword in another order.
+@overflow(wrap)
+fn Work.q_reorder_halves(mut w: Work, rd: u32, rt: u32, at: [u32; 4]) {
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0u32..16u32 { bytes[i.to_u64()] = ((i & 8) + at[((i >> 1) & 3).to_u64()] * 2 + (i & 1)).to_u8() }
+    let t = w.q_read(rt, 1)
+    let d = w.q_write(rd)
+    w.a.q_pick(d, t, bytes)
+}
+
+/// MTSAB and MTSAH, which say by how much the next QFSRV shifts, and MFSA and MTSA.
+@overflow(wrap)
+fn Work.shift_amount(mut w: Work, op: u32) {
+    let rs = (op >> 21) & 31
+    let x = w.a.plan.t0
+    if (op >> 26) == 0 {
+        if (op & 63) == 0x28 {
+            if rd_of(op) == 0 { return }
+            let d = w.write(rd_of(op))
+            return w.a.get32(d, AT_SA)
+        }
+        let s = w.read(rs)
+        w.a.alu_imm(.And, x, s, 15)
+        w.shift_known = false
+        return w.a.put32(x, AT_SA)
+    }
+    let bytes = ((op >> 16) & 31) == 0x18
+    let most: u32 = if bytes { 15 } else { 7 }
+    if w.is_known(rs) {
+        w.shift_known = true
+        w.shift_bytes = ((w.value(rs).to_u32() ^ op) & most) * if bytes { 1 } else { 2 }
+        w.a.imm(x, w.shift_bytes.to_u64())
+        return w.a.put32(x, AT_SA)
+    }
+    w.shift_known = false
+    let s = w.read(rs)
+    w.a.alu_imm(.Xor, x, s, op & most)
+    w.a.alu_imm(.And, x, x, most)
+    if !bytes { w.a.alu(.Add, x, x, x) }
+    w.a.put32(x, AT_SA)
+}

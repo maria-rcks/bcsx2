@@ -130,3 +130,26 @@ pub fn Machine.disc_program(mut m: Machine) -> Option<str> needs { std.Unsafe, H
     }
     .None
 }
+
+/// Every file of the disc: checksum (CRC-32), size, first sector and name.
+pub fn Machine.disc_listing(mut m: Machine) -> std.bytes.Bytes needs { std.Unsafe, Host } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${if m.iop.disc.kind() == 0x12 { "CD" } else { "DVD" }}, ${m.iop.disc.sectors()} sectors\n")
+    let folders: Vec<(str, u32, u32)> = []
+    if m.disc_root() is .Some(r) { folders.push(("", r.0, r.1)) }
+    let i: u64 = 0
+    while i < folders.len() && i < 10000 {
+        let (path, lsn, size) = folders[i].clone()
+        i += 1
+        for e in m.disc_folder(lsn, size) {
+            let name = "$path/${e.name}"
+            if e.folder {
+                folders.push((move name, e.lsn, e.size))
+                continue
+            }
+            let sum = std.hash.crc32(m.disc_bytes(e.lsn, 0, e.size))
+            out.push_str("${hex(sum)} ${e.size} ${e.lsn} $name\n")
+        }
+    }
+    out
+}

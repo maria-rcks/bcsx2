@@ -16,6 +16,13 @@ The tree has these levels, counted from row 0: `0 (1 2 3) (4 5 6) (7 8 9) (10 11
 
 A cut can only show when bits 16 to 22 of the product are all zero, so all others take the short way.
 
+### Without the published numbers
+
+Both rules were worked out again from ps2autotests alone, without the 19 products and 5 quotients of the issue.
+
+- **Products:** the principle comes out the same, the exact tree doesn't. The recoded second operand and the lost carry are needed to explain ps2autotests, and the rule above gives all 75 of its cases. But 2,356 other functions from regular trees do so too, with the last adder starting anywhere from bit 8 to 21. The published products leave four of them. So the choice of this tree rests on those 19 numbers.
+- **Quotients:** the same rule comes out, with the same three misses (41 of 44 instead of 46 of 49).
+
 ## Adding
 
 The larger number keeps one more bit than fits, the smaller one is shifted and cut to that, and the result is cut.
