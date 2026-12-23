@@ -22,18 +22,13 @@ fn waits_for_q(op: u32) -> bool { (op & 0x7ff) == 0x3bf }
 
 // ---- VU0's registers in ours
 //
-// They share the places for whole 128-bit registers in quad.blood. While one is there, the address of
-// VU0's state keeps its register too, so that they can always go back.
+// They share the places for whole 128-bit registers in quad.blood.
 
 /// Added to the number of a register of VU0 where a place says whom it holds. 32 is the accumulator,
 /// which also lies behind the others in the state.
 const VU0_OWNER: u8 = 64
 const VU0_ACC: u32 = 32
 
-fn Work.holds_vu0(w: Work) -> bool {
-    for k in 0..Q_MOST { if w.h.q_owner[k] >= VU0_OWNER { return true } }
-    false
-}
 @overflow(wrap)
 fn Work.v_find(w: Work, r: u32) -> u64 {
     for k in 0..Q_MOST { if w.h.q_owner[k].to_u32() == VU0_OWNER.to_u32() + r { return k } }
