@@ -53,7 +53,7 @@ pub struct Machine {
     pub out: std.bytes.Bytes
 }
 
-pub fn Machine.new(mem: Mem) -> Machine {
+pub fn Machine.new(mem: Mem) -> Machine needs { std.Unsafe } {
     let io: Vec<u32> = []
     for _i in 0..16384 { io.push(0) }
     Machine {

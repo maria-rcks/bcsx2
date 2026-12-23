@@ -25,7 +25,8 @@ pub struct Cpu {
     /// For translated code: the cycles left when it came back, and where it looks up addresses.
     pub left: i64 = 0
     pub table: u64 = 0
-    pub host_floats: u64 = 0
+    /// Not used. It keeps what follows in its place.
+    pub unused: u64 = 0
     /// One more than needed, so that what follows is at a multiple of 16.
     pub spare: [u64; 21] = [0; 21]
     /// Two registers side by side, for QFSRV.

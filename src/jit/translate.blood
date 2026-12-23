@@ -20,7 +20,6 @@ const AT_PC: u32 = 692
 const AT_NEXT: u32 = 696
 pub const AT_LEFT: u32 = 1616
 pub const AT_TABLE: u32 = 1624
-pub const AT_HOST_FLOATS: u32 = 1632
 const AT_SIDE: u32 = 1808
 
 /// Which of the console's registers are in which of ours. A copy of it is a point to go back to.
@@ -323,6 +322,8 @@ fn can(op: u32) -> bool {
         0x11 => can_float(op)
         0x01 => ((op >> 16) & 31) == 0x18 || ((op >> 16) & 31) == 0x19
         0x1c => can_mmi(op, false)
+        // MFC0 of a register that doesn't move with time.
+        0x10 => ((op >> 21) & 31) == 0 && !(match (op >> 11) & 31 { 1 | 9 | 15 | 25 => true, _ => false })
         0x1a | 0x1b | 0x2c | 0x2d => ((op >> 16) & 31) != 0
         _ => false
     }
@@ -388,6 +389,12 @@ fn Work.instruction(mut w: Work, op: u32) {
         0x2f | 0x33 => {}
         0x11 => w.float(op)
         0x01 => w.shift_amount(op)
+        0x10 => {
+            if rt == 0 { return }
+            let d = w.write(rt)
+            w.a.get32(d, 700 + rd * 4)
+            w.a.sign32(d, d)
+        }
         0x1c => w.mmi(op)
         0x1a | 0x1b | 0x2c | 0x2d => w.part(op)
         _ => w.memory(op, rs, rt, imm)
@@ -735,6 +742,26 @@ fn Work.split(mut w: Work, c: Cond, near: u32, slot: u32) {
     w.go_on(near)
 }
 
+/// A likely branch whose next instruction can't be translated. Compilers put a BREAK there, for a
+/// division by zero, so it is hardly ever taken: only then the interpreter does both.
+@overflow(wrap)
+fn Work.rare_branch(mut w: Work, op: u32) {
+    let pc = w.pc
+    let rt = (op >> 16) & 31
+    let zero = (op >> 26) >= 0x16
+    let cond: Cond = match op >> 26 { 0x14 => .Eq, 0x15 => .Ne, 0x16 => .Le, _ => .Gt }
+    w.store_all()
+    w.compare_for(Test { on: true, cond, a: (op >> 21) & 31, b: if zero { 0 } else { rt }, zero: zero || rt == 0 })
+    let taken = w.a.jump_if(cond)
+    w.done += 1
+    w.go_on(pc + 8)
+    let here = w.a.here()
+    w.a.aim(taken, here)
+    w.done -= 1
+    if w.done > 0 { w.a.spend(w.done) }
+    w.leave(INTERPRET, pc, pc + 4)
+}
+
 const LONGEST: u32 = 128
 
 /// Translates the instructions from `pc` on. `.None` when the first one can't be.
@@ -752,6 +779,11 @@ pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: 
             break
         }
         if is_branch(op) {
+            if (op >> 28) == 5 && !can(slot) {
+                w.rare_branch(op)
+                i += 2
+                break
+            }
             if !can(slot) || is_branch(slot) {
                 if i == 0 { return .None }
                 w.give_up()

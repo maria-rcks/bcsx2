@@ -11,6 +11,8 @@ const MAGIC: u64 = 0x32787363626a6974
 
 pub extern service Code {
     @indirect fn visit(at: u64, mut cpu: Cpu, memory: u64, left: i64, code: u64) -> u64
+    /// The same for other state than the main processor's: its address in the host.
+    @indirect fn visit_state(at: u64, state: u64, memory: u64, left: i64, code: u64) -> u64
 }
 pub extern service Signals {
     fn sigaction(signal: i32, @ptr act: [u64], old: u64) -> i32 = "sigaction"
@@ -172,6 +174,8 @@ fn Machine.connect(mut m: Machine, at: u64, to: u64) needs { Host, CacheLinux, C
     m.write_code(at, out)
 }
 
+/// Drops all translated code, also that of the vector units: it lies in the same memory. Whoever
+/// keeps a list of blocks compares `m.jit.resets` with the value from when it was made.
 fn Machine.forget_all(mut m: Machine) needs { std.Unsafe, Host } {
     m.jit.used = m.jit.first
     m.jit.blocks.clear()
