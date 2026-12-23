@@ -716,6 +716,14 @@ fn Draw.store_depth(d: Draw, vram: u64, at: u64, end: u64, mask: u64) needs { st
     uput(to, (uget(to) & ~(us(0xffff) << shift)) | (x << shift))
 }
 
+/// Whether a rectangle replaces every pixel, whatever was there before.
+fn Draw.replaces(d: Draw) -> bool {
+    let has: u32 = match d.fb.bits { 32 => 0xffffffff, 24 => 0xffffff, _ => 0x80f8f8f8 }
+    if d.alpha_test != 1 || d.z_test != 1 || d.skip >= 2 || (d.keep & has) != 0 || (d.there != 0 && d.fb.bits != 24) { return false }
+    // Blending may read what is there: as A, B or D, or its alpha as C.
+    (d.mode & BLENDED) == 0 || (d.a != 1 && d.b != 1 && d.c != 1 && d.d != 1 && !d.only_high)
+}
+
 /// The color that a rectangle writes everywhere, if it takes nothing but writing.
 @overflow(wrap)
 fn Draw.plain(d: Draw, s: Shape) -> Option<u32> {

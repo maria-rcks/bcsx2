@@ -51,8 +51,10 @@ for t in tapes/*.tape; do
   n=$(basename "$t" .tape); [ $SECONDS -gt 45 ] && break
   case $n in random*|race*) continue;; esac
   printf "%-16s" "$n"
-  for how in "--hands 0" "--hands 3" "--card"; do printf " %8s" "$(./bcsx2 play --times 5 $how "$t" 2>&1 | sed -n 's/.* in \([0-9]*\) us$/\1/p')"; done
-  echo
+  for how in "--hands 0" "--hands 3" "--card"; do
+    r=$(./bcsx2 play --times 5 $how "$t" 2>&1); printf " %8s" "$(sed -n 's/.* in \([0-9]*\) us$/\1/p' <<< "$r")"
+  done
+  echo "   $(sed -n 's/.*, \([0-9]* waits.*\) in [0-9]* us$/\1/p' <<< "$r")"
 done
 echo "RESULT: $same comparisons are the same as on Linux, $bad are not ($SECONDS s)"
 [ $bad = 0 ]

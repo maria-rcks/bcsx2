@@ -12,7 +12,7 @@ struct Slope { float at, dx, dy; };
 struct Prim {
   int x[3], y[3]; uint state, flags;
   Plane z, r, g, b, a, f, u, v;
-  Slope s, t, q; float ox, oy; uint pad;
+  Slope s, t, q; float ox, oy; uint cover, turn, pad;
 };
 struct Place { uint table, flip, wide, high, units, bits, low, pad; };
 struct State {
@@ -45,7 +45,13 @@ static uint wide(uint x) { return ((x & 0x1f) << 3) | ((x & 0x3e0) << 6) | ((x &
 static uint narrow(uint x) { return ((x >> 3) & 0x1f) | ((x >> 6) & 0x3e0) | ((x >> 9) & 0x7c00) | ((x >> 16) & 0x8000); }
 
 static long of(Plane p, int x, int y) { return p.at + p.dx * long(x) + p.dy * long(y); }
-static uint small(Plane p, int x, int y) { return uint(of(p, x, y) >> 24) & 255; }
+// Just outside of a primitive, on a soft edge, values are held between 0 and `most`.
+static uint held(Plane p, int x, int y, long most, bool soft) {
+  long v = of(p, x, y);
+  if (!soft) return uint((v >> 24) & most);
+  long n = long(ulong(v) << 4) >> 28;
+  return uint(n < 0 ? 0 : n > most ? most : n);
+}
 static float of(Slope p, float x, float y) { return p.at + p.dy * y + p.dx * x; }
 static int whole(float x) {
   if (!(x == x)) return 0;
@@ -108,8 +114,8 @@ static uint mixed(constant State &d, uint texel, uint rgba) {
   for (uint s = 0; s < 24; s += 8) out |= capped((((texel >> s) & 255) * ((rgba >> s) & 255) >> 7) + add) << s;
   return out;
 }
-static uint blended(constant State &d, uint now, uint old, int x, int y) {
-  bool blend = (d.mode & 64) && (!d.only_high || (now >> 31));
+static uint blended(constant State &d, uint now, uint old, int x, int y, bool soft) {
+  bool blend = ((d.mode & 64) || soft) && (!d.only_high || (now >> 31));
   uint out = (now & 0xff000000) | d.force;
   if (!blend && !d.dither) return (now & 0xffffff) | out;
   int c = d.c == 0 ? int(now >> 24) : d.c == 1 ? int(old >> 24) : d.fix;
@@ -135,6 +141,8 @@ vertex V prim_v(uint i [[vertex_id]], device const Prim *prims [[buffer(1)]], co
   device const Prim &p = prims[i / 6]; uint k = i % 6; int x, y;
   if ((p.flags & 3) == 1) { k = k > 2 ? 0 : k; x = p.x[k]; y = p.y[k]; }
   else { uint c = k > 2 ? k - 2 : k; x = p.x[c & 1]; y = p.y[c >> 1]; }
+  // Beyond the buffer's width, a pixel lies a page further down.
+  x -= int(p.turn * pass.w) * 16; y += int(p.turn << pass.fb.high) * 16;
   // A pixel counts by its corner, but the card looks at its middle.
   V o; o.at = float4(float(x + 8) / (8 * float(pass.w)) - 1, 1 - float(y + 8) / (8 * float(pass.h)), 0, 1); o.prim = i / 6; return o;
 }
@@ -158,17 +166,17 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
     device const Prim *prims [[buffer(1)]], constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]]) {
   Pixel o; o.color = color; o.depth = depth;
   device const Prim &p = prims[in.prim]; constant State &d = states[p.state];
-  int x = int(in.at.x), y = int(in.at.y);
+  int x = int(in.at.x) + int(p.turn * pass.w), y = int(in.at.y) - int(p.turn << pass.fb.high); bool soft = p.cover != 0;
   if (x < d.left || x > d.right || y < d.top || y > d.bottom) return o;
   if (d.skip >= 2 && ((y & 1) == 1) == (d.skip == 3)) return o;
-  Plane pz = p.z; uint z = uint(of(pz, x, y) >> 24);
+  Plane pz = p.z; uint z = held(pz, x, y, 0xffffffffL, soft);
   if (z > d.z_max) z = d.z_max;
   if (d.z_test != 1) {
     uint old = depth & d.z_max;
     if (d.z_test == 0 || (d.z_test == 2 && z < old) || (d.z_test == 3 && z <= old)) return o;
   }
   Plane pr = p.r, pg = p.g, pb = p.b, pa = p.a;
-  uint rgba = small(pr, x, y) | (small(pg, x, y) << 8) | (small(pb, x, y) << 16) | (small(pa, x, y) << 24);
+  uint rgba = held(pr, x, y, 255, soft) | (held(pg, x, y, 255, soft) << 8) | (held(pb, x, y, 255, soft) << 16) | (held(pa, x, y, 255, soft) << 24);
   if (d.mode & 16) {
     float across = float(x) - p.ox, down = float(y) - p.oy; Slope ps = p.s, pt = p.t, pq = p.q;
     float q = of(pq, across, down); int u, v;
@@ -182,11 +190,12 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
     rgba = mixed(d, sample(d, u, v, lod, vram, where), rgba);
   }
   if (d.mode & 32) {
-    Plane pf = p.f; uint f = small(pf, x, y), out = rgba & 0xff000000;
+    Plane pf = p.f; uint f = held(pf, x, y, 255, soft), out = rgba & 0xff000000;
     for (uint i = 0; i < 3; i++) out |= ((f * ((rgba >> (i * 8)) & 255) >> 8) + ((255 - f) * d.fog[i] >> 8)) << (i * 8);
     rgba = out;
   }
-  uint a = rgba >> 24, r = d.alpha_ref, keep = d.keep; bool write_z = d.z_write, write_c = true;
+  if (soft) rgba = (rgba & 0xffffff) | (p.cover << 24);
+  uint a = rgba >> 24, r = d.alpha_ref, keep = d.keep; bool write_z = d.z_write && !soft, write_c = true;
   bool ok = d.alpha_test == 0 ? false : d.alpha_test == 1 ? true : d.alpha_test == 2 ? a < r : d.alpha_test == 3 ? a <= r :
     d.alpha_test == 4 ? a == r : d.alpha_test == 5 ? a >= r : d.alpha_test == 6 ? a > r : a != r;
   if (!ok) {
@@ -197,10 +206,35 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
   uint old = pass.fb.bits == 24 ? (color & 0xffffff) | 0x80000000 : color;
   if (d.there != 0 && pass.fb.bits != 24 && (old >> 31) + 1 != d.there) return o;
   if (write_c) {
-    uint n = (blended(d, rgba, old, x, y) & ~keep) | (old & keep);
+    uint n = (blended(d, rgba, old, x, y, soft) & ~keep) | (old & keep);
     o.color = pass.fb.bits == 16 ? n & 0x80f8f8f8 : pass.fb.bits == 24 ? (n & 0xffffff) | (color & 0xff000000) : n;
   }
   if (write_z) o.depth = z | (depth & (pass.zb.bits == 24 ? 0xff000000 : 0));
   return o;
+}
+
+// A rectangle that takes nothing but writing (`plain` in batch.blood).
+fragment Pixel flat_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device const Prim *prims [[buffer(1)]],
+    constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]]) {
+  device const Prim &p = prims[in.prim]; constant State &d = states[p.state]; Pixel o; o.depth = depth;
+  uint c = (uint(p.r.at >> 24) & 255) | ((uint(p.g.at >> 24) & 255) << 8) | ((uint(p.b.at >> 24) & 255) << 16) | ((uint(p.a.at >> 24) & 255) << 24) | d.force;
+  o.color = pass.fb.bits == 16 ? c & 0x80f8f8f8 : pass.fb.bits == 24 ? (c & 0xffffff) | (color & 0xff000000) : c;
+  if (d.z_write) { uint z = uint(p.z.at >> 24); if (z > d.z_max) z = d.z_max; o.depth = z | (depth & (pass.zb.bits == 24 ? 0xff000000 : 0)); }
+  return o;
+}
+
+// An upload: pixel after pixel of the data goes into a rectangle.
+struct Load { Place l; uint base, bw, x, y, w, first, pad[2]; };
+kernel void load_k(uint i [[thread_position_in_grid]], device uint *vram [[buffer(0)]], constant Load &u [[buffer(1)]], device const uint *data [[buffer(2)]], constant uint *where [[buffer(4)]]) {
+  uint n = u.first + i, at = place(u.l, u.base, u.bw, (u.x + n % u.w) & 2047, (u.y + n / u.w) & 2047, where), bits = u.l.bits;
+  uint k = i * bits, c = data[k >> 5] >> (k & 31);
+  if (bits == 32) { vram[at] = c; return; }
+  if (u.l.units == 21) { ((device ushort *)vram)[at] = ushort(c); return; }
+  if (u.l.units == 22) { ((device uchar *)vram)[at] = uchar(c); return; }
+  // Others share the word, so only these bits may change, whoever comes first.
+  uint low = u.l.units == 23 ? (at & 7) * 4 : u.l.low, mask = ((1u << bits) - 1) << low;
+  device atomic_uint *word = (device atomic_uint *)vram + (u.l.units == 23 ? at >> 3 : at);
+  atomic_fetch_and_explicit(word, ~mask, memory_order_relaxed);
+  atomic_fetch_or_explicit(word, (c << low) & mask, memory_order_relaxed);
 }
 "#
