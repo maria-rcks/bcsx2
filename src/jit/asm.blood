@@ -183,6 +183,7 @@ pub fn Asm.sign32(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x93407c00 | (s <
 pub fn Asm.alu_imm(mut a: Asm, op: Alu, d: u32, n: u32, x: u32) {
     if a.arm {
         if op == .Add && x < 4096 { return a.i(0x91000000 | (x << 10) | (n << 5) | d) }
+        if op == .Add && x < 0x1000000 && (x & 4095) == 0 { return a.i(0x91400000 | ((x >> 12) << 10) | (n << 5) | d) }
         if op == .Add && (0u32 - x) < 4096 { return a.i(0xd1000000 | ((0u32 - x) << 10) | (n << 5) | d) }
         // One run of ones fits into AND itself.
         let low = x.trailing_zeros()
@@ -277,11 +278,14 @@ pub fn Asm.shift_by(mut a: Asm, how: Shift, wide: bool, d: u32, n: u32, m: u32) 
     if wide { a.mov(d, 0) } else { a.sign32(d, 0) }
 }
 
+/// Compares, and changes nothing else. On arm64 `compare_imm` uses t1 for constants that fit neither
+/// into 12 bits nor, with 12 zeros behind them, into 24.
 pub fn Asm.compare(mut a: Asm, n: u32, m: u32) { if a.arm { a.rrr(0xeb000000, 31, n, m) } else { a.xr(true, 0x39, m, n) } }
 @overflow(wrap)
 pub fn Asm.compare_imm(mut a: Asm, n: u32, x: u32) {
     if a.arm {
         if x < 4096 { return a.i(0xf1000000 | (x << 10) | (n << 5) | 31) }
+        if x < 0x1000000 && (x & 4095) == 0 { return a.i(0xf1400000 | ((x >> 12) << 10) | (n << 5) | 31) }
         if (0u32 - x) < 4096 { return a.i(0xb1000000 | ((0u32 - x) << 10) | (n << 5) | 31) }
         a.imm(17, sx(x))
         return a.compare(n, 17)

@@ -822,6 +822,7 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     a.alu_imm(.And, t0, c, 1)
     a.alu(.Sub, t2, d, u)
     a.alu_imm(.Add, t2, t2, 0x27ffff)
+    // The two limits below don't need t1 on arm64, because their last 12 bits are zero.
     a.alu(.Add, t1, u, d)
     a.compare_imm(t0, 0)
     a.move_if(.Eq, t2, u)
