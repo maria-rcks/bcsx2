@@ -130,6 +130,13 @@ pub fn Machine.wants_page(m: Machine) -> str {
     let modules = ""
     for x in m.iop.k.modules { if x.live && x.at != 0 && !x.name.is_empty() { modules = "$modules${if modules.is_empty() { "" } else { ", " }}${x.name} ${x.version >> 8}.${x.version & 0xff}" } }
     out = "$out  Modules that it loaded: ${if modules.is_empty() { "none" } else { modules }}\n"
+    let replaced = m.kernel.replaced.entries()
+    replaced.sort_by { a, b => a.0.cmp(b.0) }
+    if replaced.len() > 0 {
+        let names = ""
+        for (n, _at) in replaced { names = "$names${if names.is_empty() { "" } else { ", " }}${ee_name(n) ?? "0x${hex(n)[6..]}"}" }
+        out = "$out  Kernel functions that it replaced by its own: $names\n"
+    }
     let all = m.missing.entries()
     all.sort_by { a, b => a.1.first.cmp(b.1.first) }
     if all.len() == 0 { return "$out\nIt got everything that it asked for.\n" }

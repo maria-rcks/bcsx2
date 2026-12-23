@@ -141,15 +141,28 @@ pub fn Cpu.tlb_step(mut c: Cpu, what: u32) -> bool {
         c.cop0[3] = c.tlb[at + 3]
         return false
     }
-    c.tlb[at] = c.cop0[5]
-    c.tlb[at + 1] = c.cop0[10]
-    c.tlb[at + 2] = c.cop0[2]
-    c.tlb[at + 3] = c.cop0[3]
+    c.tlb_put(i, [c.cop0[5], c.cop0[10], c.cop0[2], c.cop0[3]])
+}
+/// Writes entry `i`: page mask, address, and the pages of its even and odd half. True when it asks for something else than
+/// the usual map.
+@overflow(wrap)
+pub fn Cpu.tlb_put(mut c: Cpu, i: u32, x: [u32; 4]) -> bool {
+    for k in 0u64..4u64 { c.tlb[(i % 48).to_u64() * 4 + k] = x[k] }
     // Usual: the page of the same physical number, in RAM, a mirror of it, or the devices.
-    let even = c.cop0[2]
+    let even = x[2]
     if (even & 2) == 0 || (even >> 31) != 0 { return false }
     let physical = ((even >> 6) & 0xfffff) << 12
-    let virtual = c.cop0[10] & 0xffffe000
+    let virtual = x[1] & 0xffffe000
+    if virtual == 0xffff8000 && physical == 0x78000 { return false }
     let same = virtual & if (virtual >> 28) == 2 || (virtual >> 28) == 3 { 0x0fffffff } else { 0x1fffffff }
     physical != same
+}
+/// The entry whose address is that of `high`, or 48.
+@overflow(wrap)
+pub fn Cpu.tlb_find(c: Cpu, high: u32) -> u32 {
+    for k in 0u32..48u32 {
+        let at = (k * 4).to_u64()
+        if c.tlb[at + 1] != 0 && ((c.tlb[at + 1] ^ high) & ~(c.tlb[at] | 0x1fff)) == 0 { return k }
+    }
+    48
 }
