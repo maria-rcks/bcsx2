@@ -13,4 +13,6 @@ General knowledge of the MIPS, arm64 and x86-64 instruction sets and of the Mach
 
 PCSX2 2.8.2 was downloaded as a program, to see which processor its Mac build is made for. It will be measured against. Its source was not opened.
 
-[Play!](https://github.com/jpd002/Play-) may be read under its BSD license, with credit in THIRD-PARTY.md. It has not been opened so far.
+[Play!](https://github.com/jpd002/Play-) may be read under its BSD license, with credit in THIRD-PARTY.md. One file was opened, `Source/gs/GsPixelFormats.cpp`, to check the order of blocks and columns in graphics memory. bcsx2 has them as formulas of its own.
+
+[gsKit](https://github.com/ps2dev/gsKit) (AFL 2.0): its example programs are run as tests. They aren't part of this repository.

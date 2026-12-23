@@ -84,6 +84,6 @@ On x86-64 Linux the first two reasons are gone, and PCSX2 has more than twenty y
 | Machine code written, replaced and run from Blood | yes, 52 ns per replacement | yes | yes, 203 ns per replacement |
 | 4 GiB of console addresses, mirrors, device faults caught in Blood | yes, 1.4 µs per fault | yes | yes, 2.8 µs per fault |
 | Metal from Blood, with the GS's blending in the shader | | | yes: 200 layers, all 286,720 pixels right, 1.9 ms for 57 million blended pixels |
-| 60 frames per second with work and allocation in each | yes, all of 1,200 ready in time | | not yet: a plain thread on a busy machine woke 1.1 ms late in the middle, and 6 ms of work took up to 37 ms |
+| 60 frames per second with work and allocation in each | yes, all of 1,200 ready in time | | yes, with a time constraint: all of 1,800 ready and none begun late, on a machine in use |
 
-So on a Mac the main thread has to tell macOS how much time it needs in each frame, or take its pace from the display or the sound output. `proofs/pace` measures the ways.
+On the Mac, a plain thread woke 1.6 ms late in the middle and missed 5 of 600 frames, and one marked as user-interactive missed 2. So the main thread tells macOS how much time it needs in each frame (`THREAD_TIME_CONSTRAINT_POLICY`), as sound programs do.

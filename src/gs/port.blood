@@ -1,65 +1,140 @@
-/// The graphics chip and its interface, as the rest of the console sees them. Nothing is drawn yet.
-/// See docs/parts.md.
+/// The graphics chip and its interface, as the rest of the console sees them. See docs/parts.md.
 namespace bcsx2
 
-/// The graphics chip's registers that the main processor can see.
+/// What the chip holds. Everything here works without the rest of the console, so that recorded
+/// commands can be drawn again: `Machine` only passes on interrupts and DMA.
 pub struct GsPort {
+    /// Where the 4 MB of graphics memory begin, in the host.
+    pub vram: u64 = 0
+    /// The registers of the display side, by bits 4 to 7 of their address.
     pub regs: [u64; 16] = [0; 16]
-    pub csr: u64 = 0x551b4000
+    pub csr: u64 = CSR_START
     pub imr: u64 = 0xff00
     pub busdir: u64 = 0
     pub siglblid: u64 = 0
+    /// Causes that happened and weren't looked at for an interrupt, as in the low bits of CSR.
+    pub news: u64 = 0
+
+    pub gif: Gif = Gif {}
+    /// The registers for drawing, by number.
+    pub r: [u64; 128] = [0; 128]
+    pub queue: [Vertex; 3] = [Vertex {}; 3]
+    pub queued: u32 = 0
+    pub now: Vertex = Vertex {}
+    /// What the registers above mean for the next primitive. Worked out again when `stale`.
+    pub draw: Draw = Draw {}
+    pub stale: bool = true
+
+    /// The palette memory: 512 halves. Colors of 32 bits have their upper half 256 further on.
+    pub clut: [u16; 512] = [0; 512]
+    pub clut_from: [u32; 2] = [0xffffffff; 2]
+    /// The palette as the current texture sees it.
+    pub pal: [u32; 256] = [0; 256]
+
+    pub move_: Transfer = Transfer {}
+    pub count: Count = Count {}
+    pub tape: Tape = Tape {}
 }
+
+/// Work done, for `--log` and measurements.
+@derive(Copy) pub struct Count { pub prims: u64 = 0, pub pixels: u64 = 0, pub uploaded: u64 = 0 }
+
+/// Revision 0x55, id 0x1b, FIFO empty.
+const CSR_START: u64 = 0x551b4000
+const CSR_SIGNAL: u64 = 1
+const CSR_FINISH: u64 = 2
+
+pub fn GsPort.new(vram: u64) -> GsPort { GsPort { vram } }
 
 /// A new field of the picture begins.
 pub fn GsPort.field(mut g: GsPort, n: u64) {
-    g.csr = (g.csr & ~0x2000u64) | ((n & 1) << 13) | 8
+    // CSR shows the field in bits 12 and 13.
+    g.csr = (g.csr & ~0x3000u64) | ((n & 1) << 13) | ((n & 1) << 12) | 8
+    g.news |= 8
+    if g.tape.on { g.tape.field(n) }
+}
+
+pub fn GsPort.reset(mut g: GsPort) {
+    g.gif = Gif {}
+    g.move_ = Transfer {}
+    g.queued = 0
+    g.r = [0; 128]
+    g.now = Vertex {}
+    g.csr = CSR_START | (g.csr & 0x3000)
+    g.imr = 0xff00
+    g.stale = true
+}
+
+/// A register on the display side, as the main processor reads it.
+pub fn GsPort.read(g: GsPort, address: u32) -> u64 {
+    match address & 0x1ff0 {
+        0x1010 => g.imr
+        0x1080 => g.siglblid
+        // Every other address shows CSR.
+        _ => g.csr
+    }
+}
+pub fn GsPort.write_display(mut g: GsPort, address: u32, x: u64) {
+    if g.tape.on { g.tape.display(address & 0x1ff0, x) }
+    match address & 0x1ff0 {
+        0x1000 => {
+            if (x & 0x200) != 0 { g.reset() }
+            g.csr &= ~(x & 0x1f)
+        }
+        0x1010 => g.imr = x
+        0x1040 => g.busdir = x
+        0x1080 => g.siglblid = x
+        _ => g.regs[((address >> 4) & 15).to_u64()] = x
+    }
 }
 
 pub fn Machine.gs_read(mut m: Machine, address: u32) -> u64 {
-    match address & 0x1ff0 {
-        0x1000 => m.gs.csr
-        0x1010 => m.gs.imr
-        0x1080 => m.gs.siglblid
-        _ => m.gs.regs[((address >> 4) & 15).to_u64()]
-    }
+    if (address & 0x1000) == 0 { return m.gs.regs[((address >> 4) & 15).to_u64()] }
+    m.gs.read(address)
 }
 pub fn Machine.gs_write(mut m: Machine, address: u32, x: u64) {
-    match address & 0x1ff0 {
-        0x1000 => {
-            m.gs.csr &= ~(x & 0x1f)
-            if (x & 0x200) != 0 { m.gs.csr = 0x551b4000 | (m.gs.csr & 0x2000) }
-        }
-        0x1010 => m.gs.imr = x
-        0x1040 => m.gs.busdir = x
-        0x1080 => m.gs.siglblid = x
-        _ => m.gs.regs[((address >> 4) & 15).to_u64()] = x
+    let waited = m.gs.gif.stalled
+    m.gs.write_display(address, x)
+    if waited && (m.gs.csr & CSR_SIGNAL) == 0 {
+        // The second SIGNAL was only waiting for the first to be seen.
+        m.gs.gif.stalled = false
+        m.dma_go(GIF, 8)
+        m.dma_go(VIF1, 8)
     }
+}
+
+/// Raises the interrupt when something new happened that isn't masked.
+pub fn Machine.gs_news(mut m: Machine) {
+    if (m.gs.news & ~(m.gs.imr >> 8) & 0x1f) != 0 { m.raise(0) }
+    m.gs.news = 0
 }
 
 /// `n` times 16 bytes at host address `at` for the graphics chip, on path 1, 2 or 3. Says how many
 /// were taken. The rest comes again after `dma_go`.
 pub fn Machine.gif_feed(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
-    let _ = at
-    m.miss("gif.path$path")
-    n
+    let took = m.gs.feed(path, at, n)
+    if m.gs.news != 0 { m.gs_news() }
+    took
 }
 /// `n` times 16 bytes from the graphics chip's memory to `at`.
 pub fn Machine.gs_download(mut m: Machine, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
-    let _ = at
-    m.miss("gs.download")
+    m.gs.download(at, n)
+    if m.gs.tape.on { m.gs.tape.download(n) }
     n
 }
 /// The interface's own registers, 0x10003000 to 0x100030a0.
-pub fn Machine.gif_read(mut m: Machine, address: u32) -> u32 {
-    let _ = address
-    m.miss("gif.read")
-    0
-}
+pub fn Machine.gif_read(mut m: Machine, address: u32) -> u32 { m.gs.gif.read(address) }
 pub fn Machine.gif_write(mut m: Machine, address: u32, x: u32) {
-    let _ = address
-    let _ = x
-    m.miss("gif.write")
+    let held = m.gs.gif.holds_path3()
+    m.gs.gif.write(address, x)
+    if m.gs.tape.on { m.gs.tape.interface(address, x) }
+    if held && !m.gs.gif.holds_path3() { m.dma_go(GIF, 8) }
+}
+/// Masks path 3 for the vector interface (MSKPATH3), or lets it go on.
+pub fn Machine.gif_mask(mut m: Machine, on: bool) {
+    let held = m.gs.gif.holds_path3()
+    m.gs.gif.vif_mask = on
+    if held && !m.gs.gif.holds_path3() { m.dma_go(GIF, 8) }
 }
 
 /// The time that was planned with `Event.Gs` has come.

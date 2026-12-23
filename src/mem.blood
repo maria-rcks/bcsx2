@@ -12,6 +12,7 @@ pub extern service Host {
     fn truncate(fd: i32, len: i64) -> i32 = "ftruncate"
     fn copy(to: u64, from: u64, len: u64) -> u64 = "memcpy"
     fn copy_in(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    fn compare(a: u64, b: u64, len: u64) -> i32 = "memcmp"
     fn fill(to: u64, byte: i32, len: u64) -> u64 = "memset"
 }
 
@@ -40,7 +41,7 @@ pub extern service HostMac {
 pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
     let mac = std.os.target() is .MacOs
     let quiet: i32 = if mac { 0x1002 } else { 0x4022 }
-    let base = Host.map(0, 0x100000000, 0, quiet, -1, 0)
+    let base = Host.map(0, 0x100010000, 0, quiet, -1, 0)
     if base == 0 || base == std.u64.MAX { return .None }
     let fd: i32 = -1
     if std.os.target() is .MacOs {

@@ -34,8 +34,13 @@ pub struct Machine {
     pub gs: GsPort = GsPort {}
     pub vu: VuPort = VuPort {}
     pub kernel: Kernel
+    pub jit: Jit
     pub sif: Sif
     pub frames: u64 = 0
+    /// How many events and interrupts there were.
+    pub events: u64 = 0
+    /// Something was read that changes with time alone, such as a timer.
+    pub unsteady: bool = false
     pub stopped: bool = false
     pub exit_code: u32 = 0
     /// What the program used that isn't there yet, and how often. Only names, never its data.
@@ -51,7 +56,7 @@ pub fn Machine.new(mem: Mem) -> Machine {
     let io: Vec<u32> = []
     for _i in 0..16384 { io.push(0) }
     Machine {
-        mem, io: move io, kernel: Kernel.new(), sif: Sif { waiting: [], open: [] },
+        gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif { waiting: [], open: [] },
         missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
     }
 }
@@ -104,31 +109,40 @@ fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
     }
 }
 
+/// Lets everything happen that is due, and starts interrupts. Returns until when the program runs
+/// now, or 0 when it only waits.
+fn Machine.prepare(mut m: Machine, end: u64) -> u64 needs { std.Unsafe, Host } {
+    while m.queue.first <= m.cpu.cycles {
+        for e in KINDS {
+            let at = m.queue.due[e.slot()]
+            if at <= m.cpu.cycles {
+                m.queue.due[e.slot()] = NEVER
+                m.queue.settle()
+                m.events += 1
+                m.happen(e)
+            }
+        }
+    }
+    m.interrupts()
+    let until = if m.queue.first < end { m.queue.first } else { end }
+    if m.kernel.idle() {
+        // Every thread waits, so nothing happens before the next event.
+        if m.cpu.cycles < until { m.cpu.cycles = until }
+        return 0
+    }
+    until
+}
+
 /// Runs until the program ends or `cycles` have passed.
 @overflow(wrap)
-pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host } {
+pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
     let end = m.cpu.cycles + cycles
     if !m.planned(.VblankOn) { m.plan(.VblankOn, SHOWN) }
     while !m.stopped && m.cpu.cycles < end {
-        while m.queue.first <= m.cpu.cycles {
-            for e in KINDS {
-                let at = m.queue.due[e.slot()]
-                if at <= m.cpu.cycles {
-                    m.queue.due[e.slot()] = NEVER
-                    m.queue.settle()
-                    m.happen(e)
-                }
-            }
-        }
-        m.interrupts()
-        let until = if m.queue.first < end { m.queue.first } else { end }
-        if m.kernel.idle() {
-            // Every thread waits, so nothing happens before the next event.
-            if m.cpu.cycles < until { m.cpu.cycles = until }
-            continue
-        }
+        let until = m.prepare(end)
+        if until == 0 { continue }
         m.limit = until
-        m.interpret()
+        if m.jit.on { m.run_native() } else { m.interpret() }
     }
 }
 
@@ -136,4 +150,58 @@ pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host } {
 pub fn Machine.raise(mut m: Machine, cause: u32) {
     m.intc_stat |= 1u32 << cause
     m.look()
+}
+
+/// Runs the program in translated code on `m` and in the interpreter on `check`, in step, and
+/// compares every register each time translated code comes back, and all memory once per field.
+/// Returns the first difference, or an empty text.
+@overflow(wrap)
+pub fn Machine.run_compared(mut m: Machine, mut check: Machine, cycles: u64) -> str needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
+    let end = m.cpu.cycles + cycles
+    for one in [0u32, 1u32] {
+        if one == 0 { if !m.planned(.VblankOn) { m.plan(.VblankOn, SHOWN) } } else if !check.planned(.VblankOn) { check.plan(.VblankOn, SHOWN) }
+    }
+    while !m.stopped && m.cpu.cycles < end {
+        let until = m.prepare(end)
+        let same = check.prepare(end)
+        if until != same { return "at ${m.cpu.cycles} cycles the next event is at $until, and in the interpreter at $same" }
+        if until == 0 { continue }
+        m.limit = until
+        while m.cpu.cycles < m.limit {
+            let from = m.cpu.pc
+            let skipped = m.jit.skipped
+            m.native_visit()
+            // Where a waiting loop was skipped, the interpreter gets the time after its last round.
+            let ran = m.cpu.cycles - (m.jit.skipped - skipped)
+            while check.cpu.cycles < ran && !check.stopped { check.interpret_one() }
+            check.cpu.cycles += m.cpu.cycles - ran
+            if check.stopped {
+                // The program ended, or did something that the console wouldn't have gone on after.
+                m.stopped = true
+                return ""
+            }
+            let why = differ(m.cpu, check.cpu)
+            if !why.is_empty() { return "after the block at ${hex(from)}, ${m.cpu.cycles} cycles: $why" }
+            // The first megabytes hold every small program. All of the memory would take too long.
+            if m.jit.single && Host.compare(m.mem.ram, check.mem.ram, 0x300000) != 0 {
+                let at: u32 = 0
+                while m.mem.word(at) == check.mem.word(at) { at += 4 }
+                return "after the block at ${hex(from)}, ${m.cpu.cycles} cycles: memory at ${hex(at)} is ${hex(m.mem.word(at))} and should be ${hex(check.mem.word(at))}"
+            }
+        }
+    }
+    let bad = Host.compare(m.mem.ram, check.mem.ram, RAM_SIZE)
+    if bad != 0 { "memory differs after ${m.cpu.cycles} cycles" } else { "" }
+}
+
+fn differ(a: Cpu, b: Cpu) -> str {
+    for i in 0u32..32u32 {
+        if a.q(i) != b.q(i) { return "register $i is ${hex((a.r(i) >> 32).to_u32())}${hex(a.w(i))} and should be ${hex((b.r(i) >> 32).to_u32())}${hex(b.w(i))}" }
+        if a.f(i) != b.f(i) { return "float register $i is ${hex(a.f(i))} and should be ${hex(b.f(i))}" }
+    }
+    if a.pc != b.pc || a.next != b.next { return "it goes on at ${hex(a.pc)}, ${hex(a.next)} and should at ${hex(b.pc)}, ${hex(b.next)}" }
+    if a.lo_q() != b.lo_q() || a.hi_q() != b.hi_q() { return "HI or LO" }
+    if a.cycles != b.cycles { return "cycles ${a.cycles} and ${b.cycles}" }
+    if a.acc != b.acc || a.fcr31 != b.fcr31 || a.sa != b.sa { return "a control register" }
+    ""
 }

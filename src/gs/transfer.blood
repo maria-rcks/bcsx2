@@ -1,0 +1,145 @@
+/// Transfers into, out of and inside the graphics memory.
+namespace bcsx2
+
+@derive(Copy) pub struct Transfer {
+    /// 0 into the memory, 1 out of it, 3 none.
+    pub way: u32 = 3
+    pub l: Layout = Layout {}
+    pub base: u32 = 0
+    pub bw: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// The next pixel, counted from the rectangle's corner.
+    pub at_x: u32 = 0
+    pub at_y: u32 = 0
+    /// Bits that didn't fill a pixel or a quadword yet, and how many.
+    pub rest: u64 = 0
+    pub rest_bits: u32 = 0
+}
+
+@overflow(wrap)
+fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
+    let b = g.r[0x50]
+    let p = g.r[0x51]
+    let way = (g.r[0x53] & 3).to_u32()
+    let shift: u64 = if way == 1 { 0 } else { 32 }
+    let t = Transfer {
+        way
+        l: layout(((b >> (24 + shift)) & 0x3f).to_u32())
+        base: ((b >> shift) & 0x3fff).to_u32()
+        bw: ((b >> (16 + shift)) & 0x3f).to_u32()
+        x: ((p >> shift) & 0x7ff).to_u32()
+        y: ((p >> (16 + shift)) & 0x7ff).to_u32()
+        w: (g.r[0x52] & 0xfff).to_u32()
+        h: ((g.r[0x52] >> 32) & 0xfff).to_u32()
+    }
+    if t.w == 0 || t.h == 0 { t.way = 3 }
+    if way == 2 {
+        g.copy_inside(t)
+        t.way = 3
+    }
+    g.move_ = t
+}
+
+/// The place of the next pixel of transfer `t`.
+@inline @overflow(wrap) fn Transfer.place(t: Transfer) -> u32 {
+    t.l.at(t.l.row(t.base, t.bw, (t.y + t.at_y) & 2047), (t.x + t.at_x) & 2047)
+}
+/// Goes one pixel on. The transfer ends after the last.
+@inline @overflow(wrap) fn Transfer.step(mut t: Transfer) {
+    t.at_x += 1
+    if t.at_x == t.w {
+        t.at_x = 0
+        t.at_y += 1
+        if t.at_y == t.h { t.way = 3 }
+    }
+}
+
+/// Eight bytes for the transfer that is going on.
+@overflow(wrap)
+fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe } {
+    if g.move_.way != 0 { return }
+    let t = g.move_
+    let bits = t.l.bits
+    let rest = x
+    let have: u32 = 64
+    if t.rest_bits > 0 {
+        // Only pixels of 24 bits ever lie across two words.
+        let need = bits - t.rest_bits
+        t.l.put(g.vram, t.place(), (t.rest | (x << t.rest_bits)).to_u32() & 0xffffff)
+        t.step()
+        rest = x >> need
+        have = 64 - need
+        t.rest_bits = 0
+    }
+    while have >= bits && t.way == 0 {
+        t.l.put(g.vram, t.place(), rest.to_u32())
+        t.step()
+        rest = if bits < 64 { rest >> bits } else { 0 }
+        have -= bits
+    }
+    t.rest = rest
+    t.rest_bits = have
+    g.move_ = t
+}
+
+/// `size` bytes at host address `at`.
+@overflow(wrap)
+fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe } {
+    g.count.uploaded += size
+    let i: u64 = 0
+    while i < size && g.move_.way == 0 {
+        g.upload_word(peek64(at + i))
+        i += 8
+    }
+}
+
+/// `n` quadwords of the transfer that is going on, to host address `at`.
+@overflow(wrap)
+fn GsPort.download(mut g: GsPort, at: u64, n: u32) needs { std.Unsafe } {
+    let t = g.move_
+    for i in 0u64..n.to_u64() * 2 {
+        let out = t.rest
+        let have = t.rest_bits
+        t.rest = 0
+        t.rest_bits = 0
+        while have < 64 && t.way == 1 {
+            let x = t.l.get(g.vram, t.place()).to_u64()
+            out |= x << have
+            have += t.l.bits
+            if have > 64 {
+                t.rest_bits = have - 64
+                t.rest = x >> (t.l.bits - t.rest_bits)
+            }
+            t.step()
+        }
+        poke64(at + i * 8, out)
+    }
+    g.move_ = t
+}
+
+/// Copies a rectangle inside the graphics memory, in the order that the program asks for.
+@overflow(wrap)
+fn GsPort.copy_inside(mut g: GsPort, t: Transfer) needs { std.Unsafe } {
+    let b = g.r[0x50]
+    let p = g.r[0x51]
+    let from = layout(((b >> 24) & 0x3f).to_u32())
+    let base = (b & 0x3fff).to_u32()
+    let bw = ((b >> 16) & 0x3f).to_u32()
+    let sx = (p & 0x7ff).to_u32()
+    let sy = ((p >> 16) & 0x7ff).to_u32()
+    let up = ((p >> 59) & 1) != 0
+    let back = ((p >> 60) & 1) != 0
+    for i in 0u32..t.h {
+        let y = if up { t.h - 1 - i } else { i }
+        let here = from.row(base, bw, (sy + y) & 2047)
+        let there = t.l.row(t.base, t.bw, (t.y + y) & 2047)
+        for j in 0u32..t.w {
+            let x = if back { t.w - 1 - j } else { j }
+            let c = from.get(g.vram, from.at(here, (sx + x) & 2047))
+            t.l.put(g.vram, t.l.at(there, (t.x + x) & 2047), c)
+        }
+    }
+}
