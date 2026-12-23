@@ -6,15 +6,17 @@ const PLAY_HELP: str = """
       --png DIR    write each field's picture, or only that of --field N
       --sums       print a checksum of the graphics memory after each field
       --simple     draw each pixel by itself, which is slow and what every faster way is compared with
+      --hands N    let N more cores draw, 0 for none
       --times N    draw the whole tape N times and print the fastest
     """
 
-pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.Fs } {
+pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } {
     let png = ""
     let only: u64 = 0
     let times: u64 = 1
     let sums = false
     let simple = false
+    let asked: u32 = MOST_HANDS
     let path = ""
     let i: u64 = 1
     while i < args.len() {
@@ -24,6 +26,9 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.
             i += 1
         } else if args[i] == "--field" && more {
             only = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 1
+        } else if args[i] == "--hands" && more {
+            asked = (std.num.parse_u64(args[i + 1]) ?? 0).to_u32()
             i += 1
         } else if args[i] == "--times" && more {
             times = std.num.parse_u64(args[i + 1]) ?? 1
@@ -45,14 +50,38 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.
     }
     let begin = at + 0x610000
     if file.len() > 0 { let _ = Host.copy_in(begin, file, file.len()) }
+    let hands = if simple { 0 } else { hands_here(asked) }
+    let team = if hands == 0 { 0 } else { team_open() }
+    scope {
+        // Those beyond `hands` go home at once.
+        let a = fork { team_work(team, at, 0, hands) }
+        let b = fork { team_work(team, at, 1, hands) }
+        let c = fork { team_work(team, at, 2, hands) }
+        let d = fork { team_work(team, at, 3, hands) }
+        let e = fork { team_work(team, at, 4, hands) }
+        let f = fork { team_work(team, at, 5, hands) }
+        let out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands)
+        team_close(team)
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+        d.join_ok()
+        e.join_ok()
+        f.join_ok()
+        out
+    }
+}
+
+fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, simple: bool, png: str, team: u64, hands: u32) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.Fs } {
     let best = std.u64.MAX
     let shown = ""
     for round in 0..times {
         let g = GsPort.new(at)
         g.simple = simple
-        let reel = Reel { at: begin, end: begin + file.len() }
+        g.hire(team, hands)
+        let reel = Reel { at: begin, end: begin + size }
         if !g.load(mut reel) {
-            std.sys.Stdio.eprintln("bcsx2: $path isn't a tape")
+            std.sys.Stdio.eprintln("bcsx2: this isn't a tape")
             return 1
         }
         let spent: u64 = 0
@@ -61,6 +90,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.
         while on {
             let start = std.perf.now_ns()
             on = g.play(mut reel, at + 0x500000)
+            if !on { g.catch_up() }
             spent += std.perf.now_ns() - start
             fields += 1
             if round > 0 { continue }
@@ -76,7 +106,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, std.sys.Stdio, std.sys.
             }
         }
         if spent < best { best = spent }
-        shown = "$fields fields, ${g.count.prims} primitives, ${g.count.pixels} pixels, ${g.count.uploaded} bytes uploaded"
+        shown = "$fields fields, ${g.count.prims} primitives, ${g.pixels()} pixels, ${g.count.uploaded} bytes uploaded, ${g.count.waits} waits for $hands more cores"
     }
     std.sys.Stdio.eprintln("$shown in ${best / 1000} us")
     0

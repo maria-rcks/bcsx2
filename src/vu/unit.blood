@@ -53,6 +53,8 @@ pub struct Vu {
     /// Room for machine code, and the numbers it needs, each four times.
     spare: [u32; 64] = [0; 64]
     numbers: [u32; 32] = VU_NUMBERS
+    /// Cycles until a quotient arrives, when the main processor's blocks leave with one on its way.
+    q_soon: u32 = 0
     /// 0 or 1.
     pub which: u32
     pub time: u64 = 0
@@ -125,6 +127,7 @@ const VU_ONE: u32 = 1088
 /// The powers of two of the fixed-point formats, down and up, one word each.
 const VU_DOWN: u32 = 1104
 const VU_UP: u32 = 1120
+pub const VU_Q_SOON: u32 = 1136
 const VU_NUMBERS: [u32; 32] = [
     23, 23, 23, 23, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7fffff, 0x7fffff, 0x7fffff, 0x7fffff,
     0x800000, 0x800000, 0x800000, 0x800000, 126, 126, 126, 126, 1, 1, 1, 1,

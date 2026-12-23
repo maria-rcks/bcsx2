@@ -259,6 +259,15 @@ fn Machine.macro_op(mut m: Machine, op: u32) -> bool needs { std.Unsafe, Host } 
     true
 }
 
+/// After a visit to the main processor's blocks: a quotient that they left on its way gets its time.
+@overflow(wrap)
+pub fn Machine.vu_q_settle(mut m: Machine) {
+    let soon = m.vu.unit[0].q_soon
+    if soon == 0 { return }
+    m.vu.unit[0].q_at = m.cpu.cycles + soon.to_u64()
+    m.vu.unit[0].q_soon = 0
+}
+
 /// The control registers: 0 to 15 are the whole-number registers.
 fn Machine.control_read(mut m: Machine, r: u32) -> u32 needs { std.Unsafe, Host } {
     if r < 16 { return m.vu.unit[0].get_vi(r) }

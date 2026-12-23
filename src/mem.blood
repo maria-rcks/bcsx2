@@ -7,7 +7,7 @@ pub const RAM_SIZE: u64 = 0x2000000
 pub const PAD_SIZE: u64 = 0x4000
 pub const IOP_RAM_SIZE: u64 = 0x200000
 
-pub extern service Host {
+pub shareable extern service Host {
     fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
     fn truncate(fd: i32, len: i64) -> i32 = "ftruncate"
     fn copy(to: u64, from: u64, len: u64) -> u64 = "memcpy"
@@ -16,8 +16,20 @@ pub extern service Host {
     fn fill(to: u64, byte: i32, len: u64) -> u64 = "memset"
     /// Enters translated code, like `Code.visit_state`.
     @indirect fn visit(at: u64, state: u64, memory: u64, left: i64, code: u64) -> u64
+    fn open_in(folder: i32, name: std.ffi.CStr, flags: i32) -> i32 = "openat"
+    fn read_at(fd: i32, to: u64, len: u64, off: i64) -> i64 = "pread"
+    fn read_into(fd: i32, @ptr mut to: [u8], len: u64, off: i64) -> i64 = "pread"
+    fn seek(fd: i32, off: i64, from: i32) -> i64 = "lseek"
+    fn close(fd: i32) -> i32 = "close"
     /// The address of a vector unit's state, for machine code. Copies nothing when `len` is 0.
     fn vu_address(mut vu: Vu, from: u64, len: u64) -> u64 = "memcpy"
+    // The system's lock and condition, for threads that have had nothing to do for a while.
+    fn lock_init(m: u64, how: u64) -> i32 = "pthread_mutex_init"
+    fn lock(m: u64) -> i32 = "pthread_mutex_lock"
+    fn unlock(m: u64) -> i32 = "pthread_mutex_unlock"
+    fn bell_init(c: u64, how: u64) -> i32 = "pthread_cond_init"
+    fn wait(c: u64, m: u64) -> i32 = "pthread_cond_wait"
+    fn ring(c: u64) -> i32 = "pthread_cond_broadcast"
 }
 
 @target(os: "linux")

@@ -27,16 +27,21 @@ for t in "${tapes[@]}"; do
 done
 cat > "$out/run.sh" <<'END'
 #!/bin/bash
+# About half a minute. The last line says whether every field is right.
 cd "$(dirname "$0")" || exit 1
 clang -O2 -Wl,-dead_strip o/*.o -lobjc -o bcsx2 || exit 1
-s=0
+wrong=0
+echo "microseconds for the whole tape, best of 5, with 0 to 6 more cores"
 for z in tapes/*.tape.gz; do
   t=${z%.gz}; n=$(basename "$t" .tape)
   [ -f "$t" ] || gunzip -k "$z"
-  if ./bcsx2 play --sums "$t" 2>/dev/null | cmp -s - "tapes/$n.sums"; then echo "same  $n: every field as on Linux"; else echo "DIFFERENT $n"; s=1; fi
-  for round in 1 2 3; do echo "      $(./bcsx2 play --times 10 "$t" 2>&1)"; done
+  for h in 0 6; do ./bcsx2 play --sums --hands $h "$t" 2>/dev/null | cmp -s - "tapes/$n.sums" || { wrong=$((wrong + 1)); echo "DIFFERENT $n with $h"; }; done
+  printf "%-16s" "$n"
+  for h in 0 1 2 3 4 5 6; do printf " %8s" "$(./bcsx2 play --times 5 --hands $h "$t" 2>&1 | sed -n 's/.* in \([0-9]*\) us$/\1/p')"; done
+  echo
 done
-exit $s
+[ $wrong = 0 ] && echo "every field is the same as on Linux" || echo "$wrong comparisons failed"
+exit $((wrong > 0))
 END
 chmod +x "$out/run.sh"
 du -sh "$out"

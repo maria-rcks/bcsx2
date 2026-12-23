@@ -18,7 +18,7 @@ const LIBRARY_VERSIONS: [u32; 30] = [
 ]
 const LIBRARY_SIZES: [u32; 30] = [
     16, 16, 28, 10, 34, 20, 40, 26, 46, 18
-    50, 16, 14, 14, 16, 14, 10, 21, 32, 15
+    50, 16, 14, 14, 16, 14, 10, 24, 32, 15
     36, 34, 120, 22, 64, 28, 4, 8, 32, 6,
 ]
 /// Libraries that are only there after a program has loaded their module from the ROM.
@@ -27,6 +27,10 @@ fn later_library(i: u64) -> bool { i == 24 || i == 25 }
 /// Where our part of the second processor's memory lies. Everything from `FREE_FROM` on is given out.
 const LOADCORE_DATA: u32 = 0x800
 const SCRATCH: u32 = 0xe00
+/// The functions for interrupts, 8 bytes for each line, at their place on the console: some modules look here
+/// and put their own in front. The lowest two bits of an address say which registers the function needs saved.
+const LINES: u32 = 0x480
+const INTRMAN_DATA: u32 = 0x1100
 const IRQ_STACK: u32 = 0x3000
 const TABLES: u32 = 0x3000
 pub const FREE_FROM: u32 = 0x8000
@@ -39,7 +43,7 @@ const CALL_THREAD_END: u32 = 2
 @derive(Copy, Eq) pub enum After {
     /// Its answer is the answer.
     Answer
-    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded, CardDone
+    Module, Serve, Print, Driver, FileDone, Loaded, ElfLoaded
 }
 /// One function of a module that we called, or a pause of ours, and where the thread goes on.
 @derive(Copy) pub struct Frame { pub after: After, pub ra: u32 = 0, pub sp: u32 = 0, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0 }
@@ -59,7 +63,6 @@ pub struct IopKernel {
     irq_kind: Kind = Kind.Plain
     irq_x: u32 = 0
     irq_frames: Vec<Frame>
-    lines: Vec<LineHandler>
     /// Work that our own modules do in an interrupt: a bit for each of `SOFT_...`.
     pub soft: u32 = 0
     dispatch_off: bool = false
@@ -92,10 +95,8 @@ pub const SOFT_SIF: u32 = 2
 pub const SOFT_DISC: u32 = 4
 
 pub fn IopKernel.new() -> IopKernel {
-    let lines: Vec<LineHandler> = []
-    for _i in 0..64 { lines.push(LineHandler {}) }
     IopKernel {
-        threads: [IopThread { frames: [] }], calls: std.VecDeque.new(), irq_frames: [], lines: move lines,
+        threads: [IopThread { frames: [] }], calls: std.VecDeque.new(), irq_frames: [],
         semas: [], flags: [], boxes: [], pools: [], alarms: [], vblanks: [], blocks: [], heaps: [], modules: [],
         devices: [], files: [], services: Services.new(),
     }
@@ -111,6 +112,10 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     let now = m.cpu.cycles / 8
     let disc = std.mem.replace(mut m.iop.disc, Drive.new())
     let sio = std.mem.replace(mut m.iop.sio, Sio2.new())
+    // Starting this processor again leaves the other chips as they are.
+    let spu = std.mem.replace(mut m.iop.spu, Spu.new())
+    let folder = m.iop.host_folder
+    for i in 0..m.iop.k.files.len() { if m.iop.k.files[i].kind == .Host { m.file_free(i) } }
     let turning = m.iop.turning
     let alone = m.iop.k.alone
     m.iop = Iop.new()
@@ -119,6 +124,8 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop.disc = move disc
     m.iop.disc.stop_reading()
     m.iop.sio = move sio
+    m.iop.spu = move spu
+    m.iop.host_folder = folder
     m.iop.k.alone = alone
     m.iop.i_mask = (1u32 << IRQ_DMA) | (1u32 << IRQ_VBLANK) | (1u32 << IRQ_VBLANK_END)
     m.iop.dicr = 0x800000
@@ -142,6 +149,9 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop.k.blocks.push(Block { at: 0, size: FREE_FROM, used: true })
     m.iop.k.blocks.push(Block { at: FREE_FROM, size: IOP_RAM_SIZE.to_u32() - FREE_FROM, used: false })
     m.iop.k.system_flag = m.flag_create(2, 0, 0)
+    m.iop_set_word(INTRMAN_DATA, LINES)
+    // The disc library has the drive's line. Ours needs no function there, but modules hook themselves in front of it.
+    m.set_line_handler(IRQ_DISC, m.iop_stub(28, S_LINE) | 1, 0)
     m.iop_plan(.VblankOn, IOP_SHOWN)
     m.services_start()
 }
@@ -271,7 +281,6 @@ fn Machine.frame_end(mut m: Machine) needs { std.Unsafe, Host } {
         .FileDone => m.file_done(f, x)
         .Loaded => m.module_loaded(f)
         .ElfLoaded => m.elf_loaded(f)
-        .CardDone => m.card_done(f)
     }
 }
 
@@ -346,8 +355,15 @@ fn Machine.irq_line(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
     if line >= 14 && line <= 16 { m.timer_tells((line - 11).to_u64()) }
     m.irq_call(line)
 }
+fn Machine.line_handler(m: Machine, line: u32) -> LineHandler needs { std.Unsafe } {
+    LineHandler { entry: m.iop_word(LINES + (line & 63) * 8) & 0xfffffffc, arg: m.iop_word(LINES + (line & 63) * 8 + 4) }
+}
+fn Machine.set_line_handler(mut m: Machine, line: u32, entry: u32, arg: u32) needs { std.Unsafe } {
+    m.iop_set_word(LINES + (line & 63) * 8, entry)
+    m.iop_set_word(LINES + (line & 63) * 8 + 4, arg)
+}
 fn Machine.irq_call(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
-    let h = m.iop.k.lines[(line & 63).to_u64()]
+    let h = m.line_handler(line)
     if h.entry != 0 { m.iop.k.calls.push_back(IrqCall { entry: h.entry, a0: h.arg, kind: .Line, x: line }) } else { m.sound_line(line) }
 }
 /// Calls `entry` in an interrupt, as soon as one is allowed.
@@ -405,16 +421,17 @@ fn Machine.lib_intrman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     let a0 = m.iop.cpu.arg(0)
     let a1 = m.iop.cpu.arg(1)
     match n {
+        3 => m.iop_ret(INTRMAN_DATA)
         4 => {
             if a0 >= 64 { return m.iop_ret(err(101)) }
-            if m.iop.k.lines[a0.to_u64()].entry != 0 { return m.iop_ret(err(104)) }
-            m.iop.k.lines[a0.to_u64()] = LineHandler { entry: m.iop.cpu.arg(2), arg: m.iop.cpu.arg(3) }
+            if m.line_handler(a0).entry != 0 { return m.iop_ret(err(104)) }
+            m.set_line_handler(a0, if m.iop.cpu.arg(2) == 0 { 0 } else { (m.iop.cpu.arg(2) & 0xfffffffc) | (a1 & 3) }, m.iop.cpu.arg(3))
             m.iop_ret(0)
         }
         5 => {
             if a0 >= 64 { return m.iop_ret(err(101)) }
-            if m.iop.k.lines[a0.to_u64()].entry == 0 { return m.iop_ret(err(105)) }
-            m.iop.k.lines[a0.to_u64()] = LineHandler {}
+            if m.line_handler(a0).entry == 0 { return m.iop_ret(err(105)) }
+            m.set_line_handler(a0, 0, 0)
             m.iop_ret(0)
         }
         6 => {

@@ -215,6 +215,9 @@ pub struct VuPlan {
     /// All cycles of the block, and the pipelines behind it.
     pub cycles: u32
     pub shape: VuShape
+    /// Q and P arrive between its last instruction and the next one.
+    pub q: bool = false
+    pub p: bool = false
     pub exit: VuExit
 }
 
@@ -308,7 +311,7 @@ pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape, native: bool, 
         if l.clears { p.clips_in = p.clips.len() }
         p.now += 1
         at = (at + 1) & pairs
-        if last { return VuPlan { cycles: p.now - 1, shape: p.shape(), exit, steps: move steps } }
+        if last { return VuPlan { cycles: p.now - 1, shape: p.shape(), q: p.q != 0 && p.q <= p.now, p: p.p != 0 && p.p <= p.now, exit, steps: move steps } }
         if branches || ends || kicks {
             last = true
             exit = if branches { .Branch } else if ends { .Ends } else { .Kick }
@@ -316,7 +319,7 @@ pub fn plan_block(code: u64, which: u32, pc: u32, shape: VuShape, native: bool, 
     }
     // Cut short right after a branch or its like: that one has to go as well.
     if last && whole { return plan_block(code, which, pc, shape, native, steps.len() - 1, true) }
-    VuPlan { cycles: p.now - 1, shape: p.shape(), exit: .Full, steps: move steps }
+    VuPlan { cycles: p.now - 1, shape: p.shape(), q: p.q != 0 && p.q <= p.now, p: p.p != 0 && p.p <= p.now, exit: .Full, steps: move steps }
 }
 
 /// The state of the pipelines as the interpreter has it.

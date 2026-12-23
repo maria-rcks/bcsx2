@@ -71,7 +71,7 @@ fn vu_native_can(upper: u32, lower: u32, which: u32) -> bool {
     match lower & 63 {
         0x30 | 0x31 | 0x32 | 0x34 | 0x35 => true
         0x3c | 0x3d | 0x3e | 0x3f => match special(lower) {
-            0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x3b | 0x3c | 0x3d | 0x3e | 0x3f | 0x68 | 0x69 => true
+            0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x38 | 0x3b | 0x3c | 0x3d | 0x3e | 0x3f | 0x68 | 0x69 => true
             0x64 | 0x6c | 0x7b => which == 1
             _ => false
         }
@@ -177,10 +177,10 @@ fn lower_address(op: u32) -> Option<(u32, u32)> {
     match special(op) { 0x34 | 0x3e | 0x3f => .Some((fs, 0)), 0x36 => .Some((fs, 0xffffffff)), 0x35 => .Some((ft, 0)), 0x37 => .Some((ft, 0xffffffff)), _ => .None }
 }
 
-/// The vector register that the lower instruction reads.
-fn lower_reads(op: u32) -> u32 {
+/// Whether the lower instruction reads vector register `r`.
+fn lower_reads(op: u32, r: u32) -> bool {
     let u = use_of_lower(op, 1)
-    if u.a != 0 { u.a } else { u.b }
+    r != 0 && (u.a == r || u.b == r)
 }
 
 /// The upper half: everything that may leave the block comes before anything is written.
@@ -192,7 +192,7 @@ fn VuWork.upper(mut w: VuWork, s: VuStep) {
     let lower = if (op >> 31) != 0 { 0x8000033cu32 } else { s.lower }
     w.moved = 0
     // The lower half still reads the old value of what this one writes.
-    if u.to != 0 && lower_reads(lower) == u.to {
+    if lower_reads(lower, u.to) {
         w.a.q_get(0, u.to * 16)
         w.a.q_put(0, VU_OLD)
     }
@@ -200,50 +200,8 @@ fn VuWork.upper(mut w: VuWork, s: VuStep) {
     let slot = VU_MAC_NEW + (w.macs & 7) * 4
     // A slot must be empty before it is used again.
     w.a.vu_upper(op, cpu, slot, mut w.made)
-    if u.to != 0 && lower_reads(lower) == u.to { w.moved = u.to }
+    if lower_reads(lower, u.to) { w.moved = u.to }
     if u.mac { w.macs += 1 }
-}
-
-/// CLIP: six bits in our register 0 for x, y and z being beyond the size of w.
-@overflow(wrap)
-fn VuWork.clip(mut w: VuWork, op: u32) {
-    let fs = (op >> 11) & 31
-    let ft = (op >> 16) & 31
-    let cpu = w.a.plan.cpu
-    let t0 = w.a.plan.t0
-    let t2 = w.a.plan.t2
-    let bits = w.r(0)
-    w.a.q_get(0, fs * 16)
-    w.a.q_get_all(1, cpu, ft * 16 + 12)
-    // Sizes as whole numbers. What is too small for a normal number counts as zero, and zero is
-    // beyond nothing.
-    for (d, n) in [(2u32, 0u32), (1u32, 1u32)] {
-        w.a.q_shift(.Left, 2, d, n, 1)
-        w.a.q_shift(.Right, 2, d, d, 1)
-    }
-    w.a.q_get(3, VU_MANTISSA)
-    w.a.q(.Max, 2, 1, 1, 3)
-    w.a.q(.Greater, 2, 2, 2, 1)
-    // Beyond on the negative side, and on the positive.
-    w.a.q(.And, 2, 3, 2, 0)
-    w.a.q_signs(bits, 3)
-    w.a.q(.AndNot, 2, 3, 2, 0)
-    w.a.q_signs(t2, 3)
-    // x, y and z go from bits 0, 1 and 2 to bits 0, 2 and 4, and the negative ones between them.
-    let part = w.r(1)
-    let sum = w.r(2)
-    w.a.imm(sum, 0)
-    // Bit 0 is +x, bit 1 is -x, and so on.
-    for (v, side) in [(bits, 0u32), (t2, 1u32)] {
-        for k in 0u32..3u32 {
-            w.a.alu_imm(.And, part, v, 1u32 << k)
-            let by = k + 1 - side
-            if by != 0 { w.a.shift(.Left, true, part, part, by) }
-            w.a.alu(.Or, sum, sum, part)
-        }
-    }
-    w.a.mov(bits, sum)
-    let _ = t0
 }
 
 @overflow(wrap)
@@ -359,6 +317,7 @@ fn VuWork.lower(mut w: VuWork, s: VuStep) {
             w.store(fs, dest, ft, if (ft & 15) == 0 { 0 } else { 0xffffffff })
             w.step(s, ft, 0xffffffff)
         }
+        0x38 => w.a.vu_quotient(w.vf_at(fs) + (dest & 3) * 4, w.vf_at(ft) + (dest >> 2) * 4, cpu, mut w.made)
         0x3c => {
             w.a.get32(x, w.vf_at(fs) + (dest & 3) * 4)
             w.calculated(s, ft, x)
@@ -516,7 +475,7 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
     }
     let entry_macs = ((shape.rest >> 12) & 7).popcount()
     let entry_clips = ((shape.rest >> 15) & 7).popcount()
-    let k = VuWork { a: Asm.new(m.jit.arm), made: VuMade { outs: [], calls: [] }, which, sides: [], macs: entry_macs, clips: entry_clips }
+    let k = VuWork { a: Asm.new(m.jit.arm), made: VuMade { outs: [], calls: [], divides: [] }, which, sides: [], macs: entry_macs, clips: entry_clips }
     let number = m.vu.native.blocks.len().to_u32()
     let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
     // Cycles at which each step could have begun without waiting: the interpreter waits itself.
@@ -525,11 +484,8 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
         let s = plan.steps[i]
         let immediate = (s.upper >> 31) != 0
         // What arrives now can be seen.
-        if s.q { k.see_q() }
-        if s.p {
-            k.a.get32(k.a.plan.t0, VU_P_NEW)
-            k.a.put32(k.a.plan.t0, VU_P)
-        }
+        if s.q { k.a.vu_q_arrives(k.a.plan.cpu) }
+        if s.p { k.see_p() }
         let reads_mac = !immediate && (s.lower >> 31) == 0 && ((s.lower >> 25) >= 0x14 && (s.lower >> 25) < 0x1c)
         let reads_clip = !immediate && (s.lower >> 31) == 0 && ((s.lower >> 25) == 0x10 || (s.lower >> 25) == 0x12 || (s.lower >> 25) == 0x13 || (s.lower >> 25) == 0x1c)
         // Each kind has 8 slots, and at most 4 are on their way.
@@ -561,6 +517,8 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
     }
     let last = plan.steps[plan.steps.len() - 1]
     k.line_up(last, plan)
+    if plan.q { k.a.vu_q_arrives(k.a.plan.cpu) }
+    if plan.p { k.see_p() }
     let end_of = k.a.plan.t0
     let after = (last.pc + 1) & pairs
     let ends: Vec<u32> = []
@@ -630,9 +588,11 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
         let here = at + e.to_u64()
         if m.jit.arm { bytes.put_u32_le(e.to_u64(), aimed(0x14000000, (here - m.jit.base).to_u32(), (m.jit.end - m.jit.base).to_u32())) } else { bytes.put_u32_le(e.to_u64() + 1, (m.jit.end - here - 5).to_u32()) }
     }
-    for c in k.made.calls {
-        let here = at + c.to_u64()
-        if m.jit.arm { bytes.put_u32_le(c.to_u64(), aimed(0x94000000, (here - m.jit.base).to_u32(), (m.jit.vu_lost - m.jit.base).to_u32())) } else { bytes.put_u32_le(c.to_u64() + 1, (m.jit.vu_lost - here - 5).to_u32()) }
+    for (list, to) in [(k.made.calls.clone(), m.jit.vu_lost), (k.made.divides.clone(), m.jit.vu_divided)] {
+        for c in list {
+            let here = at + c.to_u64()
+            if m.jit.arm { bytes.put_u32_le(c.to_u64(), aimed(0x94000000, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { bytes.put_u32_le(c.to_u64() + 1, (to - here - 5).to_u32()) }
+        }
     }
     m.write_code(at, bytes)
     m.jit.used = (m.jit.used + bytes.len() + 15) & ~15u64
@@ -640,33 +600,20 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
     number + 1
 }
 
-/// Q arrives, with the two flags of the divider.
-fn VuWork.see_q(mut w: VuWork) {
-    let t0 = w.a.plan.t0
-    let x = w.r(1)
-    w.a.get32(t0, VU_Q_NEW)
-    w.a.put32(t0, VU_Q)
-    w.a.get32(x, VU_Q_FLAGS)
-    w.a.get32(t0, VU_STATUS)
-    w.a.alu_imm(.And, t0, t0, 0xfcf)
-    w.a.alu(.Or, t0, t0, x)
-    w.a.shift(.Left, true, x, x, 6)
-    w.a.alu(.Or, t0, t0, x)
-    w.a.put32(t0, VU_STATUS)
+fn VuWork.see_p(mut w: VuWork) {
+    w.a.get32(w.a.plan.t0, VU_P_NEW)
+    w.a.put32(w.a.plan.t0, VU_P)
 }
 
 /// CLIP's six bits on top of the newest result, into the next slot.
 @overflow(wrap)
 fn VuWork.clip_result(mut w: VuWork, op: u32) {
-    let bits = w.r(0)
-    let sum = w.r(1)
-    w.clip(op)
+    let t0 = w.a.plan.t0
+    w.a.vu_clip(op, w.a.plan.cpu)
     // The newest may still be on its way.
-    w.a.get32(sum, if w.clips == w.clips_seen { VU_CLIP } else { VU_CLIP_NEW + ((w.clips - 1) & 7) * 4 })
-    w.a.shift(.Left, true, sum, sum, 6)
-    w.a.alu(.Or, sum, sum, bits)
-    w.a.alu_imm(.And, sum, sum, 0xffffff)
-    w.a.put32(sum, VU_CLIP_NEW + (w.clips & 7) * 4)
+    w.a.get32(t0, if w.clips == w.clips_seen { VU_CLIP } else { VU_CLIP_NEW + ((w.clips - 1) & 7) * 4 })
+    w.a.vu_push_clip()
+    w.a.put32(t0, VU_CLIP_NEW + (w.clips & 7) * 4)
     w.clips += 1
 }
 

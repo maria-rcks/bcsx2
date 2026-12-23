@@ -1,6 +1,6 @@
 # How the parts plug in
 
-`Machine` in `src/machine.blood` is the whole console. Every part is a set of functions on it and has one field for its own state. Nothing runs beside it yet: the EE runs until the next event, the event happens, and so on.
+`Machine` in `src/machine.blood` is the whole console. Every part is a set of functions on it and has one field for its own state. The EE runs until the next event, the event happens, and so on. Only the drawing goes on beside it, on other cores: `m.gs` waits for them by itself wherever that matters. Whoever reads or writes `m.mem.vram` directly calls `m.gs.catch_up()` first.
 
 ## What every part uses
 

@@ -37,6 +37,7 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
     }
     if t.w == 0 || t.h == 0 { t.way = 3 }
     if way == 2 {
+        g.catch_up()
         g.copy_inside(t)
         t.way = 3
     }
@@ -46,6 +47,12 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
 /// The place of the next pixel of transfer `t`.
 @inline @overflow(wrap) fn Transfer.place(t: Transfer) -> u32 {
     t.l.at(t.l.row(t.base, t.bw, (t.y + t.at_y) & 2047), (t.x + t.at_x) & 2047)
+}
+/// The pages that it reaches. A rectangle that wraps around may be anywhere.
+@overflow(wrap) fn Transfer.pages(t: Transfer) -> (u32, u32) {
+    if t.x + t.w > 2048 || t.y + t.h > 2048 { return (0, 512) }
+    let p = t.l.pages(t.base, t.bw, t.y + t.h - 1)
+    (p.0, p.1 + ((t.x + t.w) >> t.l.wide))
 }
 /// Goes one pixel on. The transfer ends after the last.
 @inline @overflow(wrap) fn Transfer.step(mut t: Transfer) {
@@ -59,9 +66,10 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
 
 /// Eight bytes for the transfer that is going on.
 @overflow(wrap)
-fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe } {
+fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe, Host } {
     if g.move_.way != 0 { return }
     let t = g.move_
+    if g.marked { g.settle_pages(t.pages(), true) }
     let bits = t.l.bits
     let rest = x
     let have: u32 = 64
@@ -85,20 +93,99 @@ fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe } {
     g.move_ = t
 }
 
-/// `size` bytes at host address `at`.
+/// `size` bytes at host address `at`, a row at a time.
 @overflow(wrap)
-fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe } {
+fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe, Host } {
     g.count.uploaded += size
     let i: u64 = 0
-    while i < size && g.move_.way == 0 {
-        g.upload_word(peek64(at + i))
-        i += 8
+    if g.simple || g.move_.l.bits == 24 {
+        while i < size && g.move_.way == 0 {
+            g.upload_word(peek64(at + i))
+            i += 8
+        }
+        return
     }
+    let t = g.move_
+    if t.way != 0 { return }
+    if g.marked { g.settle_pages(t.pages(), true) }
+    let left = size * 8 / t.l.bits.to_u64()
+    let from = at
+    while left > 0 && t.way == 0 {
+        let row = t.l.line(t.base, t.bw, (t.y + t.at_y) & 2047)
+        let table = g.vram + X_TABLES + (t.l.kind() + (row >> 31).to_u64()) * 8192
+        let n = (t.w - t.at_x).to_u64()
+        if n > left { n = left }
+        t.l.put_row(g.vram, table, row & 0x7fffffff, t.x + t.at_x, from, n)
+        from += n * t.l.bits.to_u64() / 8
+        left -= n
+        t.at_x += n.to_u32()
+        if t.at_x == t.w {
+            t.at_x = 0
+            t.at_y += 1
+            if t.at_y == t.h { t.way = 3 }
+        } else {
+            // The data ends here. Four bits may leave half a byte, but never at the end of a word.
+            break
+        }
+        if t.l.bits == 4 && (n & 1) != 0 && left > 0 {
+            // The next row begins inside a byte.
+            g.move_ = t
+            g.upload_odd(from, left)
+            return
+        }
+    }
+    g.move_ = t
+}
+/// The rest of an upload of 4 bits whose rows have an odd width: `left` pixels, the first in the
+/// upper half of the byte at `from`.
+@overflow(wrap)
+fn GsPort.upload_odd(mut g: GsPort, from: u64, left: u64) needs { std.Unsafe } {
+    let t = g.move_
+    let i: u64 = 1
+    while i <= left && t.way == 0 {
+        t.l.put(g.vram, t.place(), (peek8(from + (i >> 1)) >> ((i & 1) * 4).to_u8()).to_u32() & 15)
+        t.step()
+        i += 1
+    }
+    g.move_ = t
+}
+
+/// Writes `n` pixels from `from` into a row, beginning at `x`. `start` and `table` are the parts of
+/// their place for the row and for x.
+@overflow(wrap)
+fn Layout.put_row(l: Layout, vram: u64, table: u64, start: u32, x: u32, from: u64, n: u64) needs { std.Unsafe } {
+    match l.units {
+        20 => {
+            if l.bits == 32 {
+                for i in 0u64..n { poke32(vram + (row_at(table, start, x, i) & 0xfffff).to_u64() * 4, peek32(from + i * 4)) }
+                return
+            }
+            let mask = ((1u32 << l.bits) - 1) << l.low
+            for i in 0u64..n {
+                let to = vram + (row_at(table, start, x, i) & 0xfffff).to_u64() * 4
+                let c = if l.bits == 8 { peek8(from + i).to_u32() } else { (peek8(from + (i >> 1)) >> ((i & 1) * 4).to_u8()).to_u32() }
+                poke32(to, (peek32(to) & ~mask) | ((c << l.low) & mask))
+            }
+        }
+        21 => for i in 0u64..n { poke16(vram + (row_at(table, start, x, i) & 0x1fffff).to_u64() * 2, peek16(from + i * 2)) }
+        22 => for i in 0u64..n { poke8(vram + (row_at(table, start, x, i) & 0x3fffff).to_u64(), peek8(from + i)) }
+        _ => for i in 0u64..n {
+            let at = row_at(table, start, x, i)
+            let to = vram + ((at >> 1) & 0x3fffff).to_u64()
+            let c = (peek8(from + (i >> 1)) >> ((i & 1) * 4).to_u8()) & 15
+            let shift = ((at & 1) * 4).to_u8()
+            poke8(to, (peek8(to) & ~(15u8 << shift)) | (c << shift))
+        }
+    }
+}
+@inline(always) @overflow(wrap) fn row_at(table: u64, start: u32, x: u32, i: u64) -> u32 needs { std.Unsafe } {
+    start + peek32(table + ((x + i.to_u32()) & 2047).to_u64() * 4)
 }
 
 /// `n` quadwords of the transfer that is going on, to host address `at`.
 @overflow(wrap)
-fn GsPort.download(mut g: GsPort, at: u64, n: u32) needs { std.Unsafe } {
+fn GsPort.download(mut g: GsPort, at: u64, n: u32) needs { std.Unsafe, Host } {
+    g.catch_up()
     let t = g.move_
     for i in 0u64..n.to_u64() * 2 {
         let out = t.rest

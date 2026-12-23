@@ -4,8 +4,9 @@
 namespace bcsx2
 
 /// Places in the code that somebody else has to aim: jumps to the way out, on which nothing of the
-/// instruction is written yet, and calls of the routine for lost carries.
-pub struct VuMade { pub outs: Vec<u32>, pub calls: Vec<u32> }
+/// instruction is written yet, and calls of shared routines.
+/// `calls` go to the routine for lost carries, `divides` to the one for quotients.
+pub struct VuMade { pub outs: Vec<u32>, pub calls: Vec<u32>, pub divides: Vec<u32> }
 
 /// The order in which machine code sees the fields: x is bit 0, not bit 3.
 @inline fn lanes(dest: u32) -> u32 { ((dest >> 3) & 1) | ((dest >> 1) & 2) | ((dest << 1) & 4) | ((dest << 3) & 8) }
@@ -174,7 +175,7 @@ pub fn vu_can(op: u32) -> bool {
     if low == 0x2e { return true }
     if low < 0x3c { return false }
     let id = special(op)
-    (id >= 0x10 && id < 0x18) || id == 0x1d || id == 0x2e || id == 0x2f || id == 0x30 || id == 0x31
+    (id >= 0x10 && id < 0x18) || id == 0x1d || id == 0x1f || id == 0x2e || id == 0x2f || id == 0x30 || id == 0x31
 }
 
 /// Code for one COP2 instruction, with the address of VU0's state in register `state`, which isn't
@@ -249,6 +250,13 @@ fn Asm.vu_upper(mut a: Asm, op: u32, state: u32, slot: u32, mut made: VuMade) {
         a.vu_flags(state, 14, low == 0x2e, slot, mut made)
         if low != 0x2e { a.vu_write(state, VU_ACC, 14) } else if fd != 0 { a.vu_write(state, fd * 16, 14) }
         return
+    }
+    if id == 0x1f {
+        a.vu_clip(op, state)
+        let t0 = a.plan.t0
+        a.word_at(false, t0, state, VU_CLIP)
+        a.vu_push_clip()
+        return a.word_at(true, t0, state, VU_CLIP)
     }
     if id == 0x2f || ft == 0 { return }
     a.q_get_at(0, state, fs * 16)
@@ -423,4 +431,239 @@ fn Asm.vu_rows(mut a: Asm, x: u32, y: u32, z: u32) {
     a.q(.Or, 2, x, x, 5)
     a.q_shift(.Left, 2, x, x, 1)
     a.q(.Xor, 2, z, z, 4)
+}
+
+/// CLIP: t2 = six bits for x, y and z being beyond the size of w. Bit 0 is +x, bit 1 is -x, and so on.
+@overflow(wrap)
+fn Asm.vu_clip(mut a: Asm, op: u32, state: u32) {
+    let fs = (op >> 11) & 31
+    let ft = (op >> 16) & 31
+    let t0 = a.plan.t0
+    let t2 = a.plan.t2
+    a.q_get_at(0, state, fs * 16)
+    a.q_get_all(1, state, ft * 16 + 12)
+    // Sizes as whole numbers. What is too small for a normal number counts as zero, and zero is
+    // beyond nothing.
+    for (d, n) in [(2u32, 0u32), (1u32, 1u32)] {
+        a.q_shift(.Left, 2, d, n, 1)
+        a.q_shift(.Right, 2, d, d, 1)
+    }
+    a.q_get_at(3, state, VU_MANTISSA)
+    a.q(.Max, 2, 1, 1, 3)
+    a.q(.Greater, 2, 2, 2, 1)
+    // The negative ones first, then the others.
+    for negative in [true, false] {
+        a.q(if negative { .And } else { .AndNot }, 2, 3, 2, 0)
+        a.q_signs(t2, 3)
+        a.alu_imm(.And, t2, t2, 7)
+        a.shift(.Left, true, t2, t2, 3)
+        // Bits 0, 1 and 2 go to 0, 2 and 4: a table of bytes.
+        a.imm(t0, 0x1514111005040100)
+        a.shift_by(.Right, true, t2, t0, t2)
+        a.alu_imm(.And, t2, t2, 0x15)
+        if negative {
+            a.shift(.Left, true, t2, t2, 1)
+            a.word_at(true, t2, state, VU_SPARE)
+        }
+    }
+    a.word_at(false, t0, state, VU_SPARE)
+    a.alu(.Or, t2, t2, t0)
+}
+/// t0 = the clip results in t0 moved up, with the six bits in t2 below.
+fn Asm.vu_push_clip(mut a: Asm) {
+    let t0 = a.plan.t0
+    a.shift(.Left, true, t0, t0, 6)
+    a.alu(.Or, t0, t0, a.plan.t2)
+    a.alu_imm(.And, t0, t0, 0xffffff)
+}
+
+// ---- The divider
+
+/// Where the routine for quotients finds its two numbers.
+const VU_DIVIDE: u32 = 912
+
+/// VDIV: works out the quotient and its flags and puts them aside. Q itself stays as it is.
+@overflow(wrap)
+pub fn Asm.vu_divide(mut a: Asm, op: u32, state: u32, mut made: VuMade) {
+    let dest = (op >> 21) & 15
+    a.vu_quotient(((op >> 11) & 31) * 16 + (dest & 3) * 4, ((op >> 16) & 31) * 16 + (dest >> 2) * 4, state, mut made)
+}
+fn Asm.vu_quotient(mut a: Asm, over: u32, under: u32, state: u32, mut made: VuMade) {
+    let t0 = a.plan.t0
+    for (from, to) in [(over, VU_DIVIDE), (under, VU_DIVIDE + 4)] {
+        a.word_at(false, t0, state, from)
+        a.word_at(true, t0, state, to)
+    }
+    a.mov(a.plan.t1, state)
+    made.divides.push(a.here())
+    let _ = a.subroutine()
+}
+
+/// Puts the quotient that was put aside into Q, and its flags into the status. Uses t0 and t2.
+pub fn Asm.vu_q_arrives(mut a: Asm, state: u32) {
+    let t0 = a.plan.t0
+    let t2 = a.plan.t2
+    a.word_at(false, t0, state, VU_Q_NEW)
+    a.word_at(true, t0, state, VU_Q)
+    a.word_at(false, t2, state, VU_Q_FLAGS)
+    a.shift(.Left, true, t0, t2, 6)
+    a.alu(.Or, t2, t2, t0)
+    a.word_at(false, t0, state, VU_STATUS)
+    a.alu_imm(.And, t0, t0, 0xfcf)
+    a.alu(.Or, t0, t0, t2)
+    a.word_at(true, t0, state, VU_STATUS)
+}
+
+/// 64 bits between register `r` and memory at `base` plus `off`.
+@overflow(wrap)
+fn Asm.long_at(mut a: Asm, store: bool, r: u32, base: u32, off: u32) {
+    if a.arm { return a.i((if store { 0xf9000000u32 } else { 0xf9400000 }) | ((off / 8) << 10) | (base << 5) | r) }
+    a.b(0x48 | ((r >> 3) << 2) | (base >> 3))
+    a.b(if store { 0x89 } else { 0x8b })
+    a.b(0x80 | ((r & 7) << 3) | (base & 7))
+    if (base & 7) == 4 { a.b(0x24) }
+    a.out.push_u32_le(off)
+}
+
+/// The routine for quotients: `f_quotient` for the numbers at `VU_DIVIDE`. The result goes to
+/// `VU_Q_NEW` and `VU_Q_FLAGS`. The state is in t1. Keeps all registers but t0 to t2.
+@overflow(wrap)
+pub fn Asm.vu_quotient_routine(mut a: Asm) {
+    let t0 = a.plan.t0
+    let t1 = a.plan.t1
+    let t2 = a.plan.t2
+    for i in 0u32..9u32 { a.long_at(true, a.pool(i), t1, VU_SPARE + i * 8) }
+    let state = a.pool(0)
+    let d = a.pool(1)
+    let less = a.pool(2)
+    let s = a.pool(3)
+    let c = a.pool(4)
+    let q = a.pool(5)
+    let upper = a.pool(6)
+    let n = a.pool(7)
+    let u = a.pool(8)
+    a.mov(state, t1)
+    // Numbers without a normal exponent are zero: s and d tell for now.
+    a.word_at(false, s, state, VU_DIVIDE)
+    a.word_at(false, d, state, VU_DIVIDE + 4)
+    a.alu(.Xor, q, s, d)
+    a.shift(.Right, true, q, q, 31)
+    a.shift(.Left, true, q, q, 31)
+    // q = the sign
+    a.imm(t2, 0)
+    a.shift(.Left, true, t0, d, 33)
+    a.shift(.Right, true, t0, t0, 56)
+    a.compare_imm(t0, 0)
+    let by_zero = a.jump_if(.Eq)
+    a.shift(.Left, true, u, s, 33)
+    a.shift(.Right, true, u, u, 56)
+    a.compare_imm(u, 0)
+    let zero = a.jump_if(.Eq)
+    // n = the exponent if the quotient is below 1, and both are kept until the end.
+    a.alu(.Sub, n, u, t0)
+    a.alu_imm(.Add, n, n, 126)
+    a.word_at(true, n, state, VU_DIVIDE)
+    a.word_at(true, q, state, VU_DIVIDE + 4)
+    // Everything stands at the upper end of 64 bits, with 30 empty ones below, so that what goes
+    // beyond is lost by itself. The divisor has its first one at bit 55.
+    for (v, by) in [(d, 9u32), (s, 8u32)] {
+        a.shift(.Left, true, v, v, 41)
+        a.shift(.Right, true, v, v, 41)
+        a.alu_imm(.Add, v, v, 0x800000)
+        a.shift(.Left, true, v, v, by + 23)
+    }
+    // less = the complement of the divisor. The one that belongs to it goes with the carries.
+    a.imm(less, 0xffffffffc0000000)
+    a.alu(.Xor, less, less, d)
+    a.imm(c, 0)
+    a.imm(q, 0)
+    a.imm(upper, 0xfff8000000000000)
+    a.imm(n, 25)
+    let again = a.here()
+    a.shift(.Left, true, s, s, 1)
+    a.shift(.Left, true, c, c, 1)
+    // The upper 13 bits of the rest decide: 1 from 3/8 on, -1 below -1/4.
+    a.alu(.And, t2, s, upper)
+    a.alu(.And, u, c, upper)
+    a.alu(.Add, t2, t2, u)
+    a.shift(.Signed, true, t2, t2, 51)
+    a.alu(.Add, q, q, q)
+    a.imm(t1, 0)
+    a.compare_imm(t2, 12)
+    a.move_if(.Ge, t1, less)
+    a.set_if(.Ge, u)
+    a.alu(.Add, q, q, u)
+    a.shift(.Left, true, u, u, 30)
+    a.compare_imm(t2, 0xfffffff8)
+    a.move_if(.Lt, t1, d)
+    a.set_if(.Lt, t0)
+    a.alu(.Sub, q, q, t0)
+    // Three numbers become two again.
+    a.alu(.And, t2, s, c)
+    a.alu(.Xor, s, s, c)
+    a.alu(.And, c, s, t1)
+    a.alu(.Or, c, c, t2)
+    a.alu(.Xor, s, s, t1)
+    a.shift(.Left, true, c, c, 1)
+    a.alu(.Or, c, c, u)
+    a.alu_imm(.Add, n, n, 0xffffffff)
+    a.compare_imm(n, 0)
+    let more = a.jump_if(.Ne)
+    a.aim(more, again)
+    // 24 bits of the quotient. It has 23 to 26.
+    a.word_at(false, n, state, VU_DIVIDE)
+    a.sign32(n, n)
+    a.shift(.Right, true, t2, q, 23)
+    a.compare_imm(t2, 0)
+    let enough = a.jump_if(.Ne)
+    a.shift(.Left, true, q, q, 1)
+    a.alu_imm(.Add, n, n, 0xffffffff)
+    let here = a.here()
+    a.aim(enough, here)
+    for _i in 0..2 {
+        a.shift(.Right, true, t2, q, 24)
+        a.compare_imm(t2, 0)
+        let fits = a.jump_if(.Eq)
+        a.shift(.Right, true, q, q, 1)
+        a.alu_imm(.Add, n, n, 1)
+        let there = a.here()
+        a.aim(fits, there)
+    }
+    a.word_at(false, u, state, VU_DIVIDE + 4)
+    a.imm(t2, 0)
+    a.compare_imm(n, 255)
+    let large = a.jump_if(.Gt)
+    a.compare_imm(n, 0)
+    let small = a.jump_if(.Le)
+    a.shift(.Left, true, n, n, 23)
+    a.shift(.Left, true, q, q, 41)
+    a.shift(.Right, true, q, q, 41)
+    a.alu(.Or, q, q, n)
+    a.alu(.Or, q, q, u)
+    let done = a.jump()
+    // By zero, or zero by zero.
+    let divided = a.here()
+    a.aim(by_zero, divided)
+    a.shift(.Left, true, u, s, 33)
+    a.shift(.Right, true, u, u, 56)
+    a.imm(t2, 0x10)
+    a.imm(t0, 0x20)
+    a.compare_imm(u, 0)
+    a.move_if(.Ne, t2, t0)
+    a.mov(u, q)
+    let limit = a.here()
+    a.aim(large, limit)
+    a.imm(q, 0x7fffffff)
+    a.alu(.Or, q, q, u)
+    let also = a.jump()
+    let nothing = a.here()
+    a.aim(small, nothing)
+    a.mov(q, u)
+    let end = a.here()
+    for from in [zero, done, also] { a.aim(from, end) }
+    a.word_at(true, q, state, VU_Q_NEW)
+    a.word_at(true, t2, state, VU_Q_FLAGS)
+    a.mov(t1, state)
+    for i in 0u32..9u32 { a.long_at(false, a.pool(i), t1, VU_SPARE + i * 8) }
+    a.back()
 }

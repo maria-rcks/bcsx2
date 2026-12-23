@@ -1,0 +1,117 @@
+/// VU0 as the main processor's coprocessor, inside its translated blocks. The vector units' part
+/// writes the arithmetic (`src/vu/emit.blood`). This moves values, looks once per block whether VU0
+/// runs a program of its own, and keeps the address of its state in a register.
+namespace bcsx2
+
+/// Where `Cpu` keeps the address of VU0's state.
+const AT_VU0: u32 = 1840
+/// Stands for that address where a place of the pool says which register it holds.
+const VU0_HERE: u8 = 33
+
+/// Whether COP2 instruction `op`, or LQC2 or SQC2, can stand in translated code. Whatever starts a
+/// program, asks for VU1 or reads flags is left to the interpreter.
+fn can_cop2(op: u32) -> bool {
+    if (op >> 26) != 0x12 { return true }
+    if (op >> 25) == 0x25 { return vu_can(op) }
+    match (op >> 21) & 31 { 1 | 5 => true, 2 | 6 => ((op >> 11) & 31) < 16, _ => false }
+}
+
+/// One of our registers with the address of VU0's state. The first time in a block, the block is left
+/// if VU0 is running: nothing in a block can start it.
+@overflow(wrap)
+fn Work.vu0(mut w: Work) -> u32 {
+    w.clock += 1
+    for k in 0..w.a.plan.pool.to_u64() {
+        if w.h.owner[k] == VU0_HERE {
+            w.h.used[k] = w.clock
+            return w.a.pool(k.to_u32())
+        }
+    }
+    let k = w.place()
+    let host = w.a.pool(k.to_u32())
+    w.h.owner[k] = VU0_HERE
+    w.h.used[k] = w.clock
+    w.a.get64(host, AT_VU0)
+    if !w.vu0_seen {
+        let x = w.a.plan.t0
+        w.a.word_at(false, x, host, VU_RUNNING)
+        w.a.alu_imm(.And, x, x, 255)
+        w.a.compare_imm(x, 0)
+        w.f_unless(.Ne)
+        w.vu0_seen = true
+    }
+    host
+}
+
+@overflow(wrap)
+fn Work.cop2(mut w: Work, op: u32) {
+    let rs = (op >> 21) & 31
+    let rt = (op >> 16) & 31
+    let rd = (op >> 11) & 31
+    if (op >> 26) != 0x12 { return w.cop2_memory(op, rs, rt) }
+    if rs >= 16 {
+        let state = w.vu0()
+        let made = VuMade { outs: [], calls: [], divides: [] }
+        w.a.vu_macro(op, state, mut made)
+        for from in made.outs { w.f_side(from) }
+        for from in made.calls { w.vu_losts.push(from) }
+        return
+    }
+    match rs {
+        1 => {
+            let state = w.vu0()
+            if rt == 0 { return }
+            let d = w.q_write(rt)
+            w.a.q_get_at(d, state, rd * 16)
+        }
+        5 => {
+            let s = w.q_read(rt, 0)
+            let state = w.vu0()
+            if rd != 0 { w.a.q_put_at(s, state, rd * 16) }
+        }
+        2 => {
+            let state = w.vu0()
+            if rt == 0 { return }
+            w.a.word_at(false, w.a.plan.t0, state, VU_VI + rd * 4)
+            let d = w.write(rt)
+            w.a.sign32(d, w.a.plan.t0)
+        }
+        _ => {
+            let s = w.read(rt)
+            w.a.mov(w.a.plan.t0, s)
+            w.a.word_and(w.a.plan.t0, 0xffff)
+            let state = w.vu0_after(w.a.plan.t0)
+            if rd != 0 { w.a.word_at(true, w.a.plan.t0, state, VU_VI + rd * 4) }
+        }
+    }
+}
+/// The same as `vu0` when `x` holds something that the first look would overwrite.
+fn Work.vu0_after(mut w: Work, x: u32) -> u32 {
+    w.a.f_from_bits(0, x)
+    let state = w.vu0()
+    w.a.f_to_bits(x, 0)
+    state
+}
+
+/// LQC2 and SQC2.
+@overflow(wrap)
+fn Work.cop2_memory(mut w: Work, op: u32, rs: u32, rt: u32) {
+    let imm = sx16(op.to_u16())
+    let state = w.vu0()
+    let loads = (op >> 26) == 0x36
+    if !loads { w.a.q_get_at(0, state, rt * 16) }
+    if w.is_known(rs) { w.a.address_known((w.value(rs).to_u32() + imm) & 0xfffffff0) } else {
+        let s = w.read(rs)
+        w.a.address(s, imm, 1)
+    }
+    if !loads {
+        let at = w.a.q_store(0)
+        return w.may_fault(at)
+    }
+    let at = w.a.q_load(0)
+    w.may_fault(at)
+    if rt == 0 { return }
+    // Reading the base may have taken the place of the address.
+    let again = w.vu0()
+    w.a.q_put_at(0, again, rt * 16)
+}

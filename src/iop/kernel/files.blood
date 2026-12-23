@@ -2,15 +2,17 @@
 namespace bcsx2
 
 /// Our own devices, or `Module` for one that a module added.
-@derive(Copy, Eq) pub enum DeviceKind { Terminal, Rom, Disc, Card, Module }
+@derive(Copy, Eq) pub enum DeviceKind { Terminal, Rom, Disc, Card, Host, Module }
 pub struct Device { name: str, kind: DeviceKind, at: u32 = 0 }
 pub struct Listed { pub name: str, pub size: u32, pub folder: bool, pub date: [u8; 8] = [0; 8] }
+/// What programs read to tell consoles apart: version 2.00, sold in America, a customer's console, and a date.
+const ROM_VERSION: str = "0200AC20040101\n"
 pub struct OpenFile {
     kind: DeviceKind = DeviceKind.Terminal
     used: bool = false
     /// The structure that a module's functions get.
     guest: u32 = 0
-    /// First sector on the disc, or the number that the card's file system gave.
+    /// First sector on the disc, or the number that the card's file system or the host gave.
     first: u32 = 0
     size: u32 = 0
     at: u32 = 0
@@ -22,6 +24,7 @@ fn Machine.devices_start(mut m: Machine) {
     m.iop.k.devices.push(Device { name: "tty", kind: .Terminal })
     m.iop.k.devices.push(Device { name: "rom", kind: .Rom })
     m.iop.k.devices.push(Device { name: "cdrom", kind: .Disc })
+    if m.iop.host_folder >= 0 { m.iop.k.devices.push(Device { name: "host", kind: .Host }) }
     for _i in 0..32 { m.iop.k.files.push(OpenFile { list: [] }) }
     m.iop.k.files[0].used = true
     m.iop.k.files[1].used = true
@@ -54,11 +57,29 @@ fn Machine.file_whole(mut m: Machine, path: str) -> Option<(Vec<u8>, u64)> needs
             .Some((m.disc_bytes(f.0, 0, f.1), time))
         }
         .Card => m.card_whole(unit, rest)
+        .Host => {
+            let .Some((fd, size)) = open_below(m.iop.host_folder, rest) else { return .None }
+            let data: Vec<u8> = Vec.filled(if size > 0x4000000 { 0 } else { size }, 0u8)
+            let _ = read_whole(fd, mut data)
+            let _ = Host.close(fd)
+            .Some((move data, 100000))
+        }
         _ => {
             m.miss("iop.load.$device")
             .None
         }
     }
+}
+
+fn read_whole(fd: i32, mut to: Vec<u8>) -> bool needs { Host } {
+    let done: u64 = 0
+    while done < to.len() {
+        let left = to.len() - done
+        let n = Host.read_into(fd, mut to.slice_mut(done, to.len()), left, done.to_i64())
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
 }
 
 /// Functions of a driver by their place in its table.
@@ -121,7 +142,7 @@ fn Machine.lib_ioman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
 
 /// What a driver of a module answered to operation `f.a` on file `f.b`.
 @overflow(wrap)
-fn Machine.driver_answered(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe } {
+fn Machine.driver_answered(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe, Host } {
     let bad = x.to_i32() < 0
     if f.a == D_INIT {
         if bad { m.iop.k.device_drop("", f.b) }
@@ -134,7 +155,8 @@ fn Machine.driver_answered(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe 
     }
     if f.c != 0 || f.a == D_CLOSE || f.a == D_DCLOSE { m.file_free(i) }
 }
-fn Machine.file_free(mut m: Machine, i: u64) {
+fn Machine.file_free(mut m: Machine, i: u64) needs { Host } {
+    if m.iop.k.files[i].kind == .Host { let _ = Host.close(m.iop.k.files[i].first.to_i32()) }
     if m.iop.k.files[i].guest != 0 { let _ = m.memory_give(m.iop.k.files[i].guest) }
     m.iop.k.files[i] = OpenFile { list: [] }
 }
@@ -188,8 +210,27 @@ fn Machine.io_by_name(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { st
             _ => m.iop_ret(err(30))
         }
         .Card => m.card_io(op, unit, rest, a, i, ee)
+        .Host => match op {
+            D_OPEN | D_GETSTAT => {
+                // Only for reading: a program can't change anything on the host.
+                if op == D_OPEN && (a[1] & 0x602) != 0 { return m.iop_ret(err(30)) }
+                let .Some((fd, size)) = open_below(m.iop.host_folder, rest) else { return m.iop_ret(err(2)) }
+                if op == D_GETSTAT {
+                    let _ = Host.close(fd)
+                    m.stat_write(a[1], ee, false, size.to_u32(), [0; 8])
+                    return m.iop_ret(0)
+                }
+                m.iop.k.files[i] = OpenFile { kind, used: true, first: fd.to_u32(), size: size.to_u32(), mode: a[1], list: [] }
+                m.iop_ret(i.to_u32())
+            }
+            _ => m.iop_ret(err(30))
+        }
         .Terminal => {
             m.iop.k.files[i] = OpenFile { kind, used: true, list: [] }
+            m.iop_ret(i.to_u32())
+        }
+        _ if rest == "ROMVER" && op == D_OPEN => {
+            m.iop.k.files[i] = OpenFile { kind, used: true, size: ROM_VERSION.len().to_u32(), list: [] }
             m.iop_ret(i.to_u32())
         }
         _ => {
@@ -277,6 +318,24 @@ fn Machine.io_by_number(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { 
             m.disc_copy(host, first, at, n)
             let time = m.disc_cost(first + at / 2048, (at % 2048 + n + 2047) / 2048)
             m.iop_pause(time, Frame { after: .Answer })
+        }
+        .Rom => {
+            if op == D_WRITE { return m.iop_ret(err(30)) }
+            let n: u32 = 0
+            while n < a[2] && m.iop.k.files[i].at < m.iop.k.files[i].size {
+                poke8(host + n.to_u64(), ROM_VERSION.byte(m.iop.k.files[i].at.to_u64()))
+                m.iop.k.files[i].at += 1
+                n += 1
+            }
+            m.iop_ret(n)
+        }
+        .Host => {
+            if op == D_WRITE { return m.iop_ret(err(30)) }
+            let at = m.iop.k.files[i].at
+            let n = if a[2] == 0 { 0i64 } else { Host.read_at(m.iop.k.files[i].first.to_i32(), host, a[2].to_u64(), at.to_i64()) }
+            if n < 0 { return m.iop_ret(err(5)) }
+            m.iop.k.files[i].at = at + n.to_u32()
+            m.iop_ret(n.to_u32())
         }
         .Card => {
             let handle = m.iop.k.files[i].first
