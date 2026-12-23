@@ -27,8 +27,9 @@ fn later_library(i: u64) -> bool { i == 24 || i == 25 }
 /// Where our part of the second processor's memory lies. Everything from `FREE_FROM` on is given out.
 const LOADCORE_DATA: u32 = 0x800
 const SCRATCH: u32 = 0xe00
-/// The functions for interrupts, 8 bytes for each line: modules look here, and put their own in front.
-const LINES: u32 = 0xf00
+/// The functions for interrupts, 8 bytes for each line, at their place on the console: some modules look here
+/// and put their own in front. The lowest two bits of an address say which registers the function needs saved.
+const LINES: u32 = 0x480
 const INTRMAN_DATA: u32 = 0x1100
 const IRQ_STACK: u32 = 0x3000
 const TABLES: u32 = 0x3000
@@ -150,7 +151,7 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop.k.system_flag = m.flag_create(2, 0, 0)
     m.iop_set_word(INTRMAN_DATA, LINES)
     // The disc library has the drive's line. Ours needs no function there, but modules hook themselves in front of it.
-    m.set_line_handler(IRQ_DISC, m.iop_stub(28, S_LINE), 0)
+    m.set_line_handler(IRQ_DISC, m.iop_stub(28, S_LINE) | 1, 0)
     m.iop_plan(.VblankOn, IOP_SHOWN)
     m.services_start()
 }
@@ -355,7 +356,7 @@ fn Machine.irq_line(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
     m.irq_call(line)
 }
 fn Machine.line_handler(m: Machine, line: u32) -> LineHandler needs { std.Unsafe } {
-    LineHandler { entry: m.iop_word(LINES + (line & 63) * 8), arg: m.iop_word(LINES + (line & 63) * 8 + 4) }
+    LineHandler { entry: m.iop_word(LINES + (line & 63) * 8) & 0xfffffffc, arg: m.iop_word(LINES + (line & 63) * 8 + 4) }
 }
 fn Machine.set_line_handler(mut m: Machine, line: u32, entry: u32, arg: u32) needs { std.Unsafe } {
     m.iop_set_word(LINES + (line & 63) * 8, entry)
@@ -424,7 +425,7 @@ fn Machine.lib_intrman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         4 => {
             if a0 >= 64 { return m.iop_ret(err(101)) }
             if m.line_handler(a0).entry != 0 { return m.iop_ret(err(104)) }
-            m.set_line_handler(a0, m.iop.cpu.arg(2), m.iop.cpu.arg(3))
+            m.set_line_handler(a0, if m.iop.cpu.arg(2) == 0 { 0 } else { (m.iop.cpu.arg(2) & 0xfffffffc) | (a1 & 3) }, m.iop.cpu.arg(3))
             m.iop_ret(0)
         }
         5 => {

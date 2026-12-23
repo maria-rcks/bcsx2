@@ -51,6 +51,7 @@ pub struct Iop {
     pub disc: Drive
     pub sio: Sio2
     pub spu: Spu
+    pub usb: Usb = Usb {}
 }
 
 pub fn Iop.new() -> Iop {
@@ -375,6 +376,7 @@ fn Machine.iop_device_read(mut m: Machine, p: u32, size: u32) -> u32 needs { std
     if (p >> 12) == 0x1f801 {
         let r = p & 0x1ffc
         let shift = (p & 3) * 8
+        if r >= 0x1600 && r < 0x1700 { return m.usb_read(r & 0xff) >> shift }
         let t = timer_of(r)
         if t < 6 { return m.iop_timer_read(t, (r >> 2) & 3) >> shift }
         let c = iop_channel_of(r)
@@ -421,6 +423,7 @@ fn Machine.iop_device_write(mut m: Machine, p: u32, x: u32, size: u32) needs { s
     if (p >> 16) == 0x1d00 { return m.sif_iop_write(p & 0xf0, x) }
     if (p >> 12) == 0x1f801 {
         let r = p & 0x1ffc
+        if r >= 0x1600 && r < 0x1700 { return m.usb_write(r & 0xff, x) }
         let t = timer_of(r)
         if t < 6 { return m.iop_timer_write(t, (r >> 2) & 3, x) }
         let c = iop_channel_of(r)
