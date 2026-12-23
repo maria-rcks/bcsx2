@@ -12,6 +12,9 @@ pub struct Image {
     pub sectors: u32
     /// It is a CD, and not a DVD.
     pub cd: bool
+    /// Where the second layer begins, once somebody has looked. 0 when there is none.
+    second: u32 = 0
+    looked: bool = false
     /// In `Raw`: bytes of a sector in the file, and where its 2048 begin.
     step: u64 = 2048
     skip: u64 = 0

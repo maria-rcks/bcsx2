@@ -29,8 +29,13 @@ pub struct Drive {
     waits: bool = false
     /// Seconds from the start of 2000 to the time when the console was switched on.
     pub clock: u64 = 157852800
+    /// The console's settings, as long as it is on: 1 KB, and where the program reads and writes blocks of them.
+    settings: Vec<u8>
+    setting_at: u64 = 0
+    setting_left: u32 = 0
+    setting_write: bool = false
 }
-pub fn Drive.new() -> Drive { Drive { image: [], n_param: [], s_param: [], s_result: [] } }
+pub fn Drive.new() -> Drive { Drive { image: [], n_param: [], s_param: [], s_result: [], settings: Vec.filled(1024u64, 0u8) } }
 fn Drive.stop_reading(mut d: Drive) {
     d.job = .None
     d.waits = false
@@ -140,8 +145,10 @@ fn Machine.disc_format(mut m: Machine, j: Job) -> Vec<u8> needs { std.Unsafe, Ho
     let out: Vec<u8> = []
     if j.dvd {
         // Layer and sector number, highest byte first, 8 bytes and at the end 4 that we leave empty.
-        let n = j.lsn + 0x30000
-        out.push(0x20)
+        let second = m.disc_second()
+        let upper = second != 0 && j.lsn >= second
+        let n = j.lsn + 0x30000 - if upper { second } else { 0 }
+        out.push(if upper { 0x21 } else { 0x20 })
         out.push((n >> 16).to_u8())
         out.push((n >> 8).to_u8())
         out.push(n.to_u8())
@@ -204,16 +211,13 @@ fn Machine.disc_write(mut m: Machine, r: u32, x: u8) {
         0x04 => {
             m.iop.disc.n_command = x.to_u32()
             let p = std.mem.take(mut m.iop.disc.n_param)
-            let lsn = u32_at(p, 0)
-            let count = u32_at(p, 4)
-            let size: u32 = if p.len() > 10 { match p[10] { 1 => 2328, 2 => 2340, _ => 2048 } } else { 2048 }
-            m.disc_begin(match x {
-                3 => Job { reason: 6, taker: .Channel }
-                5 => Job { reason: 4, lsn, taker: .Channel }
-                6 => Job { reason: 1, lsn, left: count, taker: .Channel, bytes: size }
-                8 => Job { reason: 1, lsn, left: count, taker: .Channel, bytes: 2064, dvd: true }
-                _ => Job { reason: 0, lsn: m.iop.disc.head, taker: .Channel }
-            })
+            let .Some(j) = m.disc_order(x.to_u32(), p, .Channel) else {
+                // It doesn't know the command, and says so when it is asked for an error.
+                m.miss("iop.disc.order.$x")
+                m.iop.disc.error = 0x10
+                return m.disc_end(Job { reason: 0, lsn: m.iop.disc.head, taker: .Channel })
+            }
+            m.disc_begin(j)
         }
         0x05 => m.iop.disc.n_param.push(x)
         0x07 => {
@@ -229,6 +233,39 @@ fn Machine.disc_write(mut m: Machine, r: u32, x: u8) {
         0x17 => m.iop.disc.s_param.push(x)
         _ => {}
     }
+}
+
+/// What a long command asks for, with its parameters `p`.
+fn Machine.disc_order(m: Machine, x: u32, p: [u8], taker: Taker) -> Option<Job> {
+    let lsn = u32_at(p, 0)
+    let count = u32_at(p, 4)
+    let size: u32 = if p.len() > 10 { match p[10] { 1 => 2328, 2 => 2340, _ => 2048 } } else { 2048 }
+    .Some(match x {
+        0 | 1 => Job { reason: 0, lsn: m.iop.disc.head, taker }
+        2 => Job { reason: 5, taker }
+        3 => Job { reason: 6, taker }
+        4 => Job { reason: 7, lsn: m.iop.disc.head, taker }
+        5 => Job { reason: 4, lsn, taker }
+        6 => Job { reason: 1, lsn, left: count, taker, bytes: size }
+        8 => Job { reason: 1, lsn, left: count, taker, bytes: 2064, dvd: true }
+        _ => return .None
+    })
+}
+
+fn from_digits(x: u8) -> u64 { ((x >> 4) * 10 + (x & 15)).to_u64() }
+/// Sets the clock from the eight bytes in which `disc_clock` gives it.
+fn Drive.set_clock(mut d: Drive, x: [u8], now: u64) {
+    if x.len() < 8 { return }
+    let year = from_digits(x[7])
+    let month = from_digits(x[6] & 0x1f)
+    let day = from_digits(x[5])
+    if month < 1 || month > 12 || day < 1 || day > 31 || year > 99 { return }
+    let days = year * 365 + (year + 3) / 4 + day - 1
+    let long: [u64; 12] = [31, if year % 4 == 0 { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    for i in 0u64..month - 1 { days += long[i] }
+    let all = days * 86400 + from_digits(x[3]) * 3600 + from_digits(x[2]) * 60 + from_digits(x[1])
+    let on = now / 36864000
+    if all >= on { d.clock = all - on }
 }
 
 /// The time of day as the drive keeps it: decimal digits, at the console's own hour (Japan).
@@ -256,10 +293,22 @@ pub fn Machine.disc_clock(m: Machine) -> [u8; 8] {
     [0, bcd(rest % 60), bcd(rest / 60 % 60), bcd(rest / 3600), 0, bcd(days + 1), bcd(month + 1), bcd(year)]
 }
 
-/// The short commands and their results.
+fn Drive.next_setting(mut d: Drive) {
+    d.setting_left -= 1
+    d.setting_at += 15
+}
+/// The short commands and their results. The first byte mostly says whether it went well, and its highest bit that it
+/// didn't.
 fn Machine.disc_s(mut m: Machine, x: u32, p: [u8]) -> Vec<u8> {
     match x {
-        3 => if p.len() > 0 && p[0] == 0 { [3, 6, 2, 0] } else { [0] }
+        // Region (1 is America, as for the version of the ROM) and version of the drive's own processor. With 0x45, a
+        // number of the console's own, which says nothing here.
+        3 => {
+            if p.len() > 0 && p[0] == 0 { return [1, 6, 2, 0] }
+            if p.len() > 0 && p[0] == 0x45 { return [0, 0, 0, 0, 0, 0, 0, 0, 0] }
+            m.miss("iop.disc.command.3.${if p.len() > 0 { p[0] } else { 0u8 }}")
+            [0x80]
+        }
         5 => {
             m.iop.disc.sticky = 0
             [0]
@@ -273,11 +322,70 @@ fn Machine.disc_s(mut m: Machine, x: u32, p: [u8]) -> Vec<u8> {
         // An identity of its own for every console. Ours says nothing.
         0x12 => [0, 0, 0, 0, 0, 0, 0, 0, 0]
         0x15 => [5]
-        0x41 => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        9 | 0x1b | 0x40 | 0x42 | 0x43 => [0]
+        9 => {
+            m.iop.disc.set_clock(p, m.iop.now)
+            [0]
+        }
+        // A word of the settings: whether it went well, and the word with its higher byte first.
+        0x0a | 0x0b => {
+            let at = if p.len() > 1 { ((p[0].to_u64() << 8) | p[1].to_u64()) * 2 } else { 1024u64 }
+            if at + 2 > m.iop.disc.settings.len() || (x == 0x0b && p.len() < 4) { return [0x80, 0, 0] }
+            if x == 0x0b {
+                m.iop.disc.settings[at] = p[2]
+                m.iop.disc.settings[at + 1] = p[3]
+                return [0]
+            }
+            [0, m.iop.disc.settings[at], m.iop.disc.settings[at + 1]]
+        }
+        // Blocks of 15 bytes: write or not, which area, and how many. We keep the areas behind each other.
+        0x40 => {
+            if p.len() < 3 || p[1] > 2 || p[2] > 7 { return [0x80] }
+            m.iop.disc.setting_write = p[0] != 0
+            m.iop.disc.setting_at = 512 + p[1].to_u64() * 105
+            m.iop.disc.setting_left = p[2].to_u32()
+            [0]
+        }
+        0x41 => {
+            let out: Vec<u8> = []
+            let there = m.iop.disc.setting_left > 0 && !m.iop.disc.setting_write
+            let sum: u32 = 0
+            for i in 0u64..15u64 {
+                let b = if there { m.iop.disc.settings[m.iop.disc.setting_at + i] } else { 0u8 }
+                sum += b.to_u32()
+                out.push(b)
+            }
+            // The sum, so that the reader can see mistakes on the way.
+            out.push((sum & 0xff).to_u8())
+            if there { m.iop.disc.next_setting() }
+            out
+        }
+        0x42 => {
+            if m.iop.disc.setting_left == 0 || !m.iop.disc.setting_write || p.len() < 15 { return [0x80] }
+            for i in 0u64..15u64 { m.iop.disc.settings[m.iop.disc.setting_at + i] = p[i] }
+            m.iop.disc.next_setting()
+            [0]
+        }
+        0x43 => {
+            m.iop.disc.setting_left = 0
+            [0]
+        }
+        // The time in the track and on the disc where the head is, behind whether it went well.
+        2 => {
+            let at = m.iop.disc.head
+            let all = at.wrapping_add(150)
+            [0, 0x41, 1, 1, bcd(at / 4500), bcd(at / 75 % 60), bcd(at % 75), 0, bcd(all / 4500), bcd(all / 75 % 60), bcd(all % 75)]
+        }
+        // What a program allows, forbids or lights up.
+        0x06 | 0x14 | 0x0c | 0x16 | 0x19 | 0x1a | 0x1b | 0x1c => [0]
+        // Off.
+        0x0f => {
+            m.stopped = true
+            [0]
+        }
+        0x17 => if p.len() > 0 && p[0] == 8 { [0, '0', '1', 0, 0, 0, 0, 0, 0] } else { [0, 'S', 'C', 'P', 'H', '-', '7', '0', '0'] }
         _ => {
             m.miss("iop.disc.command.$x")
-            [0]
+            [0x80]
         }
     }
 }
