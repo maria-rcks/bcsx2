@@ -43,7 +43,10 @@ fn Machine.vu_due_work(mut m: Machine) needs { std.Unsafe, Host } {
         let w = which.to_u64()
         if m.vu.vif[w].waits && !m.vu.unit[w].running { m.vif_wake(which) }
     }
-    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.kick_left > 0 || m.vu.vif[0].waits || m.vu.vif[1].waits { m.plan(.Vu, SLICE) }
+    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.kick_left > 0 || m.vu.vif[0].waits || m.vu.vif[1].waits {
+        // Somebody may have asked for an earlier time meanwhile.
+        if m.queue.due[Event.Vu.slot()] > m.cpu.cycles + SLICE { m.plan(.Vu, SLICE) }
+    }
 }
 
 /// Runs unit `which` up to now.
@@ -104,14 +107,16 @@ fn Machine.vu_kick(mut m: Machine) needs { std.Unsafe, Host } {
     m.vu.kick_at = first
     m.vu.kick_left = size
     // The bus carries 16 bytes in two cycles, and the next packet waits for this one.
-    let busy = m.vu.unit[1].kick_until
+    let busy = m.kick_through()
     if busy > m.vu.unit[1].time { m.vu.unit[1].time = busy }
     m.vu.unit[1].kick_until = m.vu.unit[1].time + size.to_u64() * 2
     m.vu_kick_on()
     // The graphics chip may need longer to draw it.
-    let through = m.gs_until(1)
-    if through > m.vu.unit[1].kick_until { m.vu.unit[1].kick_until = through }
+    m.vu.unit[1].kick_until = m.kick_through()
 }
+/// When the last packet that left on path 1 is drawn, as far as that is known. One that waits behind another path
+/// isn't in it yet: those are in `m.gs.kicked`.
+fn Machine.kick_through(m: Machine) -> u64 { if m.gs_until(1) > m.vu.unit[1].kick_until { m.gs_until(1) } else { m.vu.unit[1].kick_until } }
 
 /// Hands on what is left of the packet.
 @overflow(wrap)
