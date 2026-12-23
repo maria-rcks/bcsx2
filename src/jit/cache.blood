@@ -63,6 +63,8 @@ pub struct Jit {
     /// Come back after every block, to find out which one is wrong.
     pub single: bool = false
     pub counted: Map<u32, u64>
+    /// What the system refused, when `jit_open` failed.
+    pub refused: str = ""
 }
 pub fn Jit.off() -> Jit { Jit { blocks: [], source: [], by_pc: Map.new(), joins: [], sites: [], counted: Map.new() } }
 
@@ -80,7 +82,9 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     let base = Host.map(0, CODE_SIZE, 7, if mac { 0x1802 } else { 0x4022 }, -1, 0)
     let table = Host.map(0, TABLE_ENTRIES * 16, 3, if mac { 0x1002 } else { 0x22 }, -1, 0)
     let area = Host.map(0, FAULT_STACK * 2 + 0x1000000, 3, if mac { 0x1002 } else { 0x4022 }, -1, 0)
+    m.jit.refused = if base == std.u64.MAX { "no executable memory" } else { "no memory for translated code's tables" }
     if base == std.u64.MAX || table == std.u64.MAX || area == std.u64.MAX { return false }
+    m.jit.refused = "faults can't be caught"
     m.jit.arm = is_arm()
     m.jit.base = base
     m.jit.table = table
