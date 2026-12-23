@@ -36,7 +36,8 @@ for t in "${tapes[@]}"; do
 done
 cat > "$out/run.sh" <<'END'
 #!/bin/bash
-# About 50 seconds, at low priority. First whether the graphics card draws everything as Linux did, then
+# About a minute, at low priority. For 12 seconds of it, a small window is open that doesn't take the
+# keyboard. First whether the graphics card draws everything as Linux did, then
 # how long the cores and the card need. The last line is the result.
 cd "$(dirname "$0")" || exit 1
 renice -n 5 $$ >/dev/null 2>&1
@@ -77,6 +78,10 @@ if [ -f game.iso ]; then
     ./bcsx2 $how --press 1500:64 --press 1506:0 --press 1600:16384 --press 1606:0 --press 1680:16384 --press 1686:0 \
       --press 4900:64 --press 4920:0 --press 5000:16384 --press 5006:0 --seconds 90 --within 12000 --log --png "game${how#--}.png" \
       --part title:901:1490 --part map:4301:4890 --part level:5061:9999 --disc game.iso 2>&1 | grep -E "^(ms,|title|map|level)|thousand instr|card"
+  done
+  for how in "--hands 3" "--metal"; do
+    echo "the same in a window without focus, 6 s at its own speed, $how"
+    ./bcsx2 --background $how --seconds 6 --part start:120:360 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in|card"
   done
   if cmp -s "gamehands 3.png" gamemetal.png; then same=$((same + 1)); else bad=$((bad + 1)); echo "DIFFERENT last picture of the game (right only if both runs came to the end)"; fi
 fi
