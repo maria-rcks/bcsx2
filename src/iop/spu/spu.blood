@@ -41,6 +41,8 @@ pub struct Spu {
     ring: u32 = 0
     /// Halves that asked for an interrupt: bits 2 and 3 of a register.
     told: u32 = 0
+    /// An interrupt address inside a reverb's memory was seen. That is noted once.
+    in_reverb: bool = false
     /// What it plays: left and right, 16 bits each.
     pub out: std.bytes.Bytes
     /// Keep what it plays for whoever takes it.
@@ -237,6 +239,22 @@ fn Machine.spu_tell(mut m: Machine) {
     if new != 0 { m.iop_raise(IRQ_SOUND) }
 }
 
+/// The reverb's reads and writes ask for an interrupt too, but no document says which of them. So ours don't, and when a
+/// program waits for an address in there, that is noted.
+fn Machine.reverb_interrupt_note(mut m: Machine) {
+    if m.iop.spu.in_reverb { return }
+    for c in 0u64..2u64 {
+        if (m.iop.spu.cores[c].attr & 0x40) == 0 { continue }
+        let at = m.iop.spu.cores[c].irq_at
+        for r in 0u64..2u64 {
+            if (m.iop.spu.cores[r].attr & 0x80) == 0 || m.iop.spu.cores[r].reverb.end <= m.iop.spu.cores[r].reverb.from { continue }
+            if at < m.iop.spu.cores[r].reverb.from || at > m.iop.spu.cores[r].reverb.end { continue }
+            m.iop.spu.in_reverb = true
+        }
+    }
+    if m.iop.spu.in_reverb { m.miss("iop.sound.reverb") }
+}
+
 @overflow(wrap)
 fn Machine.spu_due(mut m: Machine) needs { std.Unsafe, Host } {
     m.spu_catch_up()
@@ -256,6 +274,7 @@ fn Machine.spu_plan(mut m: Machine) {
     let half = 256 - (m.iop.spu.ring & 0xff).to_u64()
     let next = m.iop.now + SAMPLE * half
     if m.iop.spu.armed() {
+        m.reverb_interrupt_note()
         let soon = m.iop.spu.until_touch()
         next = m.iop.spu.at + SAMPLE * (if half < soon { half } else { soon })
     }
