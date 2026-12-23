@@ -57,6 +57,7 @@ Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 | `tests/hardware.sh BCSX2 [PATTERN]` | runs ps2autotests and compares every line with what a real console printed. 76 of 78 programs match. The others are `cpu/ee_fpu/branchdelay` and `vu/lower/efu` |
 | `tests/compare.sh BCSX2 FILE.elf...` | translated code against the interpreter. All 72 programs tried agree. It can't see a mistake that both make, such as a wrong event, so run the hardware tests too |
 | `BCSX2 --compare --single FILE.elf` | names the block that is wrong |
+| `tests/level.py BCSX2 [--wait N]` | plays the first level of the same game to its end. It reads from the game's memory where everything is and thinks ahead, so it doesn't depend on exact timing. With `--wait` everything in the level is somewhere else. It was tried with eight waits |
 | `bench/game.sh BCSX2` | plays a free game from its disc into its first level, and shows how long each part took per picture. `--times-to FILE` writes the same numbers for any program |
 | `tools/build-arm64.sh OUT` | the arm64 build for qemu, for the same two tests |
 | `tests/vu/run.sh` | random programs for the vector units, in machine code and in the interpreter. About 20 s on 8 cores, for every change to them, `emit.blood` or the shared assembler. `long` is by hand |
