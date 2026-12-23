@@ -98,6 +98,10 @@ fn Machine.random_programs(mut m: Machine, seed: u64, count: u64, seconds: u64) 
             // The end, and an instruction behind it.
             if i + 2 == size { up = 0x400002ff }
             if i + 2 >= size { lo = 0x8000033c }
+            // Real programs send a packet right before the end or with it. Without a number of its own, so
+            // that the seeds stay what they are.
+            if which == 1 && done % 3 != 0 && i + 2 + (done % 3).to_u32() == size + 1 { lo = 0x80000efc }
+            if which == 1 && done % 3 == 2 && i + 3 == size { up &= 0x3fffffff }
             poke32(code + i.to_u64() * 8, lo)
             poke32(code + i.to_u64() * 8 + 4, up)
         }

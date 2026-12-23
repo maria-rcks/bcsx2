@@ -6,7 +6,9 @@ namespace bcsx2
 /// Places in the code that somebody else has to aim: jumps to the way out, on which nothing of the
 /// instruction is written yet, and calls of shared routines.
 /// `calls` go to the routine for lost carries, `divides` to the one for quotients.
-pub struct VuMade { pub outs: Vec<u32>, pub calls: Vec<u32>, pub divides: Vec<u32> }
+/// With `slots`, a result can stand for an underflow, and `unders` are the jumps for that: the fields
+/// are all ones in register 3 then. Without, an underflow is a way out.
+pub struct VuMade { pub outs: Vec<u32>, pub calls: Vec<u32>, pub divides: Vec<u32>, pub unders: Vec<u32> = [], pub slots: bool = false }
 
 /// The order in which machine code sees the fields: x is bit 0, not bit 3.
 @inline fn lanes(dest: u32) -> u32 { ((dest >> 3) & 1) | ((dest >> 1) & 2) | ((dest << 1) & 4) | ((dest << 3) & 8) }
@@ -194,7 +196,8 @@ fn Asm.vu_check(mut a: Asm, state: u32, mask: u32, sum: bool, also: u32, mut mad
     a.q_zero(5)
     a.q(.Equal, 2, 3, 3, 5)
     a.q(.AndNot, 2, 3, 3, 4)
-    made.outs.push(a.vu_test(true, 3, mask))
+    let under = a.vu_test(true, 3, mask)
+    if made.slots && !sum { made.unders.push(under) } else { made.outs.push(under) }
     let here = a.here()
     a.aim(fine, here)
 }
@@ -241,6 +244,32 @@ fn Asm.vu_flags(mut a: Asm, state: u32, dest: u32) {
     a.alu(.Or, t2, t2, t0)
     a.word_at(false, t0, state, VU_STATUS)
     a.alu_imm(.And, t0, t0, 0xff0)
+    a.alu(.Or, t0, t0, t2)
+    a.word_at(true, t0, state, VU_STATUS)
+}
+
+/// The same for a result that may stand for an underflow: puts that flag next to the others.
+@overflow(wrap)
+fn Asm.vu_under_flags(mut a: Asm, state: u32) {
+    let t0 = a.plan.t0
+    let t2 = a.plan.t2
+    a.vu_with(.And, 3, 2, state, VU_EXPONENT)
+    a.q_zero(5)
+    a.q(.Equal, 2, 3, 3, 5)
+    a.q(.And, 2, 3, 3, 2)
+    a.q_shift(.Left, 2, 3, 3, 31)
+    a.q_shift(.Signed, 2, 3, 3, 31)
+    a.vu_bits(t2, 3, state)
+    a.word_at(false, t0, state, VU_MAC)
+    a.shift(.Left, true, t2, t2, 8)
+    a.alu(.Or, t0, t0, t2)
+    a.word_at(true, t0, state, VU_MAC)
+    a.compare_imm(t2, 0)
+    a.set_if(.Ne, t2)
+    a.shift(.Left, true, t0, t2, 6)
+    a.alu(.Or, t2, t2, t0)
+    a.shift(.Left, true, t2, t2, 2)
+    a.word_at(false, t0, state, VU_STATUS)
     a.alu(.Or, t0, t0, t2)
     a.word_at(true, t0, state, VU_STATUS)
 }

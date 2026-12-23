@@ -43,6 +43,8 @@ const SHOW: u32 = 7
 const WISH: u64 = 512
 const GRANTED: u64 = 640
 const CARD: u64 = 768
+/// Somebody wants the card. It isn't opened before.
+const ASKED: u64 = 896
 
 /// What is being collected for the card.
 struct Collected {
@@ -99,10 +101,18 @@ pub fn card_memory() -> u64 needs { std.Unsafe, Host } {
 }
 
 /// Waits for the card worker to open the card. False when there is none.
-pub fn card_there(team: u64) -> bool needs { std.Unsafe } {
+pub fn card_there(team: u64) -> bool needs { std.Unsafe, Host } {
     if team == 0 { return false }
-    while seen(team + CARD) == 0 {}
-    seen(team + CARD) == 1
+    while card_state(team) == 0 {}
+    card_state(team) == 1
+}
+/// Asks for the card without waiting: 0 while it is being opened, 1 when it can draw, 2 when there is none.
+pub fn card_state(team: u64) -> u32 needs { std.Unsafe, Host } {
+    if peek32(team + ASKED) == 0 {
+        show(team + ASKED, 1)
+        team_wake(team)
+    }
+    seen(team + CARD)
 }
 /// Lets the card draw from now on.
 pub fn GsPort.hire_card(mut g: GsPort, team: u64, memory: u64) needs { std.Unsafe } {
@@ -122,6 +132,13 @@ fn GsPort.wait_for_card(mut g: GsPort) needs { std.Unsafe, Host } {
 @overflow(wrap)
 pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Metal, Window } {
     if team == 0 || memory == 0 { return }
+    let _ = Host.lock(team + LOCK)
+    poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
+    std.sync.fence(.SeqCst)
+    while peek32(team + ASKED) == 0 && peek32(team + CLOSED) == 0 { let _ = Host.wait(team + BELL, team + LOCK) }
+    poke32(team + ASLEEP, peek32(team + ASLEEP) - 1)
+    let _ = Host.unlock(team + LOCK)
+    if peek32(team + ASKED) == 0 { return }
     let card = card_open(vram, memory)
     if !card.there {
         show(team + CARD, 2)
