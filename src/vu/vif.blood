@@ -156,6 +156,80 @@ fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
     true
 }
 
+/// The same for data that lies in memory in one piece: `have` bytes from `from` on, with a border
+/// between two quadwords after `border` bytes and every 16 from there. Says how many bytes it used.
+/// Only for vectors that are all read from the stream and written as they are.
+@overflow(wrap)
+fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quads: u32) -> u32 needs { std.Unsafe } {
+    let cl = f.cycle & 0xff
+    let wl = (f.cycle >> 8) & 0xff
+    let kind = (f.code >> 24) & 15
+    let size = unpack_size(f.code)
+    let unsigned = (f.code & 0x4000) != 0
+    let n = have / size
+    if n > f.num { n = f.num }
+    if n == 0 { return 0 }
+    let to = f.to
+    let step = f.step
+    let at = from
+    for i in 0u32..n {
+        let there = data + (to & quads).to_u64() * 16
+        // Behind three numbers comes whatever follows, but only what is here with the last of them.
+        let cut = (kind >> 2) == 2 && (((i + 1) * size - border) & 15) == 0
+        if kind == 12 {
+            poke64(there, peek64(at))
+            poke64(there + 8, peek64(at + 8))
+        } else if kind == 8 {
+            poke64(there, peek64(at))
+            poke64(there + 8, if cut { peek32(at + 8).to_u64() } else { peek64(at + 8) })
+        } else if kind == 4 {
+            let two = peek64(at)
+            poke64(there, two)
+            poke64(there + 8, two)
+        } else if kind == 15 {
+            let h = peek16(at).to_u32()
+            poke32(there, (h & 31) << 3)
+            poke32(there + 4, ((h >> 5) & 31) << 3)
+            poke32(there + 8, ((h >> 10) & 31) << 3)
+            poke32(there + 12, (h >> 15) << 7)
+        } else {
+            let each = 4u32 >> (kind & 3)
+            let fields = (kind >> 2) + 1
+            for k in 0u32..4u32 {
+                let x: u32 = 0
+                if !(k == 3 && cut) {
+                    let place = at + ((if fields == 1 { 0 } else if fields == 2 { k & 1 } else { k }) * each).to_u64()
+                    x = if each == 4 { peek32(place) } else if each == 2 { peek16(place).to_u32() } else { peek8(place).to_u32() }
+                    if !unsigned { if each == 2 && x >= 0x8000 { x |= 0xffff0000 } else if each == 1 && x >= 0x80 { x |= 0xffffff00 } }
+                }
+                poke32(there + (k * 4).to_u64(), x)
+            }
+        }
+        at += size.to_u64()
+        to += 1
+        step += 1
+        if step >= wl {
+            step = 0
+            to += cl - wl
+        }
+    }
+    // Filling repeats the last one, even in a later command.
+    let before = if step == 0 { to - (cl - wl) } else { to }
+    let last = data + ((before - 1) & quads).to_u64() * 16
+    for k in 0u64..4u64 { f.last[k] = peek32(last + k * 4) }
+    f.to = to
+    f.step = step
+    f.num -= n
+    n * size
+}
+
+/// Whether the command that runs now is an unpacking like that.
+fn Vif.is_plain(f: Vif) -> bool {
+    let wl = (f.cycle >> 8) & 0xff
+    let kind = (f.code >> 24) & 15
+    f.busy && ((f.code >> 24) & 0x70) == 0x60 && wl != 0 && (f.cycle & 0xff) >= wl && (f.mode == 0 || kind == 15) && kind != 3 && kind != 7 && kind != 11
+}
+
 /// Words that the interface keeps for itself: 8 quadwords, or 16 on VIF1.
 fn vif_room(which: u32) -> u32 { if which == 0 { 32 } else { 64 } }
 
@@ -184,6 +258,32 @@ fn Machine.vif_feed_work(mut m: Machine, which: u32, at: u64, n: u32) -> u32 nee
             continue
         }
         if m.vu.vif[w].count + 4 > vif_room(which) { break }
+        // What is left in the queue came right before this, so it all lies in one piece.
+        let waiting = m.vu.vif[w].count
+        if waiting <= took * 4 && m.vu.vif[w].is_plain() && !m.vu.vif[w].stalled() {
+            let data = m.mem.vu + if w == 0 { 0x4000 } else { 0xc000 }
+            let used = m.vu.vif[w].used
+            let here = at + took.to_u64() * 16
+            let from = here - (waiting * 4).to_u64() + used.to_u64()
+            let old = waiting * 4 - used
+            let gone = m.vu.vif[w].unpack_all(from, old + (n - took) * 16, old & 15, data, if w == 0 { 0xff } else { 0x3ff })
+            if gone > old {
+                // The last quadword that was touched is in the queue then, and in it what is left. Without
+                // more to come for this command, the next one begins at a whole word.
+                let finished = m.vu.vif[w].num == 0
+                let end = gone - old
+                let taken = if finished { (end + 15) / 16 } else { n - took }
+                let rest = if finished { (end + 3) & 0xfffffffc } else { end }
+                m.vu.vif[w].count = 0
+                m.vu.vif[w].used = rest & 3
+                for i in rest / 4..taken * 4 { m.vu.vif[w].push(peek32(here + (i * 4).to_u64())) }
+                took += taken
+                m.vif_run(which)
+                continue
+            }
+            // It ended in what was there already, which the usual way has done before.
+            if gone != 0 { m.miss("vif$which.unpack in the queue") }
+        }
         for i in 0u64..4u64 { m.vu.vif[w].push(peek32(at + took.to_u64() * 16 + i * 4)) }
         took += 1
         m.vif_run(which)
