@@ -68,6 +68,10 @@ struct Collected {
     bottom: i32 = -1
     /// The first primitive replaces all of that, so nobody needs what was there.
     fresh: bool = false
+    /// That primitive, if it is a plain rectangle. The card then clears its tiles instead of drawing it.
+    start: Flat = Flat {}
+    /// The newest primitive, if it is a plain rectangle.
+    flat: Flat = Flat {}
     /// Primitives in a row that the same pipeline draws.
     runs: Vec<Run> = []
     /// The pipeline of the current state.
@@ -89,6 +93,20 @@ fn Waiting.pages(i: Waiting) -> (u32, u32) {
     l.pages_of(i.base, i.bw, i.x + i.w, i.y + i.h - 1)
 }
 const NOWHERE: i32 = 4096
+/// A plain rectangle: where it is, its state, and what it writes into the picture and the depths.
+@derive(Copy) struct Flat { there: bool = false, left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0, state: u32 = 0, color: u32 = 0, z: u32 = 0 }
+/// This one and `f` together, if they are the same but for their place, and make up a rectangle side by side.
+@overflow(wrap)
+fn Flat.joined(e: Flat, f: Flat) -> Option<Flat> {
+    if !e.there || !f.there || e.state != f.state || e.color != f.color || e.z != f.z { return .None }
+    let below = e.left == f.left && e.right == f.right && (f.top == e.bottom + 1 || e.top == f.bottom + 1)
+    let beside = e.top == f.top && e.bottom == f.bottom && (f.left == e.right + 1 || e.left == f.right + 1)
+    if !below && !beside { return .None }
+    .Some(Flat {
+        left: if f.left < e.left { f.left } else { e.left }, top: if f.top < e.top { f.top } else { e.top }
+        right: if f.right > e.right { f.right } else { e.right }, bottom: if f.bottom > e.bottom { f.bottom } else { e.bottom }, ..e
+    })
+}
 /// `n` primitives of one kind (0 any, 1 plain rectangles, 2 triangles), the state's key, and its
 /// pipeline, or 0 for the general one.
 @derive(Copy) struct Run { key: u64, kind: u32, n: u32, pipeline: u64 = 0 }
@@ -294,18 +312,42 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
     let bottom = j.last + down
     if left > right || top > bottom { return }
     let whole = j.kind == 2 && cover == 0
+    let flat = Flat {}
+    if whole && turn == 0 && (right - left + 1) * (bottom - top + 1) >= 4096 {
+        if d.plain(j.shape) is .Some(color) {
+            let z = (j.shape.z.at >> 24).to_u32()
+            flat = Flat { there: true, left, top, right, bottom, state: c.states - 1, color, z: if !d.z_write { 0 } else if z > d.z_max { d.z_max } else { z } }
+        }
+    }
+    let j = j
+    let again = false
+    if c.flat.joined(flat) is .Some(f) {
+        // Many programs clear the screen in strips. Together with the one before, this is a single rectangle.
+        flat = f
+        left = f.left
+        top = f.top
+        right = f.right
+        bottom = f.bottom
+        j.p = (left, right)
+        j.first = top
+        j.last = bottom
+        c.prims -= 1
+        again = true
+    }
+    c.flat = flat
     if whole && left <= c.left && top <= c.top && right >= c.right && bottom >= c.bottom && d.replaces() && (!c.deep || d.z_write) {
         // Nothing of what was drawn in this pass can be seen any more.
         c.forget(c.prims)
         c.fresh = d.fb.bits != 24 && (!c.deep || d.zb.bits != 24)
+        c.start = flat
     } else if left < c.left || top < c.top || right > c.right || bottom > c.bottom { c.fresh = false }
     if left < c.left { c.left = left }
     if top < c.top { c.top = top }
     if right > c.right { c.right = right }
     if bottom > c.bottom { c.bottom = bottom }
-    let plain = whole && (right - left + 1) * (bottom - top + 1) >= 4096 && d.plain(j.shape) is .Some(_)
-    // Triangles with soft edges take turns with these, so one pipeline draws both.
-    c.count_run(if plain { 1 } else if j.kind == 1 && (d.mode & EDGES) == 0 { 2 } else { 0 })
+    // Triangles with soft edges take turns with these, so one pipeline draws both. A joined rectangle
+    // is counted already, unless it made everything before it needless.
+    if !again || c.runs.len() == 0 { c.count_run(if flat.there { 1 } else if j.kind == 1 && (d.mode & EDGES) == 0 { 2 } else { 0 }) }
     write_prim(arena + c.prims.to_u64() * PRIM, j, c.states - 1, cover, turn)
     c.prims += 1
 }
@@ -328,6 +370,7 @@ fn Collected.add_edge(mut c: Collected, mut card: Gpu, memory: u64, known: Known
 /// The open pass begins at primitive `n`, with nothing in it.
 fn Collected.forget(mut c: Collected, n: u32) {
     c.first = n
+    c.start = Flat {}
     c.runs.clear()
     c.fresh = false
     c.left = NOWHERE
@@ -545,6 +588,7 @@ fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.
 fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.Unsafe, Host, Metal } {
     let n = c.prims - c.first
     c.open = false
+    c.flat = Flat {}
     if n == 0 { return }
     let arena = c.arena.to_u64() * ARENA
     let at = arena + PASSES_AT + c.passes.to_u64() * PASS
@@ -557,8 +601,14 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
         i += 4
     }
     for k in 0..c.runs.len() { if c.runs[k].kind != 1 { c.runs[k].pipeline = pipeline_now(memory, c.runs[k].key, c.runs[k].kind) } }
+    let clear: Option<(u32, u32)> = .None
+    if c.fresh && c.start.there {
+        clear = .Some((if c.draw.fb.bits == 16 { c.start.color & 0x80f8f8f8 } else { c.start.color }, c.start.z))
+        c.first += 1
+        c.runs[0].n = c.runs[0].n - 1
+    }
     let part = Part { x: c.left.to_u64(), y: c.top.to_u64(), w: (c.right - c.left + 1).to_u64(), h: (c.bottom - c.top + 1).to_u64() }
-    card.pass(memory, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, part, c.fresh, c.runs)
+    card.pass(memory, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, part, c.fresh, clear, c.runs)
     c.passes += 1
     c.forget(c.prims)
     c.new_ones += if n >= 4096 { 4 } else { 1 }
