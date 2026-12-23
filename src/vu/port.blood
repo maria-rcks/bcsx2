@@ -10,10 +10,10 @@ pub struct VuPort {
     pub vif: [Vif; 2] = [Vif {}, Vif {}]
     /// Where the next VCALLMSR starts.
     pub start_at: u32 = 0
-    /// The packet that VU1 sends on path 1: its next quadword and how many are left.
-    pub kick_at: u32 = 0
-    pub kick_left: u32 = 0
+    /// VU1 stands at an XGKICK, because the packet before is still held up behind another path. And whether the program
+    /// is over once that is through.
     pub kick_held: bool = false
+    pub kick_last: bool = false
     pub native: VuNative = VuNative.off()
 }
 
@@ -49,7 +49,7 @@ fn Machine.vu_due_work(mut m: Machine) needs { std.Unsafe, Host } {
         let w = which.to_u64()
         if m.vu.vif[w].waits && !m.vu.unit[w].running { m.vif_wake(which) }
     }
-    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.kick_left > 0 || m.vu.vif[0].waits || m.vu.vif[1].waits {
+    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.vif[0].waits || m.vu.vif[1].waits {
         // Somebody may have asked for an earlier time meanwhile.
         if m.queue.due[Event.Vu.slot()] > m.cpu.cycles + SLICE { m.plan(.Vu, SLICE) }
     }
@@ -65,7 +65,6 @@ fn Machine.vu_catch_up_work(mut m: Machine, which: u32) needs { std.Unsafe, Host
 
 fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
-    if w == 1 { m.vu_kick_on() }
     // VU0 stands behind an M bit until the main processor has written, which is trying again right now. If it never
     // does, because another thread took over, the program goes on after a while.
     if m.vu.unit[w].awaited && m.vu.unit[w].released {
@@ -75,15 +74,25 @@ fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Ho
     while m.vu.unit[w].running {
         // A second packet waits for the first, and the unit with it.
         if w == 1 && m.vu.kick_held {
-            if m.vu.kick_left > 0 { return }
+            if m.gs.kicked.len() > 0 { return }
             m.vu.kick_held = false
             m.vu_kick()
+            if m.vu.kick_last {
+                m.vu.kick_last = false
+                m.vu.unit[1].running = false
+                m.vu_ended(1)
+                continue
+            }
         }
         let mem = m.mem
         let halt = if m.vu.native.on { m.vu_run_native(which, until) } else { m.vu.unit[w].run(mem, until, w == 1) }
         match halt {
             .Time | .Met => return
-            .Kick => if m.vu.kick_left > 0 { m.vu.kick_held = true } else { m.vu_kick() }
+            .Kick => if m.gs.kicked.len() > 0 {
+                m.vu.kick_held = true
+                m.vu.kick_last = !m.vu.unit[1].running
+                m.vu.unit[1].running = true
+            } else { m.vu_kick() }
             .Window => m.vu_window()
             .Ended => {}
         }
@@ -116,33 +125,20 @@ fn Machine.vu_kick(mut m: Machine) needs { std.Unsafe, Host } {
         if (tag & 0x8000) != 0 { break }
     }
     if size > 0x400 { size = 0x400 }
-    m.vu.kick_at = first
-    m.vu.kick_left = size
     // The bus carries 16 bytes in two cycles, and the next packet waits for this one.
     let busy = m.kick_through()
     if busy > m.vu.unit[1].time { m.vu.unit[1].time = busy }
     m.vu.unit[1].kick_until = m.vu.unit[1].time + size.to_u64() * 2
-    m.vu_kick_on()
+    // It may go round the end of the memory. What can't leave now waits on the other side, in `m.gs.kicked`.
+    let whole = if size < 0x400 - first { size } else { 0x400 - first }
+    let _ = m.gif_feed(1, data + first.to_u64() * 16, whole)
+    if whole < size { let _ = m.gif_feed(1, data, size - whole) }
     // The graphics chip may need longer to draw it.
     m.vu.unit[1].kick_until = m.kick_through()
 }
 /// When the last packet that left on path 1 is drawn, as far as that is known. One that waits behind another path
 /// isn't in it yet: those are in `m.gs.kicked`.
 fn Machine.kick_through(m: Machine) -> u64 { if m.gs_until(1) > m.vu.unit[1].kick_until { m.gs_until(1) } else { m.vu.unit[1].kick_until } }
-
-/// Hands on what is left of the packet.
-@overflow(wrap)
-fn Machine.vu_kick_on(mut m: Machine) needs { std.Unsafe, Host } {
-    while m.vu.kick_left > 0 {
-        let at = m.vu.kick_at & 0x3ff
-        let some = if m.vu.kick_left < 0x400 - at { m.vu.kick_left } else { 0x400 - at }
-        let gone = m.gif_feed(1, m.mem.vu + 0xc000 + at.to_u64() * 16, some)
-        m.vu.kick_at = at + gone
-        m.vu.kick_left = m.vu.kick_left - gone
-        if gone < some { return }
-    }
-    if m.vu.vif[1].waits && !m.vu.unit[1].running { m.vif_wake(1) }
-}
 
 /// VU0 reads or writes a register of VU1 through its data memory.
 @overflow(wrap)
@@ -377,6 +373,10 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
                     m.vu.unit[w].ending = false
                     // A break leaves the unit as it is, and a reset clears why it stopped.
                     if (bits & 2) != 0 { m.vu.unit[w].stopped_by = 0 }
+                    if w == 1 {
+                        m.vu.kick_held = false
+                        m.vu.kick_last = false
+                    }
                     if m.vu.vif[w].waits { m.vif_wake(which) }
                 }
             }

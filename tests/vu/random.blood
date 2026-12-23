@@ -127,7 +127,7 @@ fn Machine.random_programs(mut m: Machine, seed: u64, count: u64, seconds: u64) 
             m.vu.unit[w].flush()
             m.vu.unit[w].ending = false
             m.vu.unit[w].kick_in = 0
-            m.vu.kick_left = 0
+            m.vu.kick_last = false
             m.vu.kick_held = false
         }
         done += 1

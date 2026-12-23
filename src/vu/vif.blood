@@ -409,7 +409,7 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
             // A packet that had to wait for its way is drawn later than `kick_until` says.
             let kicked = m.kick_through()
             let drawn = if kicked > m.gs_until(2) { kicked } else { m.gs_until(2) }
-            let sending = m.vu.kick_left > 0 || m.gs.kicked.len() > 0 || m.gs.gif.paths[0].open || m.gs.gif.paths[1].open || drawn > m.cpu.cycles
+            let sending = m.gs.kicked.len() > 0 || m.gs.gif.paths[0].open || m.gs.gif.paths[1].open || drawn > m.cpu.cycles
             let third = m.gs.gif.paths[2].open || (m.dmac.ch[GIF].chcr & 0x100) != 0
             if m.vu.unit[w].running || (packets && sending) || (cmd == 0x13 && third && !m.gs.gif.holds_path3()) {
                 m.vif_waits(which)
