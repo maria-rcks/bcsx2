@@ -525,8 +525,19 @@ fn Asm.long_at(mut a: Asm, store: bool, r: u32, base: u32, off: u32) {
     a.out.push_u32_le(off)
 }
 
+/// A whole number in register `x` as a double.
+fn Asm.f_int_to_double(mut a: Asm, d: u32, x: u32) { if a.arm { a.i(0x9e620000 | (x << 5) | d) } else { a.sse(0xf2, 0x2a, true, d, x) } }
+
 /// The routine for quotients: `f_quotient` for the numbers at `VU_DIVIDE`. The result goes to
-/// `VU_Q_NEW` and `VU_Q_FLAGS`. The state is in t1. Keeps all registers but t0 to t2.
+/// `VU_Q_NEW` and `VU_Q_FLAGS`. The state is in t1. Keeps all registers but t0 to t2 and vector
+/// registers 0 and 1.
+///
+/// The 25 digits always come to the exact quotient, cut off, or one more. It is one more when the rest
+/// behind the last digit is negative, and that is only decided by the last step that could go either
+/// way: with bit 0 of the exact quotient a doubled rest from 3/8 on makes it negative, with bit 1 one
+/// that is more than 1/4 below the divisor makes it positive again. Every second step decides, so the
+/// host divides and this goes back from the end. Only near those limits, where the divider's rough
+/// look at the rest counts, the digits are really worked out: 1 in 11.
 @overflow(wrap)
 pub fn Asm.vu_quotient_routine(mut a: Asm) {
     let t0 = a.plan.t0
@@ -564,14 +575,59 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     a.alu_imm(.Add, n, n, 126)
     a.word_at(true, n, state, VU_DIVIDE)
     a.word_at(true, q, state, VU_DIVIDE + 4)
-    // Everything stands at the upper end of 64 bits, with 30 empty ones below, so that what goes
-    // beyond is lost by itself. The divisor has its first one at bit 55.
-    for (v, by) in [(d, 9u32), (s, 8u32)] {
+    for v in [d, s] {
         a.shift(.Left, true, v, v, 41)
         a.shift(.Right, true, v, v, 41)
         a.alu_imm(.Add, v, v, 0x800000)
-        a.shift(.Left, true, v, v, by + 23)
     }
+    // The exact quotient with 24 bits behind the point: adding 2^28 cuts off all others.
+    a.f_int_to_double(0, s)
+    a.f_int_to_double(1, d)
+    a.f_op(.Div, true, 0, 0, 1)
+    a.imm(t0, 0x41b0000000000000)
+    a.double_of_bits(1, t0)
+    a.f_op(.Add, true, 0, 0, 1)
+    a.bits_of_double(q, 0)
+    a.shift(.Left, true, q, q, 38)
+    a.shift(.Right, true, q, q, 38)
+    // u = the rest, c = the bits that are left to look at, with a mark above the first
+    a.multiply(false, u, q, d)
+    a.shift(.Left, true, t2, s, 24)
+    a.alu(.Sub, u, t2, u)
+    a.mov(c, q)
+    a.alu_imm(.Add, c, c, 0x2000000)
+    let back = a.here()
+    a.compare_imm(c, 1)
+    let first = a.jump_if(.Eq)
+    a.alu_imm(.And, t2, c, 1)
+    a.compare_imm(t2, 0)
+    let odd = a.jump_if(.Ne)
+    a.compare_imm(u, 0x600000)
+    let on = a.jump_if(.Lt)
+    a.compare_imm(u, 0x700000)
+    let unsure = a.jump_if(.Lt)
+    a.alu_imm(.Add, q, q, 1)
+    let up = a.jump()
+    let here_odd = a.here()
+    a.aim(odd, here_odd)
+    a.alu(.Sub, t2, d, u)
+    a.compare_imm(t2, 0x400000)
+    let down = a.jump_if(.Gt)
+    a.compare_imm(t2, 0x300000)
+    let unsure_too = a.jump_if(.Gt)
+    a.alu(.Add, u, u, d)
+    let here_on = a.here()
+    a.aim(on, here_on)
+    a.shift(.Right, true, u, u, 1)
+    a.shift(.Right, true, c, c, 1)
+    let round = a.jump()
+    a.aim(round, back)
+    let digits = a.here()
+    a.aim(unsure, digits)
+    a.aim(unsure_too, digits)
+    // Everything stands at the upper end of 64 bits, with 30 empty ones below, so that what goes
+    // beyond is lost by itself. The divisor has its first one at bit 55.
+    for (v, by) in [(d, 9u32), (s, 8u32)] { a.shift(.Left, true, v, v, by + 23) }
     // less = the complement of the divisor. The one that belongs to it goes with the carries.
     a.imm(less, 0xffffffffc0000000)
     a.alu(.Xor, less, less, d)
@@ -610,6 +666,8 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     a.compare_imm(n, 0)
     let more = a.jump_if(.Ne)
     a.aim(more, again)
+    let found = a.here()
+    for from in [first, up, down] { a.aim(from, found) }
     // 24 bits of the quotient. It has 23 to 26.
     a.word_at(false, n, state, VU_DIVIDE)
     a.sign32(n, n)
