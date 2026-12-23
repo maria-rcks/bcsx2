@@ -19,6 +19,14 @@ static void ring(int id, unsigned short time, void *arg) { (void)id; (void)time;
 static int never(void) { theirs++; return 0; }
 static void wait(int lines) { for (volatile int i = 0; i < lines * 2000; i++) if (rang) break; }
 
+// A function for exceptions, as the kernel calls it: notes Cause and BadVAddr, and goes on behind the instruction.
+unsigned cause, bad;
+void skip(void);
+__asm__(".text\n.set push\n.set noreorder\n.set noat\n.globl skip\nskip:\n"
+	"mfc0 $26, $13\nla $27, cause\nsw $26, 0($27)\nmfc0 $26, $8\nla $27, bad\nsw $26, 0($27)\n"
+	"mfc0 $26, $14\naddiu $26, $26, 4\nmtc0 $26, $14\nsync.p\neret\nnop\n.set pop\n");
+static int code(void) { int c = (cause >> 2) & 31; cause = 0; return c; }
+
 int main(void) {
 	for (int n = 0xfc; n <= 0xff; n++) call(0x74, n, (int)never, 0, 0, 0);
 	call(0x74, 0x12c, (int)never, 0, 0, 0);
@@ -43,6 +51,18 @@ int main(void) {
 	unsigned char in[4] = { 0, 0x90, 2, 9 }, out[4] = { 1, 1, 1, 1 };
 	call(0x6e, (int)in, 4, 0, 0, 0); call(0x6f, (int)out, 2, 1, 0, 0);
 	SAY("the newer settings are kept, from any byte on", out[0] == 0x90 && out[1] == 2 && out[2] == 1);
+
+	int zero = 0, x = 5;
+	for (int n = 4; n <= 13; n++) call(0x0e, n, (int)skip, 0, 0, 0);
+	__asm__ volatile("teq %0, $0" : : "r"(zero)); SAY("a trap goes to the program's own function, and the program goes on", code() == 13);
+	__asm__ volatile("break"); SAY("a break too", code() == 9);
+	__asm__ volatile("tne %0, $0" : : "r"(zero)); SAY("a trap that isn't taken doesn't", code() == 0);
+	__asm__ volatile("lw %0, 0(%1)" : "+r"(x) : "r"(0x100001)); int got = code();
+	printf("note  a load from an odd address: code %d, register %d. Translated code doesn't notice it yet\n", got, x);
+	__asm__ volatile(".word 0x4c000000"); SAY("an unknown instruction too", code() == 10);
+	rang = 0; call(0xfc, 20, (int)ring, 80, 0, 0); wait(400);
+	SAY("interrupts come again afterwards", rang == 80);
+	for (int n = 4; n <= 13; n++) call(0x0e, n, 0, 0, 0, 0);
 
 	*(volatile unsigned *)0x1000a020 = 5; call(1, 0x7f, 0, 0, 0, 0);
 	SAY("a reset empties the channel to the graphics chip", *(volatile unsigned *)0x1000a020 == 0);

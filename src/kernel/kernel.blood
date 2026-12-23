@@ -66,6 +66,8 @@ pub struct Kernel {
     returns: Vec<Return>
     /// The owner's settings: bit 4 for not Japanese, 1 from bit 13 for the newer kind, 1 from bit 16 for English.
     config: u32 = 0x12010
+    /// The program's own functions for exceptions, by their code. 0 where there is none.
+    pub exceptions: [u32; 16] = [0; 16]
     /// The newer settings, which the program writes and reads as bytes.
     config2: [u8; 256] = [0; 256]
     /// The program's own name and what it was started with.
@@ -500,6 +502,24 @@ fn Machine.end_replaced(mut m: Machine) {
     }
 }
 
+/// The processor found something that a program has to answer for: `code` is that of COP0's Cause, and `address` the one that
+/// it was about. Goes to the program's own function, as the console's kernel does: with the exception level set, so that no
+/// interrupt comes, and that function ends with ERET. False when the program has none. `pc` is where it happened.
+@overflow(wrap)
+pub fn Machine.except(mut m: Machine, code: u32, pc: u32, address: u32) -> bool {
+    let to = m.kernel.exceptions[(code & 15).to_u64()]
+    if to == 0 || (m.cpu.cop0[12] & 2) != 0 { return false }
+    // Behind a branch the branch is done again.
+    let slot = m.cpu.pc != pc + 4
+    m.cpu.cop0[14] = if slot { pc - 4 } else { pc }
+    m.cpu.cop0[13] = (m.cpu.cop0[13] & 0x7fffff83) | (code << 2) | (if slot { 0x80000000u32 } else { 0 })
+    if code >= 1 && code <= 5 { m.cpu.cop0[8] = address }
+    m.cpu.cop0[12] |= 2
+    m.cpu.jump(to)
+    m.look()
+    true
+}
+
 /// `ResetEE`: a bit for each device. The channels to the second processor go on, or it would never be heard again.
 /// Interrupts that wait are forgotten. Whether the console also turns off those that are allowed, nothing says.
 fn Machine.reset_devices(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
@@ -735,6 +755,11 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         0x7c => m.answer(0)
         0x7e => m.answer(0)
         0x7f => m.answer(RAM_SIZE)
+        0x0d | 0x0e => {
+            // For a missing entry of the translation (codes 2 and 3), and for the others.
+            if a0 < 16 { m.kernel.exceptions[a0.to_u64()] = a1 }
+            m.answer(0)
+        }
         0x55 => {
             // The first free entry: neither of its halves is valid. Libraries fill the free ones with addresses that nobody uses.
             let i: u32 = 0
