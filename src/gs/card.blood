@@ -9,7 +9,7 @@ namespace bcsx2
 
 const PRIM: u64 = 296
 const PRIMS: u32 = 32768
-const STATE_SIZE: u64 = 1372
+const STATE_SIZE: u64 = 1376
 /// A soft edge: from `p` to `q`, with the triangle on the side of `r`.
 const EDGE: u32 = 3 + 8
 const STATES_HERE: u32 = 2048
@@ -25,6 +25,9 @@ const DATA_AT: u64 = 0x1000000
 const DATA_SIZE: u64 = 0x800000
 const WHERE_AT: u64 = ARENA * 3
 /// Behind the tables for places: whether to note times, a few words for Metal, and what each pass cost.
+/// For a higher resolution: a byte for each block of graphics memory, 1 when it was drawn into since
+/// its last upload, so that the planes differ there.
+const DRAWN_AT: u64 = WHERE_AT + 0x28000
 const NOTING_AT: u64 = WHERE_AT + 0x1400
 /// How many pixels stand for one of the console's in each direction (docs/resolution.md).
 const SCALE_AT: u64 = WHERE_AT + 0x1404
@@ -270,6 +273,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 let p = Pen { at: memory + what }
                 for x in [peek32(at + 16) * 2048, words, 0, 0] { p.u(x) }
                 card.spread(what, words.to_u64())
+                mark_blocks(memory, (peek32(at + 16) * 32, (peek32(at + 16) + peek32(at + 20)) * 32), 0)
                 c.passes += 1
                 c.again = true
             } else if peek32(at) < UPLOAD {
@@ -535,10 +539,11 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
         c.height = d.reach.to_u32() + 1
     }
     let arena = memory + c.arena.to_u64() * ARENA
-    write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1, from.2)
+    let drawn = card.scale > 1 && (d.mode & TEXTURED) != 0 && d.tex.was_drawn(memory)
+    write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, drawn, from.0, from.1, from.2)
     c.states += 1
     c.again = false
-    c.key = key_of(d, from) | ((card.scale - 1).to_u64() << 60)
+    c.key = key_of(d, from) | ((card.scale - 1).to_u64() << 60) | (if drawn { 1u64 << 62 } else { 0u64 })
 }
 /// Whether primitives with state `d` can go into the open pass: they draw into the same picture and
 /// don't read what was drawn in it.
@@ -602,6 +607,8 @@ fn Collected.receive(mut c: Collected, mut card: Gpu, memory: u64, i: Waiting, f
         c.data = (c.data + 255) & ~255u64
         c.images.push(Waiting { data: arena + c.data, ..i })
     }
+    // All of it is there with its last part.
+    if card.scale > 1 && i.first + i.n == i.w.to_u64() * i.h.to_u64() { i.mark_uploaded(memory) }
     let _ = Host.copy(memory + arena + c.data, from, size)
     c.data += size
     c.again = true
@@ -648,6 +655,10 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
     write_layout(memory + at, c.draw.fb)
     write_layout(memory + at + 32, c.draw.zb)
     let w = c.draw.bw * 64
+    if card.scale > 1 {
+        mark_blocks(memory, rows_of(c.draw.fb, c.draw.fb_base, c.draw.bw, c.top, c.bottom), 1)
+        if c.deep { mark_blocks(memory, rows_of(c.draw.zb, c.draw.z_base, c.draw.bw, c.top, c.bottom), 1) }
+    }
     let i: u64 = 64
     for x in [c.draw.fb_base, c.draw.bw, c.draw.z_base, if c.deep { 1 } else { 0 }, w, c.height, card.scale] {
         poke32(memory + at + i, x)
@@ -665,6 +676,47 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
     c.passes += 1
     c.forget(c.prims)
     c.new_ones += if n >= 4096 { 4 } else { 1 }
+}
+
+/// Marks blocks as drawn (1) or uploaded (0).
+fn mark_blocks(memory: u64, p: (u32, u32), as_what: i32) needs { std.Unsafe, Host } {
+    let last = if p.1 > 16384 { 16384 } else { p.1 }
+    if last > p.0 { let _ = Host.fill(memory + DRAWN_AT + p.0.to_u64(), as_what, (last - p.0).to_u64()) }
+}
+/// The blocks of the pages that rows `top` to `bottom` of a buffer lie in.
+@overflow(wrap)
+fn rows_of(l: Layout, base: u32, bw: u32, top: i32, bottom: i32) -> (u32, u32) {
+    let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
+    ((base >> 5) * 32 + (top.to_u32() >> l.high) * across * 32, l.pages(base, bw, bottom.to_u32()).1 * 32)
+}
+/// Whether any of it was drawn.
+fn Texture.was_drawn(t: Texture, memory: u64) -> bool needs { std.Unsafe } {
+    for k in 0u32..t.sizes() {
+        let p = t.blocks(k)
+        let last = if p.1 > 16384 { 16384 } else { p.1 }
+        for i in p.0..last { if peek8(memory + DRAWN_AT + i.to_u64()) != 0 { return true } }
+    }
+    false
+}
+/// The blocks that an upload replaces completely are the same in all planes again.
+@overflow(wrap)
+fn Waiting.mark_uploaded(i: Waiting, memory: u64) needs { std.Unsafe } {
+    let l = layout(i.psm)
+    // Of 24 bits, and of those in the upper byte, the rest of each word stays.
+    if (l.units == 20 && l.bits != 32) || i.bw == 0 { return }
+    // A block's size: 8 by 8 pixels of 32 bits, 16 by 8 of 16, 16 by 16 of 8 and 32 by 16 of 4.
+    let wide: u32 = if l.units == 20 { 8 } else if l.units == 23 { 32 } else { 16 }
+    let high: u32 = if l.units < 22 { 8 } else { 16 }
+    let y = (i.y + high - 1) / high * high
+    while y + high <= i.y + i.h {
+        let x = (i.x + wide - 1) / wide * wide
+        let row = l.row(i.base, i.bw, y & 2047)
+        while x + wide <= i.x + i.w {
+            poke8(memory + DRAWN_AT + (l.at(row, x & 2047) >> (l.units - 14)).to_u64(), 0)
+            x += wide
+        }
+        y += high
+    }
 }
 
 /// Pixels from one line of a finished picture to the next. The card wants them to begin at certain places.
@@ -742,7 +794,7 @@ fn write_layout(at: u64, l: Layout) needs { std.Unsafe } {
     for x in [l.table, l.flip, l.wide, l.high, l.units, l.bits, l.low, 0] { p.u(x) }
 }
 /// `State` in shader.blood.
-fn write_state(at: u64, k: Known, pal: u64, data: u64, row: u32, rows: u32) needs { std.Unsafe, Host } {
+fn write_state(at: u64, k: Known, pal: u64, drawn: bool, data: u64, row: u32, rows: u32) needs { std.Unsafe, Host } {
     let d = k.draw
     let t = d.tex
     let p = Pen { at }
@@ -777,6 +829,7 @@ fn write_state(at: u64, k: Known, pal: u64, data: u64, row: u32, rows: u32) need
     p.b(t.fixed)
     p.u(t.lod_shift)
     p.u(t.lod_add.to_u32())
+    p.b(drawn)
     p.u(data.to_u32())
     p.u(row)
     p.u(rows)
@@ -860,6 +913,8 @@ fn fine_rules(at: u64, d: Draw, j: Order, cover: u32) needs { std.Unsafe } {
     let how: u32 = 128
     if as_large(ux, columns, d.tex.near) { how |= 16 }
     if as_large(vy, rows, d.tex.near) { how |= 32 }
+    if off(ux, 1.0) * columns <= 0.125 { how |= 256 }
+    if off(vy, 1.0) * rows <= 0.125 { how |= 512 }
     poke32(at + 28, peek32(at + 28) | how)
     let u0 = if straight { s.u.at.to_f64() / unit } else { (s.s.at - s.s.dx * s.x0 - s.s.dy * s.y0).to_f64() * wide + 0.000244140625 }
     let v0 = if straight { s.v.at.to_f64() / unit } else { (s.t.at - s.t.dx * s.x0 - s.t.dy * s.y0).to_f64() * high + 0.000244140625 }

@@ -22,7 +22,7 @@ struct State {
   uint only_high, force, clamp, dither, skip, fog[3]; int dither_by[16];
   Place tl; uint base[7], bw[7], tw, th, wrap_u, wrap_v; int min_u, max_u, min_v, max_v;
   uint alpha, how, indexed, ta0, ta1, aem, near, far, levels, fixed, lod_shift; int lod_add;
-  uint data, row, rows; // Where the texture's data is, in words, and its size, while it isn't in graphics memory yet.
+  uint drawn, data, row, rows; // Where the texture's data is, in words, and its size, while it isn't in graphics memory yet.
   uint pal[256];
 };
 struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, scale, pad; };
@@ -67,6 +67,8 @@ constant uint KEY_B [[function_constant(1)]];
 // Where the texture is: 0 in graphics memory, 1 partly in the data of its upload, 2 there as a whole.
 #define SOURCE ASK(KEY_B, 16, 2, d.data != 0)
 #define AEM ASK(KEY_B, 18, 1, d.aem)
+// Whether the texture was drawn itself. With a higher resolution, each plane then holds another part of its pixels.
+#define DRAWN ASK(KEY_B, 30, 1, d.drawn)
 // How many pixels stand for one of the console's, across and down (docs/resolution.md). Every pipeline knows it.
 #define SCALE (1 + ((KEY_B >> 28) & 3))
 // Graphics memory as it is for pixel `k` of those. The first is the console's own.
@@ -101,6 +103,12 @@ static long part(long step, uint i) {
 // Where a pixel is: that of the console, and the parts of a pixel further right and down.
 struct Point { int x, y; uint i, j; };
 static long of(Plane p, Point a) { return p.at + p.dx * long(a.x) + p.dy * long(a.y) + part(p.dx, a.i) + part(p.dy, a.j); }
+// The texel that is closest to place `u` of a picture that was drawn, over all planes, and which of the `n` has it.
+static int closest(int u, uint n, thread uint &which) {
+  // The middle of a texel is what the console drew. Then counted in parts of a texel.
+  int k = int((uint(u) - 0x8000) * n + 0x8000) >> 16, whole = k >= 0 ? k / int(n) : -((-k + int(n) - 1) / int(n));
+  which = uint(k - whole * int(n)); return whole * 65536;
+}
 // Just outside of a primitive, on a soft edge, values are held between 0 and `most`.
 static uint held(Plane p, Point a, long most, bool soft) {
   long v = of(p, a);
@@ -300,9 +308,9 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
   Plane pr = p.r, pg = p.g, pb = p.b, pa = p.a;
   uint rgba = eight(pr, here, soft) | (eight(pg, here, soft) << 8) | (eight(pb, here, soft) << 16) | (eight(pa, here, soft) << 24);
   if (TEXTURED) {
-    // Text and copied pictures take each texel for a whole pixel.
-    if (n > 1 && (p.flags & 16)) here.i = 0;
-    if (n > 1 && (p.flags & 32)) here.j = 0;
+    // Text takes each texel for a whole pixel.
+    if (n > 1 && !DRAWN && (p.flags & 16)) here.i = 0;
+    if (n > 1 && !DRAWN && (p.flags & 32)) here.j = 0;
     float across = float(x) - p.ox, down = float(y) - p.oy; Slope ps = p.s, pt = p.t, pq = p.q;
     if (n > 1) { across += float(here.i) / float(n); down += float(here.j) / float(n); }
     float q = of(pq, across, down); int u, v;
@@ -311,10 +319,18 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
       u = whole(of(ps, across, down) / q * float(65536u << d.tw)) + 16;
       v = whole(of(pt, across, down) / q * float(65536u << d.th)) + 16;
     }
-    // And no part of a pixel sees texels that the console doesn't.
-    if (n > 1 && (i | j) && (p.flags & 128)) { u = u < p.low_u ? p.low_u : u > p.high_u ? p.high_u : u; v = v < p.low_v ? p.low_v : v > p.high_v ? p.high_v : v; }
     int lod = d.lod_add;
     if (!ONE_SIZE && !d.fixed) lod += int(((1065353216L - long(as_type<uint>(q) & 0x7fffffff)) << long(d.lod_shift)) >> 19);
+    if (n > 1 && DRAWN && (i | j)) {
+      // What was drawn lies i parts of a pixel further left in this plane, and j parts further up. With a
+      // filter, and where a pixel is exactly a texel, that is all.
+      bool smooth = ONE_SIZE || lod <= 0 ? NEAR : d.far == 1 || d.far >= 4; uint pi = i, pj = j;
+      if (smooth || (p.flags & 256)) u -= int(i * 65536 / n); else u = closest(u, n, pi);
+      if (smooth || (p.flags & 512)) v -= int(j * 65536 / n); else v = closest(v, n, pj);
+      vram = plane(memory, planes, pj * n + pi);
+    }
+    // And no part of a pixel sees texels that the console doesn't.
+    if (n > 1 && (i | j) && (p.flags & 128)) { u = u < p.low_u ? p.low_u : u > p.high_u ? p.high_u : u; v = v < p.low_v ? p.low_v : v > p.high_v ? p.high_v : v; }
     rgba = mixed(d, sample(d, u, v, lod, vram, where, sent), rgba);
   }
   if (FOGGED) {
