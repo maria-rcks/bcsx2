@@ -13,7 +13,7 @@ const VN_KICK_ENDS: u64 = 6
 const VN_KICK_LAST: u64 = 7
 
 /// A translated block. The same instructions with other pipelines before them are another block.
-@derive(Copy) struct VuBlock { image: u64, shape: VuShape, pc: u32, which: u32, code: u64, after: VuShape }
+@derive(Copy) struct VuBlock { image: u64, shape: VuShape, pc: u32, which: u32, code: u64, after: VuShape, cycles: u32 }
 /// A jump at `at` to a block that may not exist yet.
 @derive(Copy) struct VuJoin { at: u64, image: u64, shape: VuShape, pc: u32, which: u32 }
 /// A place where the interpreter takes over: before step `step` of a block, with this many results of
@@ -47,6 +47,13 @@ pub struct VuNative {
     pub compared: u64 = 0
     pub entered: u64 = 0
     pub interpreted: u64 = 0
+    /// The most cycles of any block of VU0.
+    longest: u32 = 0
+    /// Nobody looks at VU0 now, so it may stay behind instead of going step by step up to the end of its time.
+    pub relaxed: bool = false
+    /// VU0 had to stop inside what is a block otherwise. From there on it is interpreted up to the next jump, or to a
+    /// place where a block begins already. Every such place would get blocks of its own otherwise.
+    astray: bool = false
 }
 pub fn VuNative.off() -> VuNative { VuNative { blocks: [], find: Map.new(), joins: [], sides: [], wishes: [], ready: [] } }
 
@@ -879,7 +886,8 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> 
     }
     m.write_code(at, bytes)
     m.jit.used = (m.jit.used + bytes.len() + 15) & ~15u64
-    m.vu.native.blocks.push(VuBlock { image: m.vu.native.image[w], shape, pc, which, code: at, after: plan.shape })
+    m.vu.native.blocks.push(VuBlock { image: m.vu.native.image[w], shape, pc, which, code: at, after: plan.shape, cycles: plan.cycles })
+    if which == 0 && plan.cycles > m.vu.native.longest { m.vu.native.longest = plan.cycles }
     number + 1
 }
 
@@ -939,10 +947,11 @@ fn vu_key(w: VuWish) -> u64 { mix(mix(mix(w.image, w.shape.floats), w.shape.rest
 /// The number plus one of the block for `pc` with these pipelines, 0 if its first instruction has to
 /// be interpreted, or `VU_WISHED` while it isn't translated yet.
 @overflow(wrap)
-fn Machine.vu_block(mut m: Machine, which: u32, pc: u32, shape: VuShape) -> u32 {
+fn Machine.vu_block(mut m: Machine, which: u32, pc: u32, shape: VuShape, wish_for: bool) -> u32 {
     if m.jit.resets != m.vu.native.resets { m.vu_forget() }
     let wish = VuWish { which, pc, shape, image: m.vu.native.image[(which & 1).to_u64()] }
     if m.vu.native.find.get_cloned(vu_key(wish)) is .Some(n) { return n }
+    if !wish_for { return VU_WISHED }
     m.vu.native.wishes.push(wish)
     m.vu.native.find.insert(vu_key(wish), VU_WISHED)
     VU_WISHED
@@ -975,7 +984,28 @@ fn Machine.vu_look_at_code(mut m: Machine, w: u64) needs { std.Unsafe } {
     m.vu.native.changed[w] = false
 }
 
-/// Runs unit `which` in machine code until `until`, a block past it at most.
+/// Interprets up to `steps` instructions of VU0, none of them at `until` or later. Says when there is something to do
+/// for the machine.
+@overflow(wrap)
+fn Machine.vu_steps(mut m: Machine, steps: u64, until: u64) -> Option<Halt> needs { std.Unsafe, Host } {
+    let mem = m.mem
+    let done: u64 = 0
+    while done < steps && m.vu.unit[0].time < until {
+        let pc = m.vu.unit[0].pc
+        let next = m.vu.unit[0].next
+        let halt = m.vu.unit[0].run(mem, m.vu.unit[0].time + 1, false)
+        if halt != .Time { return .Some(halt) }
+        // It may only have waited.
+        if m.vu.unit[0].pc == pc && m.vu.unit[0].next == next { continue }
+        done += 1
+        m.vu.native.interpreted += 1
+        if m.vu.unit[0].pc != ((pc + 1) & 0x1ff) { m.vu.native.astray = false }
+    }
+    .None
+}
+
+/// Runs unit `which` in machine code until `until`. VU1 may go a block past it. VU0 never does, because the main
+/// processor can look at its registers and change them at any time: no block begins that doesn't fit.
 @overflow(wrap)
 fn Machine.vu_run_native(mut m: Machine, which: u32, until: u64) -> Halt needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
@@ -990,26 +1020,49 @@ fn Machine.vu_run_native(mut m: Machine, which: u32, until: u64) -> Halt needs {
         let from = m.vu.unit[w].pc | if m.vu.unit[w].ending { VU_ENDING } else { 0 }
         if plain && !m.vu.unit[w].odd_flags() {
             m.vu.unit[w].freeze()
-            n = m.vu_block(which, from, m.vu.unit[w].held)
+            n = m.vu_block(which, from, m.vu.unit[w].held, !(w == 0 && m.vu.native.astray))
+            if n != 0 { m.vu.native.astray = m.vu.native.astray && w == 0 && n == VU_WISHED }
+        }
+        if w == 0 && m.vu.native.astray {
+            if m.vu_steps(1, until) is .Some(halt) { return halt }
+            continue
         }
         if n == 0 || n == VU_WISHED {
             // Up to where a block would end, so that the next one begins where it will again.
             let steps: u64 = 1
             if n != 0 { steps = plan_block(mem.vu + if w == 0 { 0 } else { 0x8000 }, which, from, m.vu.unit[w].held, true, m.vu.native.most, true).steps.len() }
             if steps == 0 { steps = 1 }
+            if w == 0 {
+                if m.vu_steps(steps, until) is .Some(halt) { return halt }
+                continue
+            }
             for _i in 0..steps {
                 m.vu.native.interpreted += 1
-                let halt = m.vu.unit[w].run(mem, m.vu.unit[w].time + 1)
+                let halt = m.vu.unit[w].run(mem, m.vu.unit[w].time + 1, true)
                 if halt != .Time { return halt }
             }
             continue
+        }
+        let room = until - m.vu.unit[w].time
+        let given = room
+        if w == 0 {
+            if m.vu.native.blocks[(n - 1).to_u64()].cycles.to_u64() > room {
+                if m.vu.native.relaxed { return .Time }
+                m.vu.native.astray = true
+                if m.vu_steps(1, until) is .Some(halt) { return halt }
+                continue
+            }
+            // It goes from block to block while time is left. So that even the longest fits behind the last look, it
+            // gets less.
+            let longest = m.vu.native.longest.to_u64()
+            given = if room > longest { room - longest } else { 1 }
         }
         m.vu.native.entered += 1
         let before: Option<Vu> = if m.vu.native.twice { .Some(m.vu.unit[w]) } else { .None }
         if m.vu.native.twice { let _ = Host.copy(mem.vram + 0x404000, data, 0x4000) }
         let code = m.vu.native.blocks[(n - 1).to_u64()].code
-        let answer = Host.visit(m.jit.base, state, data, (until - m.vu.unit[w].time).to_i64(), code)
-        m.vu.unit[w].time = until - m.vu.unit[w].left.to_u64()
+        let answer = Host.visit(m.jit.base, state, data, given.to_i64(), code)
+        m.vu.unit[w].time = m.vu.unit[w].time + given - m.vu.unit[w].left.to_u64()
         let halt = m.vu_came_back(which, answer)
         if before is .Some(old) { m.vu_compare(which, old, halt, answer) }
         if halt != .Time { return halt }
@@ -1030,14 +1083,14 @@ fn Machine.vu_came_back(mut m: Machine, which: u32, answer: u64) -> Halt needs {
             m.vu.unit[w].pc = j.pc & pairs
             m.vu.unit[w].next = ((j.pc & pairs) + 1) & pairs
             if (j.pc >> 31) == 0 {
-                let to = m.vu_block(which, j.pc, j.shape)
+                let to = m.vu_block(which, j.pc, j.shape, true)
                 if to != 0 && to != VU_WISHED && !m.vu.native.twice && m.vu.native.blocks[(to - 1).to_u64()].image == j.image { m.vu.native.ready.push((j.at, to)) }
             }
         }
         VN_INTERPRET => {
             m.vu.native.interpreted += 1
             m.vu_step_aside(w, m.vu.native.sides[i])
-            return m.vu.unit[w].run(m.mem, m.vu.unit[w].time + 1)
+            return m.vu.unit[w].run(m.mem, m.vu.unit[w].time + 1, true)
         }
         _ => {
             m.vu.unit[w].held = m.vu.native.blocks[i].after
@@ -1066,7 +1119,7 @@ fn Machine.vu_compare(mut m: Machine, which: u32, old: Vu, halt: Halt, answer: u
     let _ = Host.copy(mem.vram + 0x408000, data, 0x4000)
     let _ = Host.copy(data, mem.vram + 0x404000, 0x4000)
     m.vu.unit[w] = old
-    let other = m.vu.unit[w].run(mem, a.time)
+    let other = m.vu.unit[w].run(mem, a.time, true)
     m.vu.unit[w].freeze()
     let b = m.vu.unit[w]
     m.vu.native.compared += 1

@@ -311,12 +311,15 @@ fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs {
 
 /// One instruction for a block of the main processor: mostly COP2, with loads, stores, moves, flags and
 /// quotients between them, and a few of its own floats. Register 8 has the address of some memory. The
-/// others from 9 on are more than either host has, so that some have to make room.
+/// others from 9 on are more than either host has, so that some have to make room. With `starts` it also runs programs
+/// on VU0, with interlocks and without.
 @overflow(wrap)
-fn Dice.for_main(mut d: Dice, left: u32) -> u32 {
+fn Dice.for_main(mut d: Dice, left: u32, starts: bool) -> u32 {
     let mine = 9 + d.below(23)
     let vector = d.register()
     let kind = d.below(32)
+    // One of the four programs in VU0, by VCALLMS
+    if kind == 28 && starts { return 0x4a000038 | (d.below(4) << 10) }
     if kind < 15 { return 0x4a000000 | (d.upper() & 0x1ffffff) }
     if kind < 18 {
         // VMOVE, VMR32, VDIV, VSQRT, VRSQRT, VWAITQ and the four for random numbers
@@ -327,9 +330,9 @@ fn Dice.for_main(mut d: Dice, left: u32) -> u32 {
     if kind < 21 {
         // CFC2 and CTC2, mostly of the flags
         let from: [u32; 10] = [16, 16, 16, 16, 17, 17, 18, 21, 22, 3]
-        return 0x48000000 | (if d.below(2) == 0 { 2u32 } else { 6 } << 21) | (mine << 16) | (from[d.below(10).to_u64()] << 11)
+        return 0x48000000 | (if d.below(2) == 0 { 2u32 } else { 6 } << 21) | (mine << 16) | (from[d.below(10).to_u64()] << 11) | d.below(2)
     }
-    if kind < 23 { return 0x48000000 | (if d.below(2) == 0 { 1u32 } else { 5 } << 21) | (mine << 16) | (vector << 11) }
+    if kind < 23 { return 0x48000000 | (if d.below(2) == 0 { 1u32 } else { 5 } << 21) | (mine << 16) | (vector << 11) | d.below(2) }
     if kind < 26 { return (if d.below(2) == 0 { 0xd8000000u32 } else { 0xf8000000 }) | (8 << 21) | (vector << 16) | (d.below(16) * 16) }
     if kind == 26 { return 0x46000000 | (d.below(8) << 16) | (d.below(8) << 11) | (d.below(8) << 6) | d.below(4) }
     if kind == 27 { return (if d.below(2) == 0 { 0xc4000000u32 } else { 0xe4000000 }) | (8 << 21) | (d.below(8) << 16) | (d.below(64) * 4) }
@@ -337,6 +340,9 @@ fn Dice.for_main(mut d: Dice, left: u32) -> u32 {
     if d.below(4) != 0 || left < 4 { return 0x2d | (mine << 11) | ((9 + d.below(23)) << 16) | ((9 + d.below(23)) << 21) }
     (if d.below(2) == 0 { 0x10000000u32 } else { 0x50000000 }) | (mine << 21) | ((9 + d.below(2)) << 16) | (1 + d.below((left - 2).to_u64()))
 }
+
+/// Lets a program on VU0 come to its end.
+fn Machine.vu0_finish(mut m: Machine) needs { std.Unsafe, Host } { while m.vu.unit[0].running { m.vu_run(0, m.vu.unit[0].time + 64) } }
 
 /// Runs `count` random programs of the main processor in translated code, and beside it in a second
 /// console that interprets. Compares both processors after every visit.
@@ -351,14 +357,33 @@ fn Machine.random_macros(mut m: Machine, mut check: Machine, seed: u64, count: u
     while done < count && std.perf.now_ns() - begun < seconds * 1000000000 {
         let size = 8 + if d.below(4) == 0 { d.below(110) } else { d.below(40) }
         for i in 0u32..size + 2 {
-            let op = if i < size { d.for_main(size - i) } else if i == size { 0x10000000 | ((0u32 - size - 1) & 0xffff) } else { 0 }
+            let op = if i < size { d.for_main(size - i, (done & 1) != 0) } else if i == size { 0x10000000 | ((0u32 - size - 1) & 0xffff) } else { 0 }
             // Nothing but a plain instruction may stand behind a branch.
             if i > 0 && ((m.mem.word(start + i * 4 - 4) >> 26) & 0x2f) == 4 && ((op >> 26) & 0x2f) == 4 { op = 0 }
             poke32(m.mem.ram + (start + i * 4).to_u64(), op)
             poke32(check.mem.ram + (start + i * 4).to_u64(), op)
         }
         m.forget_all()
+        // Four programs of 16 pairs for VU0: calculations, now and then the M bit, and the end.
+        for i in 0u32..64u32 {
+            let up = d.upper() | if d.below(8) == 0 { 0x20000000 } else { 0 }
+            // MFIR now and then
+            let lo = if d.below(4) == 0 { 0x800003fd | (d.below(16) << 21) | (d.register() << 16) | (d.below(16) << 11) } else { 0x8000033c }
+            if (i & 15) == 14 { up |= 0x40000000 }
+            for at in [m.mem.vu, check.mem.vu] {
+                poke32(at + i.to_u64() * 8, lo)
+                poke32(at + i.to_u64() * 8 + 4, up)
+            }
+        }
+        m.vu.native.changed[0] = true
         for _round in 0..4 {
+            // What still runs from the round before comes to its end first.
+            m.vu0_finish()
+            check.vu0_finish()
+            let late = if m.vu.unit[0].time > check.vu.unit[0].time { m.vu.unit[0].time } else { check.vu.unit[0].time }
+            if m.cpu.cycles < late { m.cpu.cycles = late }
+            if check.cpu.cycles < m.cpu.cycles { check.cpu.cycles = m.cpu.cycles }
+            m.cpu.cycles = check.cpu.cycles
             for i in 4u64..128u64 { m.vu.unit[0].vf[i] = d.float(false) }
             for i in 0u64..4u64 { m.vu.unit[0].acc[i] = d.float(false) }
             m.vu.unit[0].i = d.float(false)
@@ -382,6 +407,7 @@ fn Machine.random_macros(mut m: Machine, mut check: Machine, seed: u64, count: u
             let end = m.cpu.cycles + (size * 3 + 40).to_u64()
             while m.cpu.cycles < end {
                 m.limit = end
+                m.vu_translate_all()
                 m.native_visit()
                 while check.cpu.cycles < m.cpu.cycles { check.interpret_one() }
                 visits += 1

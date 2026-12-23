@@ -9,7 +9,7 @@ namespace bcsx2
 const LATENCY: u64 = 4
 
 /// Why a unit returned to the machine.
-@derive(Copy, Eq) pub enum Halt { Time, Ended, Kick, Window }
+@derive(Copy, Eq) pub enum Halt { Time, Ended, Kick, Window, Met }
 
 /// Laid out for machine code: the first fields have fixed places, named below.
 @repr(C)
@@ -78,6 +78,9 @@ pub struct Vu {
     pub ending: bool = false
     /// An instruction with the M bit has run since the unit was started or asked.
     pub released: bool = false
+    /// The main processor waits for that bit. Then the unit stops right behind it, because the program counts on the
+    /// main processor's write from the next instructions on.
+    pub awaited: bool = false
     /// Stop on the D and T bits, and whether one did.
     pub on_d: bool = false
     pub on_t: bool = false
@@ -206,6 +209,12 @@ pub fn Vu.start(mut v: Vu, pc: u32, now: u64) {
         v.held = VuShape {}
         v.frozen = true
     }
+    // The main processor may have begun a quotient since the last program. `held` doesn't know of it.
+    if v.frozen && v.q_at != 0 {
+        let at = v.q_at
+        v.thaw()
+        v.q_at = at
+    }
     if v.frozen && v.held == (VuShape {}) { v.gather() } else {
         v.thaw()
         v.ready = [0; 128]
@@ -218,6 +227,7 @@ pub fn Vu.start(mut v: Vu, pc: u32, now: u64) {
     v.running = true
     v.ending = false
     v.released = false
+    v.awaited = false
     v.stopped_by = 0
 }
 
@@ -378,9 +388,10 @@ pub fn Vu.flush(mut v: Vu) {
 /// The bit of field `f` in a set of fields.
 @inline fn one(f: u32) -> u32 { 8u32 >> (f & 3) }
 
-/// Runs until `until`, the end of the program, or something that the machine has to do.
+/// Runs until `until`, the end of the program, or something that the machine has to do. With `early`, an instruction
+/// that begins before `until` runs, even if it has to wait until later. Without, only the waiting is done.
 @overflow(wrap)
-pub fn Vu.run(mut v: Vu, mem: Mem, until: u64) -> Halt needs { std.Unsafe } {
+pub fn Vu.run(mut v: Vu, mem: Mem, until: u64, early: bool) -> Halt needs { std.Unsafe } {
     v.thaw()
     let code = v.code(mem)
     while v.time < until {
@@ -390,6 +401,7 @@ pub fn Vu.run(mut v: Vu, mem: Mem, until: u64) -> Halt needs { std.Unsafe } {
         let immediate = (upper >> 31) != 0
         v.wait_upper(upper)
         if !immediate { v.wait_lower(lower) }
+        if !early && v.time >= until { return .Time }
         v.settle()
         let ends = v.ending
         // A branch in the instruction after a branch works too, so both addresses move on first.
@@ -417,6 +429,7 @@ pub fn Vu.run(mut v: Vu, mem: Mem, until: u64) -> Halt needs { std.Unsafe } {
         }
         if v.window != 0 { return .Window }
         if ends { return .Ended }
+        if v.awaited && v.released { return .Met }
     }
     .Time
 }
