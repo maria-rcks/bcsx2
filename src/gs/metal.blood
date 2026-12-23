@@ -154,6 +154,10 @@ pub struct Gpu {
     until: f64 = 0.0
     /// How many command buffers there were with the last picture.
     pictured: u64 = 0
+    /// The number of the last shown picture, and until which one the time was told, in nanoseconds.
+    shown_number: u32 = 0
+    timed_number: u32 = 0
+    timed_ns: u64 = 0
     pub count: CardCount = CardCount {}
 }
 

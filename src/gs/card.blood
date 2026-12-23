@@ -185,6 +185,8 @@ pub fn GsPort.rescale(mut g: GsPort, memory: u64, scale: u32) needs { std.Unsafe
     g.sent += 1
     g.any_busy = true
     g.scale = scale
+    g.old_left = 2
+    g.changed_at = g.sent
     g.any_touched = false
     g.touched = [false; 512]
     poke32(memory + SCALE_AT, scale)
@@ -328,6 +330,15 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 card.commit(c.arena)
                 c.new_ones = 0
                 card.wait_for_picture()
+                // Now the shown picture before this one is done. Its time and that of those left out before it:
+                let number = peek32(at + 8)
+                if card.shown_number != card.timed_number {
+                    poke64(team + CARD + 64, (card.count.ns - card.timed_ns) / (card.shown_number - card.timed_number).to_u64())
+                    show(team + CARD + 56, card.shown_number)
+                }
+                card.timed_number = card.shown_number
+                card.timed_ns = card.count.ns
+                card.shown_number = number
                 card.pictured = card.count.commits
             } else if peek32(at) == SPREAD {
                 // Nothing on its way uses these pages, or the processor would have waited.
@@ -1075,6 +1086,7 @@ fn GsPort.order_picture(mut g: GsPort, s: Screen, page: u32, now: bool) needs { 
     g.room()
     let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
     poke32(at, SHOW)
+    poke32(at + 8, g.shows)
     poke32(at + 16, page)
     poke32(at + 20, if now { 1 } else { 0 })
     poke32(at + 24, s.w)
@@ -1131,8 +1143,14 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
     let s = g.screen()
     if s.w == 0 || s.h == 0 { return true }
     if !s.fits_page(g.scale) { return false }
+    g.shows += 1
     g.hand_out()
     g.look_around()
+    if g.old_left > 0 && (g.slowest - g.shown).to_i32() >= 0 && (g.shown - g.changed_at).to_i32() > 0 {
+        // The first shown picture after the change is on the card, then it is done, and with it all before.
+        g.old_left -= 1
+        g.times_from = g.shows
+    }
     if (g.slowest - g.shown).to_i32() < 0 {
         g.behind += 1
         g.left_out += 1
@@ -1148,6 +1166,16 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
     g.hand_out()
     g.shown = g.sent
     true
+}
+/// Whether the card may still be busy with what was drawn at another scale.
+pub fn GsPort.old_work(g: GsPort) -> bool { g.old_left > 0 }
+/// The card's own time for a picture, in nanoseconds, if a new one is done since the last call, or 0.
+@overflow(wrap)
+pub fn GsPort.card_time(mut g: GsPort) -> u64 needs { std.Unsafe } {
+    let n = seen(g.team + CARD + 56)
+    if n == g.time_seen || (n - g.times_from).to_i32() <= 0 { return 0 }
+    g.time_seen = n
+    peek64(g.team + CARD + 64)
 }
 
 /// Writes numbers one after the other.
