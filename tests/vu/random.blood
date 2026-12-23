@@ -295,30 +295,31 @@ fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs {
 }
 
 /// One instruction for a block of the main processor: mostly COP2, with loads, stores, moves, flags and
-/// quotients between them, and a few of its own floats. Register 8 has the address of some memory.
+/// quotients between them, and a few of its own floats. Register 8 has the address of some memory. The
+/// others from 9 on are more than either host has, so that some have to make room.
 @overflow(wrap)
 fn Dice.for_main(mut d: Dice, left: u32) -> u32 {
-    let mine = 9 + d.below(7)
+    let mine = 9 + d.below(23)
     let vector = d.register()
     let kind = d.below(32)
-    if kind < 17 { return 0x4a000000 | (d.upper() & 0x1ffffff) }
-    if kind < 20 {
+    if kind < 15 { return 0x4a000000 | (d.upper() & 0x1ffffff) }
+    if kind < 18 {
         // VMOVE, VMR32, VDIV, VSQRT, VRSQRT, VWAITQ and the four for random numbers
         let ids: [u32; 12] = [0x30, 0x31, 0x38, 0x38, 0x38, 0x39, 0x3a, 0x3b, 0x3b, 0x40, 0x41, 0x43]
         let id = ids[d.below(12).to_u64()]
         return 0x4a00003c | (d.below(16) << 21) | (d.register() << 16) | (vector << 11) | ((id & 0x7c) << 4) | (id & 3)
     }
-    if kind < 24 {
+    if kind < 21 {
         // CFC2 and CTC2, mostly of the flags
         let from: [u32; 10] = [16, 16, 16, 16, 17, 17, 18, 21, 22, 3]
         return 0x48000000 | (if d.below(2) == 0 { 2u32 } else { 6 } << 21) | (mine << 16) | (from[d.below(10).to_u64()] << 11)
     }
-    if kind < 26 { return 0x48000000 | (if d.below(2) == 0 { 1u32 } else { 5 } << 21) | (mine << 16) | (vector << 11) }
-    if kind < 29 { return (if d.below(2) == 0 { 0xd8000000u32 } else { 0xf8000000 }) | (8 << 21) | (vector << 16) | (d.below(16) * 16) }
-    if kind == 29 { return 0x46000000 | (d.below(8) << 16) | (d.below(8) << 11) | (d.below(8) << 6) | d.below(4) }
-    if kind == 30 { return (if d.below(2) == 0 { 0xc4000000u32 } else { 0xe4000000 }) | (8 << 21) | (d.below(8) << 16) | (d.below(64) * 4) }
+    if kind < 23 { return 0x48000000 | (if d.below(2) == 0 { 1u32 } else { 5 } << 21) | (mine << 16) | (vector << 11) }
+    if kind < 26 { return (if d.below(2) == 0 { 0xd8000000u32 } else { 0xf8000000 }) | (8 << 21) | (vector << 16) | (d.below(16) * 16) }
+    if kind == 26 { return 0x46000000 | (d.below(8) << 16) | (d.below(8) << 11) | (d.below(8) << 6) | d.below(4) }
+    if kind == 27 { return (if d.below(2) == 0 { 0xc4000000u32 } else { 0xe4000000 }) | (8 << 21) | (d.below(8) << 16) | (d.below(64) * 4) }
     // DADDU, or a branch over some of the rest, also a likely one
-    if d.below(2) == 0 || left < 4 { return 0x2d | (mine << 11) | ((9 + d.below(7)) << 16) | ((9 + d.below(7)) << 21) }
+    if d.below(4) != 0 || left < 4 { return 0x2d | (mine << 11) | ((9 + d.below(23)) << 16) | ((9 + d.below(23)) << 21) }
     (if d.below(2) == 0 { 0x10000000u32 } else { 0x50000000 }) | (mine << 21) | ((9 + d.below(2)) << 16) | (1 + d.below((left - 2).to_u64()))
 }
 
@@ -333,7 +334,7 @@ fn Machine.random_macros(mut m: Machine, mut check: Machine, seed: u64, count: u
     let done: u64 = 0
     let visits: u64 = 0
     while done < count && std.perf.now_ns() - begun < seconds * 1000000000 {
-        let size = 8 + d.below(40)
+        let size = 8 + if d.below(4) == 0 { d.below(110) } else { d.below(40) }
         for i in 0u32..size + 2 {
             let op = if i < size { d.for_main(size - i) } else if i == size { 0x10000000 | ((0u32 - size - 1) & 0xffff) } else { 0 }
             // Nothing but a plain instruction may stand behind a branch.
@@ -357,7 +358,7 @@ fn Machine.random_macros(mut m: Machine, mut check: Machine, seed: u64, count: u
                 poke32(check.mem.ram + (place + i * 4).to_u64(), x)
             }
             m.cpu.set(8, place.to_u64())
-            for i in 9u32..16u32 { m.cpu.set(i, sx(if d.below(3) == 0 { d.below(2) } else { d.float(false) })) }
+            for i in 9u32..32u32 { m.cpu.set(i, sx(if d.below(3) == 0 { d.below(2) } else { d.float(false) })) }
             m.cpu.pc = start
             m.cpu.next = start + 4
             check.cpu.gpr = m.cpu.gpr
