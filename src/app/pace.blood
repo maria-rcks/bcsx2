@@ -16,9 +16,14 @@ const LONG_NS: u64 = 16500000
 /// Or after so many in ten seconds: a few in each stay below the limits above, but it stutters all the time.
 const TEN_SECONDS: u32 = 600
 const TOO_SLOW_LONG: u32 = 15
-/// In the first second the card may still be waking up, and then only pictures count that take twice the time.
+/// In the first second the card may still be waking up. Then so many of the last 20 pictures have to be missed, or 3 if they
+/// take twice the time.
 const FIRST_SECOND: u32 = 60
 const FAR_TOO_LONG_NS: u64 = 33000000
+const TOO_SLOW_AT_FIRST: u32 = 6
+const LAST_ONES: u32 = 20
+/// Pictures after each change that don't count at all, since the change itself costs time.
+const SETTLING: u32 = 15
 /// How many of the card's times are looked at, and how many there have to be.
 const TIMES: u64 = 30
 const TIMES_ENOUGH: u32 = 2
@@ -42,6 +47,9 @@ pub struct Pace {
     /// Pictures since the choice, and whether the last step down was in the first second.
     age: u32 = 0
     early: bool = false
+    /// A bit for each of the last pictures, the newest lowest: whether it was missed.
+    missed: u32 = 0
+    settling: u32 = 0
     /// Missed pictures of this second, alone and with the general shader.
     count: u32 = 0
     slow: u32 = 0
@@ -73,6 +81,13 @@ fn Pace.begin_again(mut p: Pace) {
     p.slow_long = 0
     p.known = 0
     p.quiet = 0
+    p.missed = 0
+}
+/// How many of the last pictures were missed.
+fn Pace.missed_lately(p: Pace) -> u32 {
+    let n: u32 = 0
+    for i in 0u32..LAST_ONES { n += (p.missed >> i) & 1 }
+    n
 }
 /// The shortest of the last times, or 0 while too few are known.
 fn Pace.shortest(p: Pace) -> u64 {
@@ -83,11 +98,16 @@ fn Pace.shortest(p: Pace) -> u64 {
     least
 }
 /// Counts a picture that was drawn as fine as `fine` says. True when `fine` changed.
+@overflow(wrap)
 pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
     if p.age < FIRST_SECOND {
         p.age += 1
         // What came late meanwhile isn't held against the time after.
         if p.age == FIRST_SECOND { p.begin_again() }
+    }
+    if p.settling > 0 {
+        p.settling -= 1
+        return false
     }
     if x.ns > 0 {
         p.times[p.known.to_u64() % TIMES] = x.ns
@@ -96,6 +116,7 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
     p.count += 1
     p.count_long += 1
     p.quiet += 1
+    p.missed = (p.missed << 1) | (if x.behind { 1 } else { 0 })
     if x.behind {
         p.quiet = 0
         if x.general { p.slow_general += 1 } else {
@@ -112,7 +133,7 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
     }
     let best = p.shortest()
     let first = p.age < FIRST_SECOND
-    let too_slow = if first { p.slow + p.slow_general >= TOO_SLOW_SURELY && best > FAR_TOO_LONG_NS } else {
+    let too_slow = if first { p.missed_lately() >= TOO_SLOW_AT_FIRST || (p.slow + p.slow_general >= TOO_SLOW_SURELY && best > FAR_TOO_LONG_NS) } else {
         p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || p.slow_long >= TOO_SLOW_LONG || (p.slow >= TOO_SLOW_SURELY && best > LONG_NS)
     }
     if p.fine > 1 && too_slow {
@@ -122,6 +143,7 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         p.early = first
         p.rest = if first { SOON } else { p.patience }
         p.begin_again()
+        p.settling = SETTLING
         return true
     }
     if p.count >= 60 {
@@ -144,6 +166,7 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         p.tried = 1
         p.early = false
         p.begin_again()
+        p.settling = SETTLING
         return true
     }
     false

@@ -33,6 +33,7 @@ static dispatch_queue_t presenter;   // waits for the display, so that the conso
 static _Atomic uint32_t presenting;
 static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
 static _Atomic int sharpness = 1, drawn;       // what the menu says, and what the card does instead if that is too much
+static _Atomic bool page_wanted;    // somebody wants to see the page about what the game didn't get
 static _Atomic bool up;              // the window is there and has a size
 static _Atomic bool away, resting;   // nobody can see the window, and the console waits for that reason
 static id<NSObject> activity;        // held by the console's thread while a game runs, so that it gets the fast cores
@@ -128,6 +129,7 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
 }
 - (void)drawByCard:(id)sender { atomic_store(&by_card, !atomic_load(&by_card)); }
 - (void)sharpen:(NSMenuItem *)sender { atomic_store(&drawn, 0); atomic_store(&sharpness, (int)sender.tag); }
+- (void)askPage:(id)sender { atomic_store(&page_wanted, true); }
 - (void)mute:(id)sender { atomic_store(&muted, !atomic_load(&muted)); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
   if (item.action == @selector(drawByCard:)) { item.state = atomic_load(&by_card) ? NSControlStateValueOn : NSControlStateValueOff; return !atomic_load(&no_card); }
@@ -193,6 +195,7 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
     NSMenu *sharp = [[NSMenu alloc] initWithTitle:@"Sharpness"];
     for (int n = 1; n <= 3; n++) { NSMenuItem *i = [sharp addItemWithTitle:names[n - 1] action:@selector(sharpen:) keyEquivalent:@""]; i.tag = n; i.target = host; }
     [menu addItemWithTitle:@"Sharpness" action:nil keyEquivalent:@""].submenu = sharp;
+    [menu addItemWithTitle:@"What's Missing" action:@selector(askPage:) keyEquivalent:@""].target = host;
     [menu addItemWithTitle:@"Mute" action:@selector(mute:) keyEquivalent:@"M"].target = host;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit bcsx2" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -235,6 +238,14 @@ int32_t bcsx2_app_sharpness(void) { return atomic_load(&sharpness); }
 void bcsx2_app_set_sharpness(int32_t chosen, int32_t now) { if (chosen) atomic_store(&sharpness, chosen); atomic_store(&drawn, now); }
 // Begins without sound. The menu can turn it on.
 void bcsx2_app_mute(void) { atomic_store(&muted, true); }
+// Whether the menu asked for the page since the last call. The console writes it, and `open_page` shows it.
+int32_t bcsx2_app_page_wanted(void) { return atomic_exchange(&page_wanted, false); }
+void bcsx2_app_open_page(const char *path) {
+  @autoreleasepool {
+    NSURL *page = [NSURL fileURLWithPath:[NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)]];
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSWorkspace.sharedWorkspace openURL:page]; });
+  }
+}
 // The console has ended by itself.
 void bcsx2_app_end(void) { dispatch_async(dispatch_get_main_queue(), ^{ stop(); }); }
 

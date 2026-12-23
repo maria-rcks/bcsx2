@@ -46,8 +46,11 @@ pub struct Machine {
     pub unsteady: bool = false
     pub stopped: bool = false
     pub exit_code: u32 = 0
-    /// What the program used that isn't there yet, and how often. Only names, never its data.
-    pub missing: Map<str, u64>
+    /// What the program used that isn't there yet. Only names, never its data: see wants.blood.
+    pub missing: Map<str, Missed>
+    pub progress: Progress = Progress {}
+    /// Why it stopped, when it didn't end by itself.
+    pub fault: str = ""
     /// Write down every kernel call, message and interrupt.
     pub trace: bool = false
     pub traced: std.bytes.Bytes
@@ -62,11 +65,6 @@ pub fn Machine.new(mem: Mem) -> Machine needs { std.Unsafe } {
         gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif.new(), ipu: Ipu.new(), iop: Iop.new(),
         missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
     }
-}
-
-pub fn Machine.miss(mut m: Machine, what: str) {
-    let n = m.missing.get(what) ?? 0
-    m.missing.insert(what.clone(), n + 1)
 }
 
 pub fn Machine.note(mut m: Machine, what: str) {
@@ -97,6 +95,7 @@ fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
         .VblankOn => {
             m.frames += 1
             m.gs.field(m.frames)
+            m.note_progress()
             // Programs can wait for this with the graphics chip's own interrupt.
             m.gs_news()
             m.kernel_vblank()

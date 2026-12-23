@@ -113,6 +113,8 @@ pub fn Mem.open(mut why: str) -> Option<Mem> needs { std.Unsafe, Host, HostLinux
     for place in [0x1c000000u64, 0xbc000000u64] {
         if Host.map(base + place, IOP_RAM_SIZE, 3, 0x11, fd, iop_at.to_i64()) != base + place { return .None }
     }
+    // The kernel's own corner, which it reaches with a negative distance from zero.
+    if Host.map(base + 0xffff8000, 0x8000, 3, 0x11, fd, 0x78000) != base + 0xffff8000 { return .None }
     let rest = Host.map(0, 0x450000, 3, 1, fd, vu_at.to_i64())
     if rest == std.u64.MAX { return .None }
     why = ""
@@ -136,6 +138,7 @@ pub fn Mem.open(mut why: str) -> Option<Mem> needs { std.Unsafe, Host, HostLinux
     if (address >> 28) == 3 { return m.ram + (address & 0x1ffffff).to_u64() }
     if (address >> 28) == 7 { return m.pad + (address & 0x3fff).to_u64() }
     if (physical >> 21) == 0xe0 { return m.iop + (physical & 0x1fffff).to_u64() }
+    if address >= 0xffff8000 { return m.ram + 0x78000 + (address & 0x7fff).to_u64() }
     0
 }
 
@@ -151,6 +154,11 @@ pub fn Mem.word(m: Mem, address: u32) -> u32 needs { std.Unsafe } {
 pub fn Mem.set_word(m: Mem, address: u32, x: u32) needs { std.Unsafe } {
     let at = m.at(address & 0xfffffffc)
     if at != 0 { poke32(at, x) }
+}
+/// The same for one byte.
+pub fn Mem.set_byte(m: Mem, address: u32, x: u8) needs { std.Unsafe } {
+    let at = m.at(address)
+    if at != 0 { poke8(at, x) }
 }
 pub fn Mem.byte(m: Mem, address: u32) -> u8 needs { std.Unsafe } {
     let at = m.at(address)

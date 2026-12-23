@@ -350,6 +350,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 // Only the console's own plane goes on.
                 mark_blocks(memory, (0, 16384), ONE_ONLY)
                 builds_common(memory, card.scale)
+                card.may_wait = WAIT_AT_FIRST
                 c.again = true
             } else if peek32(at) == SHOW {
                 c.end_pass(mut card, memory)
@@ -389,6 +390,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 card.timed_number = card.shown_number
                 card.timed_ns = card.count.ns
                 card.shown_number = number
+                if card.may_wait < WAIT_AT_FIRST { card.may_wait += WAIT_MORE }
                 card.pictured = card.count.commits
             } else if peek32(at) == SPREAD {
                 // Nothing on its way uses these pages, or the processor would have waited.
@@ -839,7 +841,7 @@ fn Collected.draw_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std
         poke32(memory + at + i, x)
         i += 4
     }
-    for k in 0..c.runs.len() { if c.runs[k].kind != 1 { c.runs[k].pipeline = pipeline_now(memory, c.runs[k].key, c.runs[k].kind) } }
+    for k in 0..c.runs.len() { if c.runs[k].kind != 1 { c.runs[k].pipeline = pipeline_now(memory, c.runs[k].key, c.runs[k].kind, mut card.may_wait) } }
     let clear: Option<(u32, u32)> = .None
     if c.fresh && c.start.there {
         clear = .Some((if c.draw.fb.bits == 16 { c.start.color & 0x80f8f8f8 } else { c.start.color }, c.start.z))

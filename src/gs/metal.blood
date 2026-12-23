@@ -154,6 +154,8 @@ pub struct Gpu {
     until: f64 = 0.0
     /// How many command buffers there were with the last picture.
     pictured: u64 = 0
+    /// Nanoseconds that its worker may still wait for pipelines (`pipeline_now`).
+    may_wait: u64 = 100000000
     /// The console's memory, while the card practices in another.
     real: Obj = NOTHING
     /// The number of the last shown picture, and until which one the time was told, in nanoseconds.

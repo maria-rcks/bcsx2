@@ -32,7 +32,7 @@ typedef struct { unsigned long state; id __unsafe_unretained *itemsPtr; unsigned
 @interface NSArray<T> : NSObject <NSFastEnumeration> + (instancetype)array; + (instancetype)arrayWithObjects:(const id [])objects count:(NSUInteger)n; @property (readonly) T firstObject; @end
 @interface NSMutableArray<T> : NSArray<T> - (void)addObject:(T)x; @end
 @interface NSError : NSObject @end
-@interface NSURL : NSObject @property (readonly) NSString *path; @end
+@interface NSURL : NSObject + (NSURL *)fileURLWithPath:(NSString *)path; @property (readonly) NSString *path; @end
 @interface NSBundle : NSObject @property (class, readonly) NSBundle *mainBundle; - (NSString *)pathForResource:(NSString *)name ofType:(NSString *)type; @end
 @interface NSFileManager : NSObject @property (class, readonly) NSFileManager *defaultManager; - (NSString *)stringWithFileSystemRepresentation:(const char *)s length:(NSUInteger)n; @end
 typedef enum : uint64_t { NSActivityUserInitiated = 0x00FFFFFF, NSActivityLatencyCritical = 0xFF00000000 } NSActivityOptions;
@@ -98,6 +98,7 @@ typedef enum : NSUInteger { NSTerminateCancel = 0 } NSApplicationTerminateReply;
 @interface NSApplication : NSResponder + (NSApplication *)sharedApplication; @property (getter=isHidden, readonly) BOOL hidden; @property NSMenu *mainMenu; @property (weak) id<NSApplicationDelegate> delegate;
 - (void)stop:(id)s; - (void)run; - (void)terminate:(id)s; - (void)postEvent:(NSEvent *)e atStart:(BOOL)b; - (void)activateIgnoringOtherApps:(BOOL)b; - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)p; @end
 extern NSApplication *NSApp;
+@interface NSWorkspace : NSObject @property (class, readonly) NSWorkspace *sharedWorkspace; - (BOOL)openURL:(NSURL *)url; @end
 @interface UTType : NSObject + (UTType *)typeWithFilenameExtension:(NSString *)x; @end
 @interface NSOpenPanel : NSObject + (NSOpenPanel *)openPanel; @property NSArray<UTType *> *allowedContentTypes; @property (readonly) NSURL *URL; - (NSModalResponse)runModal; @end
 

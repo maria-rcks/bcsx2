@@ -78,6 +78,7 @@ pub fn Cpu.branch(mut c: Cpu, op: u32, pc: u32, yes: bool, likely: bool) {
 fn Machine.trap_if(mut m: Machine, yes: bool) {
     if !yes { return }
     m.miss("ee.trap taken")
+    m.fault = "the program itself found a mistake"
     m.stopped = true
     m.look()
 }
@@ -86,6 +87,7 @@ fn Machine.unknown(mut m: Machine, op: u32, pc: u32) {
     let _ = op
     m.miss("ee.instruction ${hex(op & 0xfc00003f)}")
     if pc < 0x1000 && op == 0 {
+        m.fault = "the program went to an address where there is none"
         m.stopped = true
     }
 }
@@ -144,6 +146,7 @@ fn Machine.memory(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
         // The console raises an address error, and its kernel stops the program. Translated code
         // doesn't notice and goes on.
         m.miss("ee.address error")
+        m.fault = "the program used an address that can't be"
         m.stopped = true
         m.look()
         return
@@ -231,6 +234,7 @@ fn Machine.special(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } 
         0x0c => m.syscall()
         0x0d => {
             m.miss("ee.break")
+            m.fault = "the program itself found a mistake"
             m.stopped = true
             m.look()
         }

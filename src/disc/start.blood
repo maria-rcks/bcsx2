@@ -13,7 +13,9 @@ pub fn Machine.start_other(mut m: Machine, path: u32, count: u32, args: u32) nee
     let entry: Option<u32> = if found is .Some(f) { m.load_elf(f.0) } else { .None }
     let .Some(entry) = entry else {
         // On a console the browser would come now.
-        m.miss("ee.start.${name}")
+        // Its name is the game's own, so only the device is noted.
+        m.miss("ee.start ${name.split(":")[0]}")
+        m.fault = "it wanted to go on with another program, which couldn't be read"
         m.stopped = true
         return m.look()
     }
