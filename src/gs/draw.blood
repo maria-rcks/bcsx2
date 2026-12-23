@@ -55,7 +55,7 @@ pub const STRAIGHT: u32 = 256
 
 /// Works out `draw` from the registers.
 @overflow(wrap)
-fn GsPort.settle(mut g: GsPort) {
+fn GsPort.settle(mut g: GsPort) needs { std.Unsafe } {
     g.stale = false
     let mode = g.mode()
     let c = ((mode >> 9) & 1).to_u64()
@@ -110,6 +110,7 @@ fn GsPort.settle(mut g: GsPort) {
         if d.tex.indexed { g.fill_pal(d.tex, g.r[0x06 + c]) }
     }
     g.draw = d
+    g.settle_fast()
 }
 
 @overflow(wrap)
@@ -308,8 +309,9 @@ fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.U
         let to = (if long_left { short } else { long }) - 1
         if from < g.draw.left { from = g.draw.left }
         if to > g.draw.right { to = g.draw.right }
-        if from <= to { g.row(s, y, from, to) }
+        if from <= to { if g.fast { g.collect(s, y, from, to) } else { g.row(s, y, from, to) } }
     }
+    if g.fast { g.finish_batch(s) }
     if (g.draw.mode & EDGES) != 0 {
         for e in [(pa, pb, pc), (pb, pc, pa), (pc, pa, pb)] { g.soften(s, e.0, e.1, e.2) }
     }
@@ -377,6 +379,7 @@ fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
     if top < g.draw.top { top = g.draw.top }
     if bottom > g.draw.bottom { bottom = g.draw.bottom }
     if left > right || top > bottom { return }
+    let smooth = g.draw.mode & SMOOTH
     let s = Shape { x0: p.0.to_f32() / 16.0, y0: p.1.to_f32() / 16.0, z: even(b.z.to_i64()), f: even(b.f.to_i64()) }
     s.color(b.rgba)
     if (g.draw.mode & TEXTURED) != 0 {
@@ -393,7 +396,15 @@ fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
         }
         s.q = Slope { at: b.q }
     }
-    for y in top..=bottom { g.row(s, y, left, right) }
+    if !g.fast {
+        for y in top..=bottom { g.row(s, y, left, right) }
+        return
+    }
+    // All of a sprite has one color.
+    g.draw.mode &= ~SMOOTH
+    for y in top..=bottom { g.collect(s, y, left, right) }
+    g.finish_batch(s)
+    g.draw.mode |= smooth
 }
 
 @overflow(wrap)

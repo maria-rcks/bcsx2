@@ -1,0 +1,649 @@
+/// Draws many pixels at once. `row` in pixel.blood says what has to come out, bit for bit.
+///
+/// The pixels of a primitive are collected, up to 256 of them, and then every step runs over all of
+/// them: depth, texture, fog, tests, blending, writing. So each choice, such as the pixel format, is
+/// made once per batch. No two pixels of a primitive are the same, so their order doesn't matter,
+/// except when it reads what it writes. `settle_fast` keeps such primitives out.
+namespace bcsx2
+
+@inline fn vget(at: u64) -> simd<i32, 8> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<i32, 8>>(at).read() }
+@inline fn vput(at: u64, x: simd<i32, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<i32, 8>>(at).write(x) }
+@inline fn uget(at: u64) -> simd<u32, 8> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<u32, 8>>(at).read() }
+@inline fn uput(at: u64, x: simd<u32, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<u32, 8>>(at).write(x) }
+@inline fn fget(at: u64) -> simd<f32, 8> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<f32, 8>>(at).read() }
+@inline fn fput(at: u64, x: simd<f32, 8>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<f32, 8>>(at).write(x) }
+@inline fn vs(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+@inline fn us(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline fn fs(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline fn pick(m: simd<bool, 8>, a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.select(m, a, b) }
+@inline fn low(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { pick(a < b, a, b) }
+@inline fn high(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { pick(a > b, a, b) }
+
+/// The batch lies behind the graphics memory: one list after the other, each with room for 256
+/// numbers and the rest of the last vector.
+const BATCH: u64 = 0x402000
+const MOST: u32 = 256
+const LIST: u64 = 0x440
+const FB_AT: u64 = 0
+const Z_AT: u64 = 0x440
+const RED: u64 = 0x880
+const GREEN: u64 = 0xcc0
+const BLUE: u64 = 0x1100
+const ALPHA: u64 = 0x1540
+const DEPTH: u64 = 0x1980
+const FOG: u64 = 0x1dc0
+const TEX_U: u64 = 0x2200
+const TEX_V: u64 = 0x2640
+const TEX_S: u64 = 0x2a80
+const TEX_T: u64 = 0x2ec0
+const TEX_Q: u64 = 0x3300
+/// All ones where the color, and where the depth, is written.
+const DRAWN: u64 = 0x3740
+const DEEP: u64 = 0x3b80
+const OLD: u64 = 0x3fc0
+const TEXEL: u64 = 0x4400
+const TEXEL_B: u64 = 0x4840
+const TEXEL_C: u64 = 0x4c80
+const TEXEL_D: u64 = 0x50c0
+const MORE: u64 = 0x5500
+const X_LIST: u64 = 0x5940
+const Y_LIST: u64 = 0x5d80
+/// Where each row of the current texture begins. The highest bit takes the other table for x.
+const TEX_ROWS: u64 = 0x61c0
+/// For each of ten kinds of layout, what each x adds to a pixel's place.
+const X_TABLES: u64 = 0x410000
+
+/// 0, 1, 2 and so on.
+@inline fn steps() -> simd<i32, 8> { std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) }
+
+/// Fills the tables. A place is the sum of a part for the row and one for x. In the formats of 8 and
+/// 4 bits, one bit depends on both, so there are two tables, and the row says which.
+@overflow(wrap)
+fn GsPort.fill_tables(g: GsPort) needs { std.Unsafe } {
+    let kinds: [u32; 10] = [CT32, CT16, CT16S, Z32, Z16, Z16S, T8, T8, T4, T4]
+    for t in 0u64..10u64 {
+        let l = layout(kinds[t])
+        let turn = l.flip_x() ^ if t == 7 { 32 } else if t == 9 { 64 } else { 0 }
+        for x in 0u32..2048u32 {
+            let page = (x >> l.wide) << (l.units - 9)
+            let inside = X_AT[(l.table + (x & ((1u32 << l.wide) - 1))).to_u64()] ^ turn
+            poke32(g.vram + X_TABLES + t * 8192 + x.to_u64() * 4, page + inside)
+        }
+    }
+}
+/// The part of the flipped blocks that belongs to x. The rest belongs to y.
+@inline fn Layout.flip_x(l: Layout) -> u32 { if l.flip == 0 { 0 } else if l.table == 256 { 0x800 } else { 0x400 } }
+@inline fn Layout.kind(l: Layout) -> u64 {
+    match l.table { 0 => if l.flip == 0 { 0 } else { 3 }, 128 => if l.flip == 0 { 1 } else { 4 }, 256 => if l.flip == 0 { 2 } else { 5 }, 384 => 6, _ => 8 }
+}
+/// What row `y` adds, with the highest bit set when it needs the second table.
+@inline @overflow(wrap) fn Layout.line(l: Layout, base: u32, bw: u32, y: u32) -> u32 {
+    let r = l.row(base, bw, y)
+    let both: u32 = if l.table == 384 { 32 } else if l.table == 512 { 64 } else { 0 }
+    let inside = (r.inside ^ l.flip_x()) & ~both
+    ((r.start + inside) & ((1u32 << l.units) - 1)) | (if (r.inside & both) != 0 { 0x80000000u32 } else { 0u32 })
+}
+
+/// The pages, of 2048 words, that rows 0 to `last` of a buffer reach. `.1` is behind the last.
+@inline @overflow(wrap) fn Layout.pages(l: Layout, base: u32, bw: u32, last: u32) -> (u32, u32) {
+    let across = if l.wide == 7 { (bw + 1) >> 1 } else { bw }
+    (base >> 5, ((base + 31) >> 5) + ((last >> l.high) + 1) * (if across == 0 { 1 } else { across }))
+}
+@inline fn apart(a: (u32, u32), b: (u32, u32)) -> bool { a.1 <= b.0 || b.1 <= a.0 }
+
+/// Whether batches give the same as one pixel after the other: nothing is read that the same
+/// primitive writes.
+@overflow(wrap)
+fn GsPort.settle_fast(mut g: GsPort) needs { std.Unsafe } {
+    let d = g.draw
+    g.fast = false
+    if g.simple || d.bw == 0 || d.right >= d.bw.to_i32() * 64 { return }
+    let f = d.fb.pages(d.fb_base, d.bw, d.bottom.to_u32())
+    if f.1 > 512 { return }
+    if d.z_write || d.z_test != 1 {
+        let z = d.zb.pages(d.z_base, d.bw, d.bottom.to_u32())
+        if z.1 > 512 || !apart(f, z) { return }
+        if (d.mode & TEXTURED) != 0 && d.z_write && !g.texture_apart(z) { return }
+    }
+    if (d.mode & TEXTURED) != 0 {
+        if !g.texture_apart(f) { return }
+        g.how_sampled = d.tex.way()
+        if g.how_sampled < 2 { g.settle_rows() }
+    }
+    g.fast = true
+}
+/// Whether no part of the texture is in pages `p`.
+@overflow(wrap)
+fn GsPort.texture_apart(g: GsPort, p: (u32, u32)) -> bool {
+    let t = g.draw.tex
+    let last = if t.levels == 0 || t.far < 2 { 0u64 } else { t.levels.to_u64() }
+    for i in 0u64..last + 1 {
+        if i > 6 { return true }
+        let rows = if t.wrap_v >= 2 { 1023u32 } else { (1u32 << t.th) - 1 }
+        // A texture wider than its buffer goes on in the next pages.
+        let columns = if t.wrap_u >= 2 { 1024u32 } else { 1u32 << t.tw }
+        let q = t.l.pages(t.base[i], t.bw[i], rows)
+        q.1 += columns >> t.l.wide
+        if q.1 > 512 || !apart(p, q) { return false }
+    }
+    true
+}
+
+/// 0 when every pixel takes the nearest texel of the largest size, 1 when all take four, else 2.
+fn Texture.way(t: Texture) -> u32 {
+    let near: u32 = if t.near { 1 } else { 0 }
+    if t.fixed && t.lod_add <= 0 { return near }
+    if t.far >= 2 { return 2 }
+    if t.fixed || t.far == near { return t.far }
+    2
+}
+
+/// Lists where the texture's rows begin, if it isn't the same as before.
+@overflow(wrap)
+fn GsPort.settle_rows(mut g: GsPort) needs { std.Unsafe } {
+    let t = g.draw.tex
+    let rows = if t.wrap_v >= 2 { 1024u32 } else { 1u32 << t.th }
+    let key = t.base[0] | (t.bw[0] << 14) | (t.l.psm << 20)
+    if g.rows_of == key && g.rows >= rows { return }
+    g.rows_of = key
+    g.rows = rows
+    let to = g.vram + BATCH + TEX_ROWS
+    for y in 0u32..rows { poke32(to + y.to_u64() * 4, t.l.line(t.base[0], t.bw[0], y)) }
+}
+
+/// How a value goes from pixel to pixel: its whole and its broken part, with `bits` behind the point.
+@inline @overflow(wrap) fn spread_out(p: Plane, x: i32, y: i32, bits: i64) -> simd<i32, 8> {
+    let at = p.of(x, y)
+    let mask = (1i64 << bits) - 1
+    let broken = vs((at & mask).to_i32()) + vs((p.dx & mask).to_i32()) * steps()
+    vs((at >> bits).to_i32()) + vs((p.dx >> bits).to_i32()) * steps() + (broken >> vs(bits.to_i32()))
+}
+/// The same for values up to 255, where the upper 8 of 32 bits are enough.
+@inline @overflow(wrap) fn spread_small(p: Plane, x: i32, y: i32) -> simd<u32, 8> {
+    (us(p.of(x, y).to_u32()) + us(p.dx.to_u32()) * std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])) >> us(24)
+}
+
+/// Adds pixels `from` to `to` of row `y` to the batch.
+@overflow(wrap)
+fn GsPort.collect(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.Unsafe } {
+    let skip = g.draw.skip
+    if skip >= 2 && ((y & 1) == 1) == (skip == 3) { return }
+    let mode = g.draw.mode
+    let tables = g.vram + X_TABLES
+    let fb_x = tables + g.draw.fb.kind() * 8192
+    let z_x = tables + g.draw.zb.kind() * 8192
+    let fb_row = vs(g.draw.fb.line(g.draw.fb_base, g.draw.bw, y.to_u32()).to_i32())
+    let z_row = vs(g.draw.zb.line(g.draw.z_base, g.draw.bw, y.to_u32()).to_i32())
+    let deep = g.draw.z_test != 1 || g.draw.z_write
+    let smooth = (mode & SMOOTH) != 0
+    let textured = (mode & TEXTURED) != 0
+    let fogged = (mode & FOGGED) != 0
+    let dither = g.draw.dither
+    let down = y.to_f32() - s.y0
+    g.count.pixels += (to - from + 1).to_u64()
+    let x = from
+    while x <= to {
+        if g.held == MOST { g.finish_batch(s) }
+        let n = to - x + 1
+        if n > 8 { n = 8 }
+        // The lists have room for a whole vector behind the last pixel.
+        if n > (MOST - g.held).to_i32() { n = (MOST - g.held).to_i32() }
+        let at = g.vram + BATCH + g.held.to_u64() * 4
+        let xs = (x.to_u32() & 2047).to_u64() * 4
+        vput(at + FB_AT, fb_row + vget(fb_x + xs))
+        if deep {
+            vput(at + Z_AT, z_row + vget(z_x + xs))
+            vput(at + DEPTH, spread_out(s.z, x, y, 24))
+        }
+        if smooth {
+            uput(at + RED, spread_small(s.r, x, y))
+            uput(at + GREEN, spread_small(s.g, x, y))
+            uput(at + BLUE, spread_small(s.b, x, y))
+            uput(at + ALPHA, spread_small(s.a, x, y))
+        }
+        if fogged { uput(at + FOG, spread_small(s.f, x, y)) }
+        if textured {
+            if (mode & STRAIGHT) != 0 {
+                vput(at + TEX_U, spread_out(s.u, x, y, 12))
+                vput(at + TEX_V, spread_out(s.v, x, y, 12))
+            } else {
+                let across = fs(x.to_f32()) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) - fs(s.x0)
+                fput(at + TEX_S, fs(s.s.at + s.s.dy * down) + fs(s.s.dx) * across)
+                fput(at + TEX_T, fs(s.t.at + s.t.dy * down) + fs(s.t.dx) * across)
+            }
+            let across = fs(x.to_f32()) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) - fs(s.x0)
+            fput(at + TEX_Q, fs(s.q.at + s.q.dy * down) + fs(s.q.dx) * across)
+        }
+        if dither {
+            for i in 0i32..8i32 { poke32(at + MORE + i.to_u64() * 4, g.draw.dither_by[(((y & 3) * 4) + ((x + i) & 3)).to_u64()].to_u32()) }
+        }
+        g.held += n.to_u32()
+        x += n
+    }
+}
+
+/// Draws what was collected. `s` is the primitive that it belongs to.
+@overflow(wrap)
+fn GsPort.finish_batch(mut g: GsPort, s: Shape) needs { std.Unsafe } {
+    let n = g.held.to_u64()
+    g.held = 0
+    if n == 0 { return }
+    let at = g.vram + BATCH
+    let end = at + ((n + 7) & 0x1f8) * 4
+    let mode = g.draw.mode
+    if g.draw.z_test == 1 { fill(at + DRAWN, end - at, 0xffffffff) } else if !g.test_depth(at, end) { return }
+    if (mode & SMOOTH) == 0 {
+        fill(at + RED, end - at, ((s.r.at >> 24) & 255).to_u32())
+        fill(at + GREEN, end - at, ((s.g.at >> 24) & 255).to_u32())
+        fill(at + BLUE, end - at, ((s.b.at >> 24) & 255).to_u32())
+        fill(at + ALPHA, end - at, ((s.a.at >> 24) & 255).to_u32())
+    }
+    if (mode & TEXTURED) != 0 {
+        if (mode & STRAIGHT) == 0 { g.divide(at, end) }
+        match g.how_sampled {
+            0 => g.nearest(at, end)
+            1 => g.four(at, end)
+            _ => {
+                for p in (0u64..n) {
+                    let i = at + p * 4
+                    let q = float_of(peek32(i + TEX_Q))
+                    poke32(i + TEXEL, g.sample(g.draw.tex, peek32(i + TEX_U).to_i32(), peek32(i + TEX_V).to_i32(), g.draw.tex.lod(q)))
+                }
+            }
+        }
+        g.draw.tex.mix_all(at, end)
+    }
+    if (mode & FOGGED) != 0 {
+        for i in 0u64..3u64 {
+            let c = at + RED + i * LIST
+            let far = vs(g.draw.fog[i].to_i32())
+            let p: u64 = 0
+            while p < end - at {
+                let f = vget(at + FOG + p)
+                vput(c + p, ((f * vget(c + p)) >> vs(8)) + (((vs(255) - f) * far) >> vs(8)))
+                p += 32
+            }
+        }
+    }
+    // From here on the depth has its own mask, because a failed alpha test may write only one.
+    let split = g.draw.alpha_test != 1
+    if split { g.draw.test_alpha(at, end) }
+    g.draw.load(g.vram, at, n)
+    if g.draw.there != 0 && g.draw.fb.bits != 24 {
+        let want = vs(g.draw.there.to_i32() - 1)
+        let p = at
+        while p < end {
+            let stays = pick((vget(p + OLD) >> vs(31)) + vs(1) == vs(1) - want, vs(0 - 1), vs(0))
+            vput(p + DRAWN, vget(p + DRAWN) & stays)
+            if split { vput(p + DEEP, vget(p + DEEP) & stays) }
+            p += 32
+        }
+    }
+    g.draw.blend_all(at, end)
+    g.draw.store(g.vram, at, n)
+    if g.draw.z_write { g.draw.store_depth(g.vram, at, n, if split { DEEP } else { DRAWN }) }
+}
+
+@inline fn fill(at: u64, size: u64, x: u32) needs { std.Unsafe } {
+    let v = us(x)
+    let p: u64 = 0
+    while p < size {
+        uput(at + p, v)
+        p += 32
+    }
+}
+
+/// Sets DRAWN where the depth test passes. False when it fails everywhere.
+@overflow(wrap)
+fn GsPort.test_depth(g: GsPort, at: u64, end: u64) -> bool needs { std.Unsafe } {
+    let l = g.draw.zb
+    let test_ = g.draw.z_test
+    if test_ == 0 { return false }
+    let vram = g.vram
+    let most = us(g.draw.z_max)
+    let any = false
+    let p = at
+    while p < end {
+        let old = if l.bits == 16 { gather16(vram, p + Z_AT) } else { gather32(vram, p + Z_AT) }
+        if l.bits == 24 { old = old & us(0xffffff) }
+        let z = uget(p + DEPTH)
+        z = std.simd.u32x8.select(z > most, most, z)
+        let m = if test_ == 2 { z >= old } else { z > old }
+        vput(p + DRAWN, pick(m, vs(0 - 1), vs(0)))
+        if m.bitmask() != 0 { any = true }
+        p += 32
+    }
+    any
+}
+@inline @overflow(wrap) fn gather32(vram: u64, list: u64) -> simd<u32, 8> needs { std.Unsafe } {
+    std.simd.u32x8.from_array([word(vram, list), word(vram, list + 4), word(vram, list + 8), word(vram, list + 12),
+        word(vram, list + 16), word(vram, list + 20), word(vram, list + 24), word(vram, list + 28)])
+}
+@inline fn word(vram: u64, i: u64) -> u32 needs { std.Unsafe } { peek32(vram + (peek32(i) & 0xfffff).to_u64() * 4) }
+@inline @overflow(wrap) fn gather16(vram: u64, list: u64) -> simd<u32, 8> needs { std.Unsafe } {
+    std.simd.u32x8.from_array([half(vram, list), half(vram, list + 4), half(vram, list + 8), half(vram, list + 12),
+        half(vram, list + 16), half(vram, list + 20), half(vram, list + 24), half(vram, list + 28)])
+}
+@inline fn half(vram: u64, i: u64) -> u32 needs { std.Unsafe } { peek16(vram + (peek32(i) & 0x1fffff).to_u64() * 2).to_u32() }
+
+/// S and T become U and V.
+@overflow(wrap)
+fn GsPort.divide(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
+    let wide = fs((65536u32 << g.draw.tex.tw).to_f32())
+    let tall = fs((65536u32 << g.draw.tex.th).to_f32())
+    let p = at
+    while p < end {
+        let q = fget(p + TEX_Q)
+        vput(p + TEX_U, std.simd.f32x8.to_i32(fget(p + TEX_S) / q * wide) + vs(16))
+        vput(p + TEX_V, std.simd.f32x8.to_i32(fget(p + TEX_T) / q * tall) + vs(16))
+        p += 32
+    }
+}
+
+/// `wrapped` for eight texels.
+@inline @overflow(wrap) fn wrapped_all(at: simd<i32, 8>, size: u32, how: u32, lo: i32, hi: i32) -> simd<i32, 8> {
+    let last = vs((1i32 << size.to_i32()) - 1)
+    match how {
+        0 => at & last
+        1 => low(high(at, vs(0)), last)
+        // The upper end counts where the two ends are the wrong way round.
+        2 => pick(at < vs(lo), vs(lo), pick(at > vs(hi), vs(hi), at))
+        _ => (at & vs(lo)) | vs(hi)
+    }
+}
+
+/// The texel at `x` in the row that begins at `row`, for each kind of format.
+@inline @overflow(wrap) fn texel_at(vram: u64, x_table: u64, kind: u32, row: u32, x: u32, pal: [u32; 256]) -> u32 needs { std.Unsafe } {
+    let i = (row & 0x7fffffff) + peek32(x_table + (row >> 31).to_u64() * 8192 + x.to_u64() * 4)
+    match kind {
+        0 => peek32(vram + (i & 0xfffff).to_u64() * 4)
+        1 => peek16(vram + (i & 0x1fffff).to_u64() * 2).to_u32()
+        2 => pal[peek8(vram + (i & 0x3fffff).to_u64()).to_u64()]
+        3 => pal[((peek8(vram + ((i >> 1) & 0x3fffff).to_u64()) >> ((i & 1) * 4).to_u8()) & 15).to_u64()]
+        4 => pal[(peek32(vram + (i & 0xfffff).to_u64() * 4) >> 24).to_u64()]
+        5 => pal[((peek32(vram + (i & 0xfffff).to_u64() * 4) >> 24) & 15).to_u64()]
+        _ => pal[(peek32(vram + (i & 0xfffff).to_u64() * 4) >> 28).to_u64()]
+    }
+}
+fn Layout.reader(l: Layout) -> u32 {
+    match l.psm { 0x13 => 2, 0x14 => 3, 0x1b => 4, 0x24 => 5, 0x2c => 6, _ => if l.bits == 16 { 1 } else { 0 } }
+}
+
+/// Formats without a whole alpha get it from TEXA.
+@overflow(wrap)
+fn Texture.widen(t: Texture, at: u64, end: u64) needs { std.Unsafe } {
+    if t.indexed || t.l.bits == 32 { return }
+    let a0 = us(t.ta0 << 24)
+    let a1 = us(t.ta1 << 24)
+    let p = at
+    while p < end {
+        let x = uget(p)
+        let one = std.simd.boolx8.splat(false)
+        if t.l.bits == 16 {
+            one = (x & us(0x8000)) != us(0)
+            x = ((x & us(0x1f)) << us(3)) | ((x & us(0x3e0)) << us(6)) | ((x & us(0x7c00)) << us(9))
+        } else { x = x & us(0xffffff) }
+        let a = if t.aem { std.simd.u32x8.select(x == us(0), us(0), a0) } else { a0 }
+        uput(p, x | std.simd.u32x8.select(one, a1, a))
+        p += 32
+    }
+}
+
+/// The nearest texel for every pixel.
+@overflow(wrap)
+fn GsPort.nearest(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
+    let t = g.draw.tex
+    let p = at
+    while p < end {
+        vput(p + X_LIST, wrapped_all(vget(p + TEX_U) >> vs(16), t.tw, t.wrap_u, t.min_u, t.max_u))
+        vput(p + Y_LIST, wrapped_all(vget(p + TEX_V) >> vs(16), t.th, t.wrap_v, t.min_v, t.max_v))
+        p += 32
+    }
+    let kind = t.l.reader()
+    match kind {
+        0 => g.fetch(at, end, 0, X_LIST, Y_LIST, TEXEL)
+        1 => g.fetch(at, end, 1, X_LIST, Y_LIST, TEXEL)
+        2 => g.fetch(at, end, 2, X_LIST, Y_LIST, TEXEL)
+        3 => g.fetch(at, end, 3, X_LIST, Y_LIST, TEXEL)
+        _ => g.fetch(at, end, kind, X_LIST, Y_LIST, TEXEL)
+    }
+    t.widen(at + TEXEL, end + TEXEL)
+}
+@inline @overflow(wrap)
+fn GsPort.fetch(g: GsPort, at: u64, end: u64, kind: u32, xs: u64, ys: u64, to: u64) needs { std.Unsafe } {
+    let vram = g.vram
+    let table = vram + X_TABLES + g.draw.tex.l.kind() * 8192
+    let rows = vram + BATCH + TEX_ROWS
+    let p = at
+    while p < end {
+        let row = peek32(rows + (peek32(p + ys) & 1023).to_u64() * 4)
+        poke32(p + to, texel_at(vram, table, kind, row, peek32(p + xs) & 1023, g.pal))
+        p += 4
+    }
+}
+
+/// Four texels for every pixel, and their weighed sum.
+@overflow(wrap)
+fn GsPort.four(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
+    let t = g.draw.tex
+    let p = at
+    while p < end {
+        let u = vget(p + TEX_U) - vs(0x8000)
+        let v = vget(p + TEX_V) - vs(0x8000)
+        // Both neighbours share a number: the first in the lower half, the second in the upper.
+        let x0 = wrapped_all(u >> vs(16), t.tw, t.wrap_u, t.min_u, t.max_u)
+        let x1 = wrapped_all((u >> vs(16)) + vs(1), t.tw, t.wrap_u, t.min_u, t.max_u)
+        let y0 = wrapped_all(v >> vs(16), t.th, t.wrap_v, t.min_v, t.max_v)
+        let y1 = wrapped_all((v >> vs(16)) + vs(1), t.th, t.wrap_v, t.min_v, t.max_v)
+        vput(p + X_LIST, (x0 & vs(1023)) | ((x1 & vs(1023)) << vs(16)))
+        vput(p + Y_LIST, (y0 & vs(1023)) | ((y1 & vs(1023)) << vs(16)))
+        p += 32
+    }
+    let kind = t.l.reader()
+    match kind {
+        0 => g.fetch_four(at, end, 0)
+        1 => g.fetch_four(at, end, 1)
+        2 => g.fetch_four(at, end, 2)
+        3 => g.fetch_four(at, end, 3)
+        _ => g.fetch_four(at, end, kind)
+    }
+    for list in [TEXEL, TEXEL_B, TEXEL_C, TEXEL_D] { t.widen(at + list, end + list) }
+    p = at
+    let odd = us(0xff00ff)
+    while p < end {
+        let u = vget(p + TEX_U) - vs(0x8000)
+        let v = vget(p + TEX_V) - vs(0x8000)
+        let fu = (u >> vs(12)) & vs(15)
+        let fv = (v >> vs(12)) & vs(15)
+        vput(p + X_LIST, (vs(16) - fu) * (vs(16) - fv))
+        vput(p + Y_LIST, fu * (vs(16) - fv))
+        vput(p + TEX_S, (vs(16) - fu) * fv)
+        vput(p + TEX_T, fu * fv)
+        let wa = uget(p + X_LIST)
+        let wb = uget(p + Y_LIST)
+        let wc = uget(p + TEX_S)
+        let wd = uget(p + TEX_T)
+        let a = uget(p + TEXEL)
+        let b = uget(p + TEXEL_B)
+        let c = uget(p + TEXEL_C)
+        let d = uget(p + TEXEL_D)
+        // Two channels at a time: a weighed sum stays below 65536.
+        let even_ = (a & odd) * wa + (b & odd) * wb + (c & odd) * wc + (d & odd) * wd
+        let rest = ((a >> us(8)) & odd) * wa + ((b >> us(8)) & odd) * wb + ((c >> us(8)) & odd) * wc + ((d >> us(8)) & odd) * wd
+        uput(p + TEXEL, ((even_ >> us(8)) & odd) | (rest & us(0xff00ff00)))
+        p += 32
+    }
+}
+@inline @overflow(wrap)
+fn GsPort.fetch_four(g: GsPort, at: u64, end: u64, kind: u32) needs { std.Unsafe } {
+    let vram = g.vram
+    let table = vram + X_TABLES + g.draw.tex.l.kind() * 8192
+    let rows = vram + BATCH + TEX_ROWS
+    let p = at
+    while p < end {
+        let x = peek32(p + X_LIST)
+        let y = peek32(p + Y_LIST)
+        let up_ = peek32(rows + (y & 1023).to_u64() * 4)
+        let down = peek32(rows + (y >> 16).to_u64() * 4)
+        poke32(p + TEXEL, texel_at(vram, table, kind, up_, x & 1023, g.pal))
+        poke32(p + TEXEL_B, texel_at(vram, table, kind, up_, x >> 16, g.pal))
+        poke32(p + TEXEL_C, texel_at(vram, table, kind, down, x & 1023, g.pal))
+        poke32(p + TEXEL_D, texel_at(vram, table, kind, down, x >> 16, g.pal))
+        p += 4
+    }
+}
+
+/// `mix` for the whole batch.
+@overflow(wrap)
+fn Texture.mix_all(t: Texture, at: u64, end: u64) needs { std.Unsafe } {
+    let p = at
+    let top = vs(255)
+    let how = t.how
+    while p < end {
+        let x = vget(p + TEXEL)
+        let af = vget(p + ALPHA)
+        let ta = (x >> vs(24)) & top
+        let r = x & top
+        let g_ = (x >> vs(8)) & top
+        let b = (x >> vs(16)) & top
+        if how != 1 {
+            r = (r * vget(p + RED)) >> vs(7)
+            g_ = (g_ * vget(p + GREEN)) >> vs(7)
+            b = (b * vget(p + BLUE)) >> vs(7)
+            if how >= 2 {
+                r = r + af
+                g_ = g_ + af
+                b = b + af
+            }
+            r = low(r, top)
+            g_ = low(g_, top)
+            b = low(b, top)
+        }
+        vput(p + RED, r)
+        vput(p + GREEN, g_)
+        vput(p + BLUE, b)
+        if t.alpha { vput(p + ALPHA, match how { 0 => low((ta * af) >> vs(7), top), 2 => low(ta + af, top), _ => ta }) }
+        p += 32
+    }
+}
+
+/// Splits DRAWN by the alpha test into what is written of the color and of the depth.
+@overflow(wrap)
+fn Draw.test_alpha(d: Draw, at: u64, end: u64) needs { std.Unsafe } {
+    let want = vs(d.alpha_ref.to_i32())
+    let p = at
+    while p < end {
+        let a = vget(p + ALPHA)
+        let all = vs(0 - 1)
+        let none = vs(0)
+        let pass = match d.alpha_test {
+            0 => none, 1 => all, 2 => pick(a < want, all, none), 3 => pick(a <= want, all, none)
+            4 => pick(a == want, all, none), 5 => pick(a >= want, all, none), 6 => pick(a > want, all, none), _ => pick(a != want, all, none)
+        }
+        let drawn = vget(p + DRAWN)
+        // 1 still writes the color, 2 the depth, 3 the color without its alpha.
+        vput(p + DEEP, if d.alpha_fail == 2 { drawn } else { drawn & pass })
+        if d.alpha_fail == 0 || d.alpha_fail == 2 { vput(p + DRAWN, drawn & pass) }
+        if d.alpha_fail == 3 && d.fb.bits == 32 { vput(p + TEXEL, ~pass & vs(0 - 16777216)) }
+        p += 32
+    }
+}
+
+/// The colors that are there now, as 32 bits.
+@overflow(wrap)
+fn Draw.load(d: Draw, vram: u64, at: u64, n: u64) needs { std.Unsafe } {
+    let end = at + n * 4
+    let p = at
+    if d.fb.bits == 16 {
+        while p < end {
+            let x = gather16(vram, p + FB_AT)
+            uput(p + OLD, ((x & us(0x1f)) << us(3)) | ((x & us(0x3e0)) << us(6)) | ((x & us(0x7c00)) << us(9)) | ((x & us(0x8000)) << us(16)))
+            p += 32
+        }
+        return
+    }
+    while p < end {
+        uput(p + OLD, gather32(vram, p + FB_AT))
+        p += 32
+    }
+}
+
+/// Blending, dithering, FBA and the masks: OLD becomes what will be there.
+@overflow(wrap)
+fn Draw.blend_all(d: Draw, at: u64, end: u64) needs { std.Unsafe } {
+    let blend = (d.mode & BLENDED) != 0
+    let top = vs(255)
+    let none = vs(0)
+    let keep = vs(d.keep.to_i32())
+    let by_test = d.alpha_test != 1 && d.alpha_fail == 3 && d.fb.bits == 32
+    let short = d.fb.bits == 24
+    let p = at
+    while p < end {
+        let old = vget(p + OLD)
+        let a = vget(p + ALPHA)
+        let c = match d.c { 0 => a, 1 => if short { vs(128) } else { (old >> vs(24)) & top }, _ => vs(d.fix) }
+        let out = (a << vs(24)) | vs(d.force.to_i32())
+        for i in 0u64..3u64 {
+            let shift = vs(i.to_i32() * 8)
+            let s = vget(p + RED + i * LIST)
+            let n = s
+            if blend {
+                let t = (old >> shift) & top
+                let pa = match d.a { 0 => s, 1 => t, _ => none }
+                let pb = match d.b { 0 => s, 1 => t, _ => none }
+                let pd = match d.d { 0 => s, 1 => t, _ => none }
+                n = (((pa - pb) * c) >> vs(7)) + pd
+                if d.only_high { n = pick(a > vs(127), n, s) }
+            }
+            if d.dither { n = n + vget(p + MORE) }
+            if d.clamp { n = low(high(n, none), top) }
+            out = out | ((n & top) << shift)
+        }
+        let stay = if by_test { keep | vget(p + TEXEL) } else { keep }
+        stay = stay | ~vget(p + DRAWN)
+        vput(p + OLD, (out & ~stay) | (old & stay))
+        p += 32
+    }
+}
+
+/// Writes OLD back.
+@overflow(wrap)
+fn Draw.store(d: Draw, vram: u64, at: u64, n: u64) needs { std.Unsafe } {
+    let end = at + n * 4
+    let p = at
+    if d.fb.bits == 16 {
+        while p < end {
+            let x = peek32(p + OLD)
+            poke16(vram + (peek32(p + FB_AT) & 0x1fffff).to_u64() * 2, (((x >> 3) & 0x1f) | ((x >> 6) & 0x3e0) | ((x >> 9) & 0x7c00) | ((x >> 16) & 0x8000)).to_u16())
+            p += 4
+        }
+    } else if d.fb.bits == 24 {
+        while p < end {
+            let to = vram + (peek32(p + FB_AT) & 0xfffff).to_u64() * 4
+            poke32(to, (peek32(p + OLD) & 0xffffff) | (peek32(to) & 0xff000000))
+            p += 4
+        }
+    } else {
+        while p < end {
+            poke32(vram + (peek32(p + FB_AT) & 0xfffff).to_u64() * 4, peek32(p + OLD))
+            p += 4
+        }
+    }
+}
+@overflow(wrap)
+fn Draw.store_depth(d: Draw, vram: u64, at: u64, n: u64, mask: u64) needs { std.Unsafe } {
+    let end = at + n * 4
+    let p = at
+    while p < end {
+        if peek32(p + mask) != 0 {
+            let z = peek32(p + DEPTH)
+            if z > d.z_max { z = d.z_max }
+            let i = peek32(p + Z_AT)
+            if d.zb.bits == 16 { poke16(vram + (i & 0x1fffff).to_u64() * 2, z.to_u16()) } else {
+                let to = vram + (i & 0xfffff).to_u64() * 4
+                poke32(to, if d.zb.bits == 24 { z | (peek32(to) & 0xff000000) } else { z })
+            }
+        }
+        p += 4
+    }
+}

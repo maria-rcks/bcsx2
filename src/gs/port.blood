@@ -33,6 +33,15 @@ pub struct GsPort {
     /// The palette as the current texture sees it.
     pub pal: [u32; 256] = [0; 256]
 
+    /// Pixels in the batch, whether the next primitive may use it, and never when `simple`.
+    pub held: u32 = 0
+    pub fast: bool = false
+    pub simple: bool = false
+    /// How the texture is read (`Texture.way`), and whose rows are listed, up to which.
+    pub how_sampled: u32 = 2
+    pub rows_of: u32 = 0xffffffff
+    pub rows: u32 = 0
+
     pub move_: Transfer = Transfer {}
     pub count: Count = Count {}
     pub tape: Tape = Tape {}
@@ -46,7 +55,12 @@ const CSR_START: u64 = 0x551b4000
 const CSR_SIGNAL: u64 = 1
 const CSR_FINISH: u64 = 2
 
-pub fn GsPort.new(vram: u64) -> GsPort { GsPort { vram } }
+/// The chip with its memory at `vram`. Behind the 4 MB it needs another 256 KiB for its own use.
+pub fn GsPort.new(vram: u64) -> GsPort needs { std.Unsafe } {
+    let g = GsPort { vram }
+    g.fill_tables()
+    g
+}
 
 /// A new field of the picture begins.
 pub fn GsPort.field(mut g: GsPort, n: u64) {

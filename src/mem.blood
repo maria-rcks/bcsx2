@@ -51,12 +51,12 @@ pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
     } else {
         fd = HostLinux.memfd(c"bcsx2", 0)
     }
-    // In the file: RAM, scratchpad, IOP RAM, VU memory (64 KiB), graphics memory (4 MiB).
+    // In the file: RAM, scratchpad, IOP RAM, VU memory (64 KiB), graphics memory (4 MiB) and what drawing needs beside it.
     let pad_at = RAM_SIZE
     let iop_at = pad_at + PAD_SIZE
     let vu_at = iop_at + IOP_RAM_SIZE
     let vram_at = vu_at + 0x10000
-    let whole = vram_at + 0x410000
+    let whole = vram_at + 0x440000
     if fd < 0 || Host.truncate(fd, whole.to_i64()) != 0 { return .None }
     for place in [0u64, 0x20000000u64, 0x30000000u64, 0x80000000u64, 0xa0000000u64] {
         if Host.map(base + place, RAM_SIZE, 3, 0x11, fd, 0) != base + place { return .None }
@@ -65,7 +65,7 @@ pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
     for place in [0x1c000000u64, 0xbc000000u64] {
         if Host.map(base + place, IOP_RAM_SIZE, 3, 0x11, fd, iop_at.to_i64()) != base + place { return .None }
     }
-    let rest = Host.map(0, 0x420000, 3, 1, fd, vu_at.to_i64())
+    let rest = Host.map(0, 0x450000, 3, 1, fd, vu_at.to_i64())
     if rest == std.u64.MAX { return .None }
     .Some(Mem { base, ram: base, pad: base + 0x70000000, iop: base + 0x1c000000, vu: rest, vram: rest + 0x10000 })
 }
