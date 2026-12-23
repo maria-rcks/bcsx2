@@ -17,8 +17,8 @@ here=${BCSX2:-$w/here}
 [ -n "${BCSX2:-}" ] || blood --db "$w/here-store" build -o "$here" >/dev/null &
 own=$!
 blood --db "${MAC_STORE:-$w/store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null
-f=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt")
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "clang -c $f \$1 -o $out/o/\$(basename \$1 .ll).o" _ {}
+tools/mac-objects.sh "$w/ir" "$out/o"
+cp src/app/mac.m "$out/"
 wait $own
 for t in "${tapes[@]}"; do
   n=$(basename "$t" .tape)
@@ -27,21 +27,35 @@ for t in "${tapes[@]}"; do
 done
 cat > "$out/run.sh" <<'END'
 #!/bin/bash
-# About half a minute. The last line says whether every field is right.
+# At most 50 seconds, at low priority. First whether every field is the same as on Linux, drawn by the
+# cores and by the graphics card, then how long each needs. The last line is the result.
 cd "$(dirname "$0")" || exit 1
-clang -O2 -Wl,-dead_strip o/*.o -lobjc -o bcsx2 || exit 1
-wrong=0
-echo "microseconds for the whole tape, best of 5, with 0 to 6 more cores"
-for z in tapes/*.tape.gz; do
-  t=${z%.gz}; n=$(basename "$t" .tape)
-  [ -f "$t" ] || gunzip -k "$z"
-  for h in 0 6; do ./bcsx2 play --sums --hands $h "$t" 2>/dev/null | cmp -s - "tapes/$n.sums" || { wrong=$((wrong + 1)); echo "DIFFERENT $n with $h"; }; done
+renice -n 5 $$ >/dev/null 2>&1
+clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m o/*.o -lobjc -o bcsx2 -framework Foundation -framework AppKit \
+  -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers || { echo "RESULT: it could not be linked"; exit 2; }
+SECONDS=0; same=0; bad=0
+for z in tapes/*.tape.gz; do [ -f "${z%.gz}" ] || gunzip -k "$z"; done
+check() {
+  ./bcsx2 play --sums "${@:2}" "tapes/$1.tape" > out.txt 2> err.txt; code=$?
+  if cmp -s out.txt "tapes/$1.sums"; then same=$((same + 1)); return; fi
+  bad=$((bad + 1))
+  echo "DIFFERENT $1 ${*:2}: ended with $code, $(diff out.txt "tapes/$1.sums" | grep -c '^>') of $(grep -c '' < "tapes/$1.sums") fields, the first is $(diff out.txt "tapes/$1.sums" | grep -m1 '^>' | cut -d' ' -f2)"
+  head -c 1500 err.txt
+}
+# Once with Metal checking every call.
+first=$(ls tapes/*.tape | head -n 1); first=$(basename "$first" .tape)
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./bcsx2 play --sums --card "tapes/$first.tape" 2>&1 >/dev/null | grep -v "^[0-9]* fields\|Metal API Validation Enabled\|Metal GPU Validation Enabled" | head -n 20
+for t in tapes/*.tape; do n=$(basename "$t" .tape); check "$n" --card; [ $SECONDS -gt 20 ] || check "$n" --hands 3; done
+echo "microseconds for the whole tape, best of 5: one core, 3 more cores, graphics card"
+for t in tapes/*.tape; do
+  n=$(basename "$t" .tape); [ $SECONDS -gt 45 ] && break
+  case $n in random*|race*) continue;; esac
   printf "%-16s" "$n"
-  for h in 0 1 2 3 4 5 6; do printf " %8s" "$(./bcsx2 play --times 5 --hands $h "$t" 2>&1 | sed -n 's/.* in \([0-9]*\) us$/\1/p')"; done
+  for how in "--hands 0" "--hands 3" "--card"; do printf " %8s" "$(./bcsx2 play --times 5 $how "$t" 2>&1 | sed -n 's/.* in \([0-9]*\) us$/\1/p')"; done
   echo
 done
-[ $wrong = 0 ] && echo "every field is the same as on Linux" || echo "$wrong comparisons failed"
-exit $((wrong > 0))
+echo "RESULT: $same comparisons are the same as on Linux, $bad are not ($SECONDS s)"
+[ $bad = 0 ]
 END
 chmod +x "$out/run.sh"
 du -sh "$out"

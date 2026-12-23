@@ -9,21 +9,21 @@ const TABLE_ENTRIES: u64 = 0x10000
 const FAULT_STACK: u64 = 0x10000
 const MAGIC: u64 = 0x32787363626a6974
 
-pub extern service Code {
+pub shareable extern service Code {
     @indirect fn visit(at: u64, mut cpu: Cpu, memory: u64, left: i64, code: u64) -> u64
     /// The same for other state than the main processor's: its address in the host.
     @indirect fn visit_state(at: u64, state: u64, memory: u64, left: i64, code: u64) -> u64
 }
-pub extern service Signals {
+pub shareable extern service Signals {
     fn sigaction(signal: i32, @ptr act: [u64], old: u64) -> i32 = "sigaction"
     fn sigaltstack(@ptr stack: [u64], old: u64) -> i32 = "sigaltstack"
     @c_symbol("bcsx2_fault_x64") fn on_x64() -> std.ffi.CFn<u64>
     @c_symbol("bcsx2_fault_arm64") fn on_arm64() -> std.ffi.CFn<u64>
 }
 @target(os: "linux")
-pub extern service CacheLinux { fn clear(from: u64, to: u64) = "__clear_cache" }
+pub shareable extern service CacheLinux { fn clear(from: u64, to: u64) = "__clear_cache" }
 @target(os: "macos")
-pub extern service CacheMac {
+pub shareable extern service CacheMac {
     fn protect(on: i32) = "pthread_jit_write_protect_np"
     fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
 }
@@ -87,6 +87,7 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     m.jit.faults = (area + FAULT_STACK - 1) & ~(FAULT_STACK - 1)
     m.cpu.table = table
     m.cpu.vu0 = m.vu_address(0)
+    m.cpu.divider = Host.vu_address(mut m.vu.divider, 0, 0)
     poke64(m.jit.faults, MAGIC)
     poke64(m.jit.faults + 8, base)
     poke64(m.jit.faults + 16, 0)
@@ -244,7 +245,7 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     for s in t.sites { m.jit.sites.push(Far { at: at + s.at.to_u64(), pc: s.stub }) }
     // Jumps out of the block need its place.
     let code = std.mem.take(mut t.code)
-    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32), (t.vu_losts.clone(), m.jit.vu_lost, 0x94000000u32)] {
+    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32), (t.vu_losts.clone(), m.jit.vu_lost, 0x94000000u32), (t.vu_divided.clone(), m.jit.vu_divided, 0x94000000u32)] {
         for from in list {
             let here = at + from.to_u64()
             if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(arm, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }
@@ -308,6 +309,7 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
     }
     let answer = Code.visit(m.jit.base, mut m.cpu, m.mem.base, (m.limit - m.cpu.cycles).to_i64(), code)
     m.cpu.cycles = m.limit - m.cpu.left.to_u64()
+    m.vu_q_settle()
     let n = answer >> 8
     match answer & 0xff {
         LINK => {

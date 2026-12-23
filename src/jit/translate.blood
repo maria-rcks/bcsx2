@@ -22,6 +22,8 @@ pub const AT_LEFT: u32 = 1616
 pub const AT_TABLE: u32 = 1624
 const AT_SIDE: u32 = 1808
 const AT_COND0: u32 = 1848
+const AT_PLACES: u32 = 1856
+const AT_DIVIDER: u32 = 1872
 
 /// Which of the console's registers are in which of ours. A copy of it is a point to go back to.
 @derive(Copy) struct Held {
@@ -52,6 +54,8 @@ const AT_COND0: u32 = 1848
     next: u32
     /// Instructions that were finished before.
     done: u32
+    /// When a quotient arrives, or 0.
+    q_due: u32
     reason: u64
     /// A branch whose delay slot this is: `next` depends on this comparison.
     check: Test
@@ -75,6 +79,7 @@ pub struct Translated {
     /// Calls of the routine for the multiplier's lost carry.
     pub losts: Vec<u32>
     pub vu_losts: Vec<u32>
+    pub vu_divided: Vec<u32>
     pub words: u32
 }
 
@@ -89,6 +94,11 @@ struct Work {
     finds: Vec<u32>
     losts: Vec<u32>
     vu_losts: Vec<u32>
+    vu_divided: Vec<u32>
+    /// When a quotient of VU0 arrives, in cycles of this block, or 0. And whether this block has
+    /// looked for one from before.
+    q_due: u32 = 0
+    q_seen: bool = false
     /// This block has looked whether VU0 runs.
     vu0_seen: bool = false
     /// Numbers for the first join and site of this block.
@@ -242,6 +252,7 @@ fn Asm.word_step(mut a: Asm, d: u32) { if a.arm { a.i(0x11000000 | (4u32 << 10) 
 /// Leaves the block here for good, so that this instruction is interpreted.
 fn Work.give_up(mut w: Work) {
     w.store_all()
+    let _ = w.q_leave()
     if w.done > 0 { w.a.spend(w.done) }
     w.leave(INTERPRET, w.pc, w.pc.wrapping_add(4))
 }
@@ -249,6 +260,10 @@ fn Work.give_up(mut w: Work) {
 /// On to the block at `pc`, through a jump that is connected when it is first used.
 @overflow(wrap)
 fn Work.go_on(mut w: Work, pc: u32) {
+    if w.q_leave() {
+        w.a.spend(w.done)
+        return w.leave(LIMIT, pc, pc + 4)
+    }
     w.a.spend(w.done)
     let stop = w.a.jump_if(.Le)
     let at = w.a.here()
@@ -267,7 +282,7 @@ fn Work.go_on(mut w: Work, pc: u32) {
 @overflow(wrap)
 fn Work.may_fault(mut w: Work, at: u32) {
     let next = w.pc + 4
-    w.sides.push(Side { from: at, held: w.h, pc: w.pc, next, done: w.done, reason: SLOW, check: w.check, faults: true })
+    w.sides.push(Side { from: at, held: w.h, pc: w.pc, next, done: w.done, q_due: w.q_due, reason: SLOW, check: w.check, faults: true })
 }
 
 @overflow(wrap)
@@ -281,6 +296,12 @@ fn Work.write_sides(mut w: Work) {
         w.h = s.held
         w.store_all()
         if s.done > 0 { w.a.spend(s.done) }
+        if s.q_due != 0 {
+            // It may need a register: the ones that the branch looks at are in memory too by now.
+            w.q_due = s.q_due
+            w.done = s.done
+            let _ = w.q_leave()
+        }
         if s.check.on {
             // In a delay slot: where it goes on depends on the branch.
             if !s.check.saved {
@@ -598,6 +619,19 @@ fn Work.branch(mut w: Work, op: u32, slot: u32) {
         w.check = Test { on: true, saved: true }
         w.slot(slot)
         w.store_all()
+        if w.q_leave() {
+            // To Blood, and from there to that address.
+            w.a.spend(w.done)
+            w.a.get32(w.a.plan.t1, AT_NEXT)
+            w.a.put32(w.a.plan.t1, AT_PC)
+            w.a.word_step(w.a.plan.t1)
+            w.a.put32(w.a.plan.t1, AT_NEXT)
+            w.a.put64(w.a.plan.left, AT_LEFT)
+            w.a.imm(w.a.plan.t0, LOOKUP)
+            w.ends.push(w.a.here())
+            let _ = w.a.jump()
+            return
+        }
         w.a.spend(w.done)
         w.a.get32(w.a.plan.t0, AT_NEXT)
         w.finds.push(w.a.here())
@@ -670,7 +704,7 @@ fn Work.branch(mut w: Work, op: u32, slot: u32) {
         w.check = Test { on: true, zero: true, yes: near, no: near }
         w.slot(slot)
         w.store_all()
-        if w.waits {
+        if w.waits && w.q_due == 0 {
             w.a.spend(w.done)
             return w.leave(IDLE, near, near + 4)
         }
@@ -728,11 +762,14 @@ fn Work.slot(mut w: Work, op: u32) {
 }
 /// Both ways out after everything is stored.
 fn Work.two_ways(mut w: Work, c: Cond, yes: u32, no: u32) {
+    // What the first way loads isn't loaded on the second.
+    let before = w.h
     let taken = w.a.jump_if(c)
     w.go_on(no)
     let here = w.a.here()
     w.a.aim(taken, here)
-    if w.waits {
+    w.h = before
+    if w.waits && w.q_due == 0 {
         w.a.spend(w.done)
         return w.leave(IDLE, yes, yes.wrapping_add(4))
     }
@@ -766,12 +803,15 @@ fn Work.rare_branch(mut w: Work, op: u32) {
     let cond: Cond = match op >> 26 { 0x14 => .Eq, 0x15 => .Ne, 0x16 => .Le, _ => .Gt }
     w.store_all()
     w.compare_for(Test { on: true, cond, a: (op >> 21) & 31, b: if zero { 0 } else { rt }, zero: zero || rt == 0 })
+    let before = w.h
     let taken = w.a.jump_if(cond)
     w.done += 1
     w.go_on(pc + 8)
     let here = w.a.here()
     w.a.aim(taken, here)
+    w.h = before
     w.done -= 1
+    let _ = w.q_leave()
     if w.done > 0 { w.a.spend(w.done) }
     w.leave(INTERPRET, pc, pc + 4)
 }
@@ -781,7 +821,7 @@ const LONGEST: u32 = 128
 /// Translates the instructions from `pc` on. `.None` when the first one can't be.
 @overflow(wrap)
 pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: u32, waits: bool) -> Option<Translated> {
-    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], vu_losts: [], first_join, first_site, pc, waits }
+    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], vu_losts: [], vu_divided: [], first_join, first_site, pc, waits }
     let n = words.len().to_u32()
     let i: u32 = 0
     while true {
@@ -827,6 +867,6 @@ pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: 
     w.write_sides()
     .Some(Translated {
         code: std.mem.take(mut w.a.out), joins: std.mem.take(mut w.joins), sites: std.mem.take(mut w.sites),
-        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), losts: std.mem.take(mut w.losts), vu_losts: std.mem.take(mut w.vu_losts), words: i,
+        ends: std.mem.take(mut w.ends), finds: std.mem.take(mut w.finds), losts: std.mem.take(mut w.losts), vu_losts: std.mem.take(mut w.vu_losts), vu_divided: std.mem.take(mut w.vu_divided), words: i,
     })
 }

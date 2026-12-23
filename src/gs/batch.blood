@@ -715,3 +715,63 @@ fn Draw.store_depth(d: Draw, vram: u64, at: u64, end: u64, mask: u64) needs { st
     let shift = us((i & 1) * 16)
     uput(to, (uget(to) & ~(us(0xffff) << shift)) | (x << shift))
 }
+
+/// The color that a rectangle writes everywhere, if it takes nothing but writing.
+@overflow(wrap)
+fn Draw.plain(d: Draw, s: Shape) -> Option<u32> {
+    // The bits of a color that the format has.
+    let has: u32 = match d.fb.bits { 32 => 0xffffffff, 24 => 0xffffff, _ => 0x80f8f8f8 }
+    if (d.mode & (TEXTURED | FOGGED)) != 0 || d.alpha_test != 1 || d.z_test != 1 || d.dither || d.skip >= 2 || (d.keep & has) != 0 { return .None }
+    if d.there != 0 && d.fb.bits != 24 { return .None }
+    let a = ((s.a.at >> 24) & 255).to_u32()
+    // Blending the new color fully over the old one is the same as none.
+    if (d.mode & BLENDED) != 0 && !(d.a == 0 && d.b == 1 && d.c == 0 && d.d == 1 && a == 128) { return .None }
+    .Some(((s.r.at >> 24) & 255).to_u32() | (((s.g.at >> 24) & 255).to_u32() << 8) | (((s.b.at >> 24) & 255).to_u32() << 16) | (a << 24) | d.force)
+}
+
+/// Writes `x` to the pixels in columns `across` and rows `down`, the ends included.
+@overflow(wrap)
+fn Layout.flood(l: Layout, vram: u64, base: u32, bw: u32, across: (i32, i32), down: (i32, i32), x: u32) needs { std.Unsafe } {
+    let table = vram + X_TABLES + l.kind() * 8192
+    let all = us(if l.bits == 16 { x | (x << 16) } else { x })
+    let one = us(x)
+    let bits = us(if l.bits == 24 { 0xffffff } else { 0xffffffff })
+    let y = down.0 & ~1
+    while y <= down.1 {
+        let row = l.line(base, bw, y.to_u32())
+        let above = y >= down.0
+        let below = y < down.1
+        let whole = above && below && l.bits != 24
+        let left = i32_if(above, across.0, 4096)
+        let left2 = i32_if(below, across.0, 4096)
+        let first = std.simd.i32x8.from_array([left, left, left2, left2, left, left, left2, left2])
+        let i = across.0 & ~3
+        while i <= across.1 {
+            let at = row + peek32(table + (i & 2044).to_u64() * 4)
+            if whole && i >= across.0 && i + 3 <= across.1 {
+                if l.bits != 16 {
+                    uput(vram + (at & 0xffff8).to_u64() * 4, all)
+                    i += 4
+                    continue
+                }
+                // 16 pixels of 16 bits are two blocks side by side in memory.
+                if (i & 15) == 0 && i + 15 <= across.1 {
+                    uput(vram + (at & 0x1ffff0).to_u64() * 2, all)
+                    uput(vram + ((at + 16) & 0x1ffff0).to_u64() * 2, all)
+                    i += 16
+                    continue
+                }
+            }
+            let place = vs(i) + block_x()
+            let here = pick(place >= first, pick(place <= vs(across.1), vs(0 - 1), vs(0)), vs(0)) != vs(0)
+            if l.bits == 16 { put_halves(vram, at, std.simd.u32x8.select(here, one, halves(vram, at))) } else {
+                let to = vram + (at & 0xffff8).to_u64() * 4
+                let old = uget(to)
+                uput(to, std.simd.u32x8.select(here, (one & bits) | (old & ~bits), old))
+            }
+            i += 4
+        }
+        y += 2
+    }
+}
+@inline fn i32_if(yes: bool, a: i32, b: i32) -> i32 { if yes { a } else { b } }

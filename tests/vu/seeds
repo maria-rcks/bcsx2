@@ -1,0 +1,10 @@
+# Seeds that found a mistake, and how many programs or instructions they need for it. Each was tried
+# with the mistake put back in. When the generator changes, they have to be looked for again.
+instructions 24 7   the largest number less a lost carry wasn't seen as the limit
+instructions 6 16   the same
+programs 10 1       CLIP mixed up its bits
+programs 11 1       the same
+programs 22 3       the interpreter waited for VI00 after a load into it
+programs 7 5        the same
+programs 14 1       Q didn't arrive when it was due exactly behind a block
+programs 24 1       the same

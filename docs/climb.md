@@ -24,3 +24,31 @@ Races are tested with 16 more tapes, which draw much into one place and then at 
 |---|---|
 | Test the depth first, drop blocks without visible pixels, and work out color, texture place and fog in a loop each, only for the rest | 2 to 6% fewer instructions in most tapes, but no difference in cycles beyond the noise: small sprites -5.6%, then -0.1%. Copying every block even when none was dropped cost 10 to 25% in flat pictures. Worth another try with scenes that hide much more |
 | Write orders for the workers field by field, only what the primitive needs, instead of copying the whole struct | no difference that the noise lets through: teapot +7%, small sprites -2% in time, and the preparing thread's own cycles between 71 and 114 million in both versions |
+
+# The climb of the vector units
+
+Measured is VU1 under full load: the vertex loop of ps2sdk's `vu1` sample with its own data, started again as soon as it ends, with XGKICK taken out so that nothing is drawn. The best of 5 rounds of 0.4 s on an 8-core VM. The same program differs from itself by less than 1%. The console does 294.9 million cycles per second. Every change has to leave the random programs of `docs/vu-recompiler.md` and all console tests as they are.
+
+No opponent has been measured yet. On an Apple M2 the first machine code did 160 million (54%) and its interpreter 38, exact in 64,000 random programs. The M2 is what counts in the end, at 150%.
+
+| Change | Million cycles per second | Of the console |
+|---|---|---|
+| Interpreter | 34 | 11% |
+| First machine code, registers in memory | 204 | 69% |
+| Divide on the host and go back from the last digit, instead of working out 25 digits forward | 320 | 108% |
+| Hold vector registers across a block, keep an instruction's result as its flags until something reads them, find limits and underflows with one comparison, cut for the adder by adding and taking away a power of two | 388 | 132% |
+
+The samples themselves hardly load the units. For 2 s of console time they take, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters.
+
+# The climb of the main processor
+
+What was tried to make its translated code faster, and what it brought. Measured on a cloud machine with 4 cores of an AMD EPYC 9555P, middle of 9 runs, whole program with its start. Two runs of the same program differ by about 3%.
+
+| Tried | Row | Before | After | Kept |
+|---|---|---|---|---|
+| Starting point (`bench/ee-float.elf`) | floats | | 85.8 million cycles | |
+| Cut the operands of a sum without a branch, both alike, instead of finding the smaller one first | floats | 85.8 | 78.5 | yes |
+| Test a result for "too large" and "too small" with one comparison | floats | 78.5, 279.8 million instructions | 78.6, 262.1 million instructions | yes: no faster, but less code |
+| Divide with the console's rounding instead of to the nearest | floats, which divides three times in 40 operations | 97.7 on that day | 144.8 | yes: it is slower and right. About 100 cycles more per division. Saving fewer registers around the routine is the first thing to try |
+
+What the time goes into now: it is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.

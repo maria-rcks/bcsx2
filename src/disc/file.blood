@@ -1,7 +1,7 @@
 /// Files of the host that a disc or a memory card is made of, mapped into its memory.
 namespace bcsx2
 
-pub extern service HostFile {
+pub shareable extern service HostFile {
     fn open_file(path: std.ffi.CStr, flags: i32) -> i32 = "open"
 }
 

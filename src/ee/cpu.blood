@@ -35,6 +35,11 @@ pub struct Cpu {
     pub vu0: u64 = 0
     /// CPCOND0: every DMA channel that the program asked about has finished. 0 or 1.
     pub cond0: u32 = 1
+    unused_too: u32 = 0
+    /// A constant for translated code, at a multiple of 16.
+    pub places: [u32; 4] = [23; 4]
+    /// The address of what the routine for quotients works on for the main processor.
+    pub divider: u64 = 0
 }
 
 @inline pub fn Cpu.r(c: Cpu, i: u32) -> u64 { c.gpr[((i & 31) * 2).to_u64()] }

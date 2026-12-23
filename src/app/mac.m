@@ -1,0 +1,272 @@
+// The Mac around the console: a window with a picture in it, sound output, keys and controllers.
+// AppKit wants the program's first thread, and calls back into classes and blocks from threads of its
+// own. That is why this part is in Objective-C. It knows nothing of the console: it shows a picture
+// that it is given, plays samples from a ring, and says which buttons are held.
+#import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <GameController/GameController.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <string.h>
+
+enum { RING = 48000 };              // frames of sound that fit, one second
+static int16_t ring[RING * 2];
+static _Atomic uint64_t written, played, silent;
+static _Atomic uint32_t keys, closing;
+static _Atomic bool sounding;
+static char disc[4096];
+static _Atomic bool chosen;
+static bool quiet;                  // no focus, for measuring
+static id<MTLDevice> device;
+static id<MTLCommandQueue> queue;
+static id<MTLRenderPipelineState> draw;
+static id<MTLTexture> pages[3];
+static CAMetalLayer *layer;
+static dispatch_queue_t presenter;   // waits for the display, so that the console doesn't
+static _Atomic uint32_t presenting;
+static _Atomic uint64_t missed;
+
+static NSString *const shader =
+    @"#include <metal_stdlib>\nusing namespace metal;\n"
+     "struct V { float4 at [[position]]; float2 uv; };\n"
+     "vertex V v(uint i [[vertex_id]], constant float2 &size [[buffer(0)]]) {\n"
+     "  float2 p = float2(i & 1, i >> 1); V o; o.at = float4((p * 2 - 1) * size * float2(1, -1), 0, 1); o.uv = p; return o; }\n"
+     "fragment float4 f(V in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+     "  return float4(t.sample(sampler(filter::linear), in.uv).rgb, 1); }\n";
+
+// The buttons in the order in which the console's controller sends them.
+enum { SELECT, L3, R3, START, UP, RIGHT, DOWN, LEFT, L2, R2, L1, R1, TRIANGLE, CIRCLE, CROSS, SQUARE };
+
+static int button_of(unsigned short key) {
+  switch (key) {
+    case 126: return UP; case 125: return DOWN; case 123: return LEFT; case 124: return RIGHT;
+    case 1: return CROSS; case 2: return CIRCLE; case 0: return SQUARE; case 13: return TRIANGLE;  // S D A W
+    case 12: return L1; case 14: return R1; case 18: return L2; case 20: return R2;                // Q E 1 3
+    case 36: return START; case 48: return SELECT;                                                 // Return Tab
+    default: return -1;
+  }
+}
+
+@interface Screen : NSView @end
+@implementation Screen
+- (BOOL)acceptsFirstResponder { return YES; }
+- (CALayer *)makeBackingLayer { return layer; }
+- (void)resize { CGFloat s = self.window.backingScaleFactor ?: 1; layer.contentsScale = s; layer.drawableSize = CGSizeMake(self.bounds.size.width * s, self.bounds.size.height * s); }
+- (void)setFrameSize:(NSSize)size { [super setFrameSize:size]; [self resize]; }
+- (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self resize]; }
+- (void)keyDown:(NSEvent *)e { int b = button_of(e.keyCode); if (b >= 0) atomic_fetch_or(&keys, 1u << b); }
+- (void)keyUp:(NSEvent *)e { int b = button_of(e.keyCode); if (b >= 0) atomic_fetch_and(&keys, ~(1u << b)); }
+@end
+
+static void stop(void) {
+  atomic_store(&closing, 1);
+  // Leaves [NSApp run], so that the console can end as it should. It takes one more event to notice.
+  [NSApp stop:nil];
+  [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
+}
+static void choose(NSString *path) {
+  if (atomic_load(&chosen) || !path) return;
+  strlcpy(disc, path.fileSystemRepresentation, sizeof disc);
+  atomic_store(&chosen, true);
+}
+
+@interface Host : NSObject <NSApplicationDelegate, NSWindowDelegate> @property NSWindow *window; @end
+@implementation Host
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+  Screen *screen = [[Screen alloc] initWithFrame:NSMakeRect(0, 0, 960, 720)];
+  screen.wantsLayer = YES;
+  self.window = [[NSWindow alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+  self.window.releasedWhenClosed = NO;
+  self.window.title = @"bcsx2";
+  self.window.contentView = screen;
+  self.window.delegate = self;
+  self.window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+  self.window.backgroundColor = NSColor.blackColor;
+  [self.window center];
+  if (quiet) { [self.window orderBack:nil]; return; }
+  [self.window makeKeyAndOrderFront:nil];
+  [self.window makeFirstResponder:screen];
+  [NSApp activateIgnoringOtherApps:YES];
+  if (!atomic_load(&chosen)) dispatch_async(dispatch_get_main_queue(), ^{ [self open:nil]; });
+}
+- (void)open:(id)sender {
+  if (atomic_load(&chosen)) return;
+  NSOpenPanel *panel = [NSOpenPanel openPanel];
+  NSMutableArray *types = [NSMutableArray array];
+  for (NSString *x in @[ @"iso", @"chd", @"cso", @"elf" ]) { UTType *t = [UTType typeWithFilenameExtension:x]; if (t) [types addObject:t]; }
+  panel.allowedContentTypes = types;
+  if ([panel runModal] == NSModalResponseOK) choose(panel.URL.path); else stop();
+}
+- (BOOL)application:(NSApplication *)a openFile:(NSString *)path { choose(path); return YES; }
+- (BOOL)windowShouldClose:(NSWindow *)w { stop(); return NO; }
+- (void)windowDidResignKey:(NSNotification *)n { atomic_store(&keys, 0); }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { stop(); return NSTerminateCancel; }
+@end
+
+static OSStatus fill(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *t, UInt32 bus, UInt32 n, AudioBufferList *out) {
+  int16_t *to = out->mBuffers[0].mData;
+  uint64_t at = atomic_load(&played), have = atomic_load(&written) - at;
+  if (!atomic_load(&sounding)) { memset(to, 0, n * 4); return noErr; }
+  UInt32 take = have < n ? (UInt32)have : n;
+  for (UInt32 i = 0; i < take; i++) memcpy(to + i * 2, ring + ((at + i) % RING) * 2, 4);
+  if (take < n) { memset(to + take * 2, 0, (n - take) * 4); atomic_fetch_add(&silent, n - take); }
+  atomic_store(&played, at + take);
+  return noErr;
+}
+
+// ---- What the console calls. `run` belongs to the first thread, the rest to the console's.
+
+// Opens the window and stays until it is closed.
+void bcsx2_app_run(const char *path, int32_t without_focus) {
+  @autoreleasepool {
+    quiet = without_focus != 0;
+    if (path[0]) choose([NSFileManager.defaultManager stringWithFileSystemRepresentation:path length:strlen(path)]);
+    else choose([NSBundle.mainBundle pathForResource:@"start" ofType:@"iso"]);
+    device = MTLCreateSystemDefaultDevice();
+    queue = [device newCommandQueue];
+    presenter = dispatch_queue_create("bcsx2.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    id<MTLLibrary> library = [device newLibraryWithSource:shader options:nil error:nil];
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [library newFunctionWithName:@"v"];
+    d.fragmentFunction = [library newFunctionWithName:@"f"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    draw = [device newRenderPipelineStateWithDescriptor:d error:nil];
+    layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.maximumDrawableCount = 3;
+    layer.allowsNextDrawableTimeout = YES;
+
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+    NSMenu *bar = [NSMenu new], *menu = [NSMenu new];
+    NSMenuItem *item = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    [menu addItemWithTitle:@"Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    [menu addItemWithTitle:@"Quit bcsx2" action:@selector(terminate:) keyEquivalent:@"q"];
+    item.submenu = menu;
+    NSApp.mainMenu = bar;
+    Host *host = [Host new];
+    NSApp.delegate = host;
+
+    AudioComponentDescription want = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0 };
+    AudioComponent found = AudioComponentFindNext(NULL, &want);
+    AudioUnit unit = NULL;
+    if (found && AudioComponentInstanceNew(found, &unit) == noErr) {
+      AudioStreamBasicDescription f = { 48000, kAudioFormatLinearPCM, kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, 4, 1, 4, 2, 16, 0 };
+      AURenderCallbackStruct c = { fill, NULL };
+      AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &f, sizeof f);
+      AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &c, sizeof c);
+      if (AudioUnitInitialize(unit) == noErr) AudioOutputUnitStart(unit);
+    }
+    [NSApp run];
+    atomic_store(&closing, 1);
+    if (unit) { AudioOutputUnitStop(unit); AudioComponentInstanceDispose(unit); }
+    [host.window orderOut:nil];
+  }
+}
+
+int32_t bcsx2_app_closing(void) { return (int32_t)atomic_load(&closing); }
+// The image to start, with its length, or 0 while none is chosen.
+uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) {
+  if (!atomic_load(&chosen)) return 0;
+  uint64_t n = strlen(disc); if (n > most) n = most;
+  memcpy(to, disc, n);
+  return n;
+}
+// The console has ended by itself.
+void bcsx2_app_end(void) { dispatch_async(dispatch_get_main_queue(), ^{ stop(); }); }
+
+static void present(id<MTLTexture> page) {
+  @autoreleasepool {
+    id<CAMetalDrawable> to = atomic_load(&closing) ? nil : [layer nextDrawable];
+    if (!to) { atomic_fetch_add(&missed, 1); atomic_fetch_sub(&presenting, 1); return; }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = to.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    float wide = to.texture.width, high = to.texture.height;
+    float size[2] = { wide * 3 > high * 4 ? high * 4 / 3 / wide : 1, wide * 3 > high * 4 ? 1 : wide * 3 / 4 / high };
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
+    [e setRenderPipelineState:draw];
+    [e setVertexBytes:size length:sizeof size atIndex:0];
+    [e setFragmentTexture:page atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+    [commands presentDrawable:to];
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> c) { atomic_fetch_sub(&presenting, 1); }];
+    [commands commit];
+  }
+}
+
+// Shows a picture of 4 bytes per pixel, red first. The console's screen is 4 to 3, whatever the picture is.
+void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) {
+  static uint32_t turn;
+  if (!w || !h || !draw || atomic_load(&closing)) return;
+  // Two may be on their way. A third means that the display doesn't take them: leave it out, and say so.
+  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1); return; }
+  @autoreleasepool {
+    uint32_t n = turn++ % 3;
+    if (!pages[n] || pages[n].width != w || pages[n].height != h) {
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+      pages[n] = [device newTextureWithDescriptor:d];
+    }
+    [pages[n] replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:rgba bytesPerRow:w * 4];
+    id<MTLTexture> page = pages[n];
+    atomic_fetch_add(&presenting, 1);
+    dispatch_async(presenter, ^{ present(page); });
+  }
+}
+// Adds `frames` pairs of samples. Returns how many are waiting now.
+uint64_t bcsx2_app_sound(const uint8_t *samples, uint64_t frames) {
+  uint64_t at = atomic_load(&written), waiting = at - atomic_load(&played);
+  if (waiting + frames > RING) frames = RING - waiting;
+  for (uint64_t i = 0; i < frames; i++) memcpy(ring + ((at + i) % RING) * 2, samples + i * 4, 4);
+  atomic_store(&written, at + frames);
+  waiting += frames;
+  // Begin with some in hand.
+  if (waiting >= 2400) atomic_store(&sounding, true);
+  return waiting;
+}
+uint64_t bcsx2_app_silent(void) { return atomic_load(&silent); }
+uint64_t bcsx2_app_missed(void) { return atomic_load(&missed); }
+
+// The buttons that are held, one bit each, and the four sticks from bit 32 on: right x, right y, left
+// x, left y, a byte each with 128 for the middle.
+uint64_t bcsx2_app_buttons(void) {
+  uint32_t held = atomic_load(&keys);
+  uint8_t stick[4] = { 128, 128, 128, 128 };
+  @autoreleasepool {
+    GCExtendedGamepad *g = GCController.controllers.firstObject.extendedGamepad;
+    if (g && !quiet) {
+      GCControllerButtonInput *all[16] = { g.buttonOptions, g.leftThumbstickButton, g.rightThumbstickButton, g.buttonMenu,
+        g.dpad.up, g.dpad.right, g.dpad.down, g.dpad.left, g.leftTrigger, g.rightTrigger, g.leftShoulder, g.rightShoulder,
+        g.buttonY, g.buttonB, g.buttonA, g.buttonX };
+      for (int i = 0; i < 16; i++) if (all[i].isPressed) held |= 1u << i;
+      float v[4] = { g.rightThumbstick.xAxis.value, -g.rightThumbstick.yAxis.value, g.leftThumbstick.xAxis.value, -g.leftThumbstick.yAxis.value };
+      for (int i = 0; i < 4; i++) stick[i] = (uint8_t)(v[i] * 127.0f + 128.0f);
+    }
+  }
+  uint64_t out = held;
+  for (int i = 0; i < 4; i++) out |= (uint64_t)stick[i] << (32 + i * 8);
+  return out;
+}
+
+// Tells macOS how much of each picture's time this thread needs, as sound programs do.
+int32_t bcsx2_app_punctual(uint64_t period_ns) {
+  mach_timebase_info_data_t b;
+  mach_timebase_info(&b);
+  double ticks = (double)b.denom / b.numer;
+  thread_time_constraint_policy_data_t p = { (uint32_t)(period_ns * ticks), (uint32_t)(8e6 * ticks), (uint32_t)(14e6 * ticks), 1 };
+  return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+}
+void bcsx2_app_sleep(uint64_t ns) {
+  mach_timebase_info_data_t b;
+  mach_timebase_info(&b);
+  mach_wait_until(mach_absolute_time() + ns * b.denom / b.numer);
+}

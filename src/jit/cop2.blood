@@ -12,8 +12,63 @@ const VU0_HERE: u8 = 33
 /// program, asks for VU1 or reads flags is left to the interpreter.
 fn can_cop2(op: u32) -> bool {
     if (op >> 26) != 0x12 { return true }
-    if (op >> 25) == 0x25 { return vu_can(op) }
-    match (op >> 21) & 31 { 1 | 5 => true, 2 | 6 => ((op >> 11) & 31) < 16, _ => false }
+    if (op >> 25) == 0x25 { return vu_can(op) || divides(op) || waits_for_q(op) }
+    match (op >> 21) & 31 { 1 | 5 => true, 2 => ((op >> 11) & 31) < 19, 6 => ((op >> 11) & 31) < 16, _ => false }
+}
+
+/// VDIV and VWAITQ.
+fn divides(op: u32) -> bool { (op & 0x7ff) == 0x3bc }
+fn waits_for_q(op: u32) -> bool { (op & 0x7ff) == 0x3bf }
+
+// ---- Quotients
+//
+// A division is worked out at once, and its result waits beside Q for 7 cycles. How far the program
+// is by then is known while translating. A block that ends earlier says how many cycles are left.
+
+/// Cycles from a VDIV to its result.
+const QUOTIENT: u32 = 7
+
+/// Puts a quotient into Q whose time has come by this instruction.
+fn Work.q_catch_up(mut w: Work) {
+    if w.q_due == 0 || w.done < w.q_due { return }
+    let state = w.vu0()
+    w.a.vu_q_arrives(state)
+    w.q_due = 0
+}
+/// Waits for a quotient that is on its way. One from before this block is the interpreter's.
+@overflow(wrap)
+fn Work.q_wait(mut w: Work) {
+    if w.q_due != 0 {
+        if w.done < w.q_due { w.done = w.q_due }
+        return w.q_catch_up()
+    }
+    w.q_from_before()
+}
+/// Leaves the block if a quotient was on its way when it began. Once is enough in a block.
+fn Work.q_from_before(mut w: Work) {
+    let state = w.vu0()
+    if w.q_seen { return }
+    w.a.word_at(false, w.a.plan.t0, state, VU_Q_AT)
+    w.a.compare_word(w.a.plan.t0, 0)
+    w.f_unless(.Ne)
+    w.q_seen = true
+}
+/// At the end of a block, with everything stored: puts the quotient in place, or notes how many
+/// cycles are left and says so. Then Blood has to have a look before the next block.
+@overflow(wrap)
+fn Work.q_leave(mut w: Work) -> bool {
+    if w.q_due == 0 { return false }
+    if w.done >= w.q_due {
+        let due = w.q_due
+        w.q_catch_up()
+        // The other way out of a branch needs the same again.
+        w.q_due = due
+        return false
+    }
+    let state = w.vu0()
+    w.a.imm(w.a.plan.t0, (w.q_due - w.done).to_u64())
+    w.a.word_at(true, w.a.plan.t0, state, VU_Q_SOON)
+    true
 }
 
 /// One of our registers with the address of VU0's state. The first time in a block, the block is left
@@ -49,7 +104,19 @@ fn Work.cop2(mut w: Work, op: u32) {
     let rt = (op >> 16) & 31
     let rd = (op >> 11) & 31
     if (op >> 26) != 0x12 { return w.cop2_memory(op, rs, rt) }
+    w.q_catch_up()
     if rs >= 16 {
+        if waits_for_q(op) { return w.q_wait() }
+        if divides(op) {
+            // The divider does one at a time.
+            w.q_wait()
+            let state = w.vu0()
+            let made = VuMade { outs: [], calls: [], divides: [] }
+            w.a.vu_divide(op, state, mut made)
+            for from in made.divides { w.vu_divided.push(from) }
+            w.q_due = w.done + QUOTIENT
+            return
+        }
         let state = w.vu0()
         let made = VuMade { outs: [], calls: [], divides: [] }
         w.a.vu_macro(op, state, mut made)
@@ -70,9 +137,16 @@ fn Work.cop2(mut w: Work, op: u32) {
             if rd != 0 { w.a.q_put_at(s, state, rd * 16) }
         }
         2 => {
+            // Two of the status flags are the divider's.
+            if rd == 16 {
+                if w.q_due != 0 {
+                    let from = w.a.jump()
+                    w.f_side(from)
+                } else { w.q_from_before() }
+            }
             let state = w.vu0()
             if rt == 0 { return }
-            w.a.word_at(false, w.a.plan.t0, state, VU_VI + rd * 4)
+            w.a.word_at(false, w.a.plan.t0, state, match rd { 16 => VU_STATUS, 17 => VU_MAC, 18 => VU_CLIP, _ => VU_VI + rd * 4 })
             let d = w.write(rt)
             w.a.sign32(d, w.a.plan.t0)
         }

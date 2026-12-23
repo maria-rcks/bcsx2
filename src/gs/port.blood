@@ -52,6 +52,8 @@ pub struct GsPort {
     /// The memory of the workers that draw for this chip, or 0, and how many they are (team.blood).
     pub team: u64 = 0
     pub staff: u32 = 0
+    /// The one worker is a graphics card (card.blood).
+    pub card: bool = false
     /// Jobs on the ring so far, and how many the slowest worker has surely done.
     pub sent: u32 = 0
     pub slowest: u32 = 0
@@ -62,6 +64,16 @@ pub struct GsPort {
     pub owner: [u32; 512] = [0; 512]
     pub read_by: [bool; 512] = [false; 512]
     pub marked: bool = false
+    /// What anything on the ring does with a page: 1 writes, 2 reads.
+    pub busy: [u8; 512] = [0; 512]
+    pub any_busy: bool = false
+    /// Uploads on the ring: where the next one's data goes, how many there are, and for each the order
+    /// that ends it and where its data begins.
+    pub spool: u64 = 0
+    pub uploads: u32 = 0
+    pub upload_next: u32 = 0
+    pub upload_order: [u32; 64] = [0; 64]
+    pub upload_start: [u64; 64] = [0; 64]
 
     pub move_: Transfer = Transfer {}
     pub count: Count = Count {}

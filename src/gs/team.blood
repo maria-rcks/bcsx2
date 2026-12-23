@@ -2,13 +2,18 @@
 /// ring. Each worker goes through all of them in the same order, but draws only its own strips of 16
 /// rows. So a pixel always belongs to one worker, and the picture doesn't depend on who is faster.
 ///
-/// What isn't drawn in strips has to wait until the workers are done: a texture that was drawn
-/// before, or an upload into memory that a waiting primitive uses. `owner` and `read_by` say for each
-/// page of the graphics memory what the waiting primitives do with it.
+/// Strips don't help when a primitive reads what others have drawn, or when new data comes to a place
+/// that is still in use. Then the workers meet: an order on the ring lets nobody pass before everybody
+/// is there. Uploads travel on the ring too, and each worker writes some of their rows. So the
+/// preparing thread only waits when it needs the memory itself. `owner` and `read_by` say for each page
+/// what primitives since the last meeting do with it, and `busy` what anything on the ring does.
 namespace bcsx2
 
 /// The most workers. Behind that the preparing thread is what everybody waits for.
 pub const MOST_HANDS: u32 = 6
+/// How many without being asked. On an Apple M2 the fourth would already get a slow core, and all wait
+/// for the slowest.
+pub const USUAL_HANDS: u32 = 3
 
 // The team's memory. Numbers that different threads write are 128 bytes apart.
 /// How many jobs are ready, counted without end.
@@ -19,6 +24,9 @@ const LOCK: u64 = 256
 const BELL: u64 = 384
 /// How many jobs each worker has done, and how many pixels it drew.
 const DONE: u64 = 1024
+/// The order at which each worker is ready to meet, and to part again.
+const MET: u64 = 1024 + 16
+const PARTED: u64 = 1024 + 24
 const STATES: u64 = 0x1000
 const STATE: u64 = 0x800
 const STATES_KEPT: u32 = 64
@@ -28,7 +36,15 @@ const ORDERS: u64 = 0x61000
 /// Four numbers that a worker looks at first (kind, state, first and last row), then the job.
 const ORDER: u64 = 384
 const ORDERS_KEPT: u32 = 8192
-const TEAM_SIZE: u64 = ORDERS + 384 * 8192
+/// Data of uploads, used in a circle.
+const SPOOL: u64 = ORDERS + 384 * 8192
+const SPOOL_SIZE: u64 = 0x1000000
+const SPOOL_MOST: u64 = 0x400000
+const UPLOADS_KEPT: u32 = 64
+const TEAM_SIZE: u64 = SPOOL + SPOOL_SIZE
+/// Orders that aren't primitives.
+const UPLOAD: u32 = 5
+const MEET: u32 = 6
 
 const NO_CORNERS: ((i32, i32), (i32, i32), (i32, i32)) = ((0, 0), (0, 0), (0, 0))
 const NO_PLACE: (i32, i32) = (0, 0)
@@ -119,6 +135,8 @@ pub fn team_work(team: u64, vram: u64, me: u32, hands: u32) needs { std.Unsafe, 
                 g.draw = known.draw
                 g.how_sampled = known.how_sampled
                 if known.indexed { for i in 0u64..256u64 { g.pal[i] = peek32(from + 1024 + i * 4) } }
+            } else if peek32(at) >= UPLOAD {
+                g.meet(team, done + 1, at)
             } else {
                 // Most small primitives lie in the strips of one worker. Those of others end here.
                 let first = peek32(at + 8).to_i32() >> 4
@@ -138,6 +156,42 @@ pub fn hands_here(asked: u32) -> u32 needs { std.tasks.Tasks } {
     let free = std.tasks.Tasks.width().to_u32()
     let most = if free < 2 { 0 } else if free - 1 > MOST_HANDS { MOST_HANDS } else { free - 1 }
     if asked < most { asked } else { most }
+}
+
+/// Waits until every worker has shown `n` at `where`, this one included.
+@overflow(wrap)
+fn GsPort.gather(g: GsPort, team: u64, place: u64, n: u32) needs { std.Unsafe } {
+    show(team + place + g.me.to_u64() * 128, n)
+    for k in 0u32..g.hands { while (seen(team + place + k.to_u64() * 128) - n).to_i32() < 0 {} }
+}
+/// Order number `n`, which lies at `at`, is a meeting, perhaps with an upload.
+fn GsPort.meet(mut g: GsPort, team: u64, n: u32, at: u64) needs { std.Unsafe } {
+    g.gather(team, MET, n)
+    if peek32(at) == UPLOAD {
+        write_rows(g.vram, at, g.me, g.hands)
+        g.gather(team, PARTED, n)
+    }
+}
+/// Writes this worker's rows of an upload. They come in groups of 16, because with 4 bits two pixels of
+/// different rows share a byte.
+@overflow(wrap)
+fn write_rows(vram: u64, at: u64, me: u32, hands: u32) needs { std.Unsafe } {
+    let data = peek64(at + 16)
+    let first = peek64(at + 24)
+    let end = first + peek64(at + 32)
+    let l = layout(peek32(at + 40))
+    let w = peek32(at + 64).to_u64()
+    let row = first / w
+    while row * w < end {
+        if ((peek32(at + 56) + row.to_u32()) >> 4) % hands == me {
+            let from = if row * w < first { first } else { row * w }
+            let to = if (row + 1) * w > end { end } else { (row + 1) * w }
+            let line = l.line(peek32(at + 44), peek32(at + 48), (peek32(at + 56) + row.to_u32()) & 2047)
+            let table = vram + X_TABLES + (l.kind() + (line >> 31).to_u64()) * 8192
+            l.put_row(vram, table, line & 0x7fffffff, peek32(at + 52) + (from - row * w).to_u32(), data + (from - first) * l.bits.to_u64() / 8, to - from)
+        }
+        row += 1
+    }
 }
 
 /// Lets a team of `hands` workers draw from now on.
@@ -161,12 +215,16 @@ pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
 /// out of order, it is drawn right away.
 @overflow(wrap)
 fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } {
+    // The card draws triangles and rectangles.
+    let fits = fits && (!g.card || (j.kind < 3 && !j.edges))
     if g.team == 0 || !fits {
         g.catch_up()
         g.batched = fits
         g.carry_out(j)
         return
     }
+    // After a wait, nothing is noted any more, but this state goes on being used.
+    if !g.marked { g.claim() }
     if !g.state_known { g.tell_state() }
     g.room()
     let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
@@ -231,15 +289,87 @@ pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
     if g.slowest != g.sent {
         g.hand_out()
         while g.slowest != g.sent {
-                g.look_around()
+            g.look_around()
         }
+        if g.card { g.wait_for_card() }
         g.count.waits += 1
-    }
+    } else if g.card && g.any_busy { g.wait_for_card() }
     if g.marked {
         g.owner = [0; 512]
         g.read_by = [false; 512]
         g.marked = false
     }
+    if g.any_busy {
+        g.busy = [0; 512]
+        g.any_busy = false
+    }
+}
+/// From here on, everything before is finished before anything after begins.
+@overflow(wrap)
+fn GsPort.let_meet(mut g: GsPort) needs { std.Unsafe, Host } {
+    g.room()
+    poke32(g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER, MEET)
+    g.sent += 1
+    g.forget_marks()
+}
+fn GsPort.forget_marks(mut g: GsPort) {
+    g.owner = [0; 512]
+    g.read_by = [false; 512]
+    g.marked = false
+}
+/// Puts `size` bytes of the upload that goes on onto the ring. False when that isn't possible.
+@overflow(wrap)
+fn GsPort.send_upload(mut g: GsPort, from: u64, size: u64) -> bool needs { std.Unsafe, Host } {
+    let t = g.move_
+    // Rows have to begin at whole bytes.
+    if t.l.bits == 24 || (t.l.bits == 4 && ((t.w | t.at_x) & 1) != 0) || size > SPOOL_MOST { return false }
+    // And no place may be written twice, since the rows aren't written in order.
+    let wide = if t.l.wide == 7 { t.bw & ~1 } else { t.bw } * 64
+    if t.x + t.w > wide || t.y + t.h > 2048 || t.pages().1 > 512 { return false }
+    let n = size * 8 / t.l.bits.to_u64()
+    let first = t.at_y.to_u64() * t.w.to_u64() + t.at_x.to_u64()
+    let left = t.w.to_u64() * t.h.to_u64() - first
+    if n > left { n = left }
+    // Room for the data: the oldest uploads make way when everybody has them behind.
+    let start = g.spool
+    if (start & (SPOOL_SIZE - 1)) + size > SPOOL_SIZE { start = (start | (SPOOL_SIZE - 1)) + 1 }
+    while g.uploads > 0 {
+        let k = ((g.upload_next - g.uploads) & (UPLOADS_KEPT - 1)).to_u64()
+        if (g.slowest - g.upload_order[k]).to_i32() < 0 {
+            if g.uploads < UPLOADS_KEPT && start + size - g.upload_start[k] <= SPOOL_SIZE { break }
+            g.hand_out()
+            g.look_around()
+        } else { g.uploads -= 1 }
+    }
+    let to = g.team + SPOOL + (start & (SPOOL_SIZE - 1))
+    let _ = Host.copy(to, from, size)
+    g.spool = start + ((size + 63) & ~63u64)
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+    poke32(at, UPLOAD)
+    poke64(at + 16, to)
+    poke64(at + 24, first)
+    poke64(at + 32, n)
+    let i: u64 = 40
+    for x in [t.l.psm, t.base, t.bw, t.x, t.y, 0, t.w, t.h] {
+        poke32(at + i, x)
+        i += 4
+    }
+    g.sent += 1
+    let k = (g.upload_next & (UPLOADS_KEPT - 1)).to_u64()
+    g.upload_order[k] = g.sent
+    g.upload_start[k] = start
+    g.upload_next += 1
+    g.uploads += 1
+    g.forget_marks()
+    let p = t.pages()
+    for i in p.0..p.1 { g.busy[(i & 511).to_u64()] |= 1 }
+    g.any_busy = true
+    let now = first + n
+    g.move_.at_x = (now % t.w.to_u64()).to_u32()
+    g.move_.at_y = (now / t.w.to_u64()).to_u32()
+    if now == t.w.to_u64() * t.h.to_u64() { g.move_.way = 3 }
+    true
 }
 /// Pixels drawn by everybody.
 pub fn GsPort.pixels(g: GsPort) -> u64 needs { std.Unsafe } {
@@ -248,20 +378,15 @@ pub fn GsPort.pixels(g: GsPort) -> u64 needs { std.Unsafe } {
     n
 }
 
-/// Catches up if a waiting primitive writes to pages `p`, or, with `change`, reads them.
+/// Whether anything on the ring writes to pages `p`, or, with `change`, reads them.
 @overflow(wrap)
-fn GsPort.settle_pages(mut g: GsPort, p: (u32, u32), change: bool) needs { std.Unsafe, Host } {
-    if !g.marked { return }
-    for i in p.0..p.1 {
-        let k = (i & 511).to_u64()
-        if g.owner[k] != 0 || (change && g.read_by[k]) {
-            g.catch_up()
-            return
-        }
-    }
+fn GsPort.in_use(g: GsPort, p: (u32, u32), change: bool) -> bool {
+    if !g.any_busy { return false }
+    for i in p.0..p.1 { if (g.busy[(i & 511).to_u64()] & if change { 3 } else { 1 }) != 0 { return true } }
+    false
 }
 
-/// Before the first primitive of a new state: waits if it uses memory in another way than those that
+/// Before the first primitive of a new state: lets the workers meet if it uses memory in another way than those that
 /// are still on the ring, and notes what it uses.
 @overflow(wrap)
 fn GsPort.claim(mut g: GsPort) needs { std.Unsafe, Host } {
@@ -282,12 +407,23 @@ fn GsPort.claim(mut g: GsPort) needs { std.Unsafe, Host } {
         let t = d.tex.pages(k)
         for i in t.0..t.1 { if g.owner[(i & 511).to_u64()] != 0 { clash = true } }
     }
-    if clash { g.catch_up() }
+    // The card begins a new pass by itself, in the order of the ring.
+    if clash && !g.card { g.let_meet() }
     g.marked = true
-    for i in f.0..f.1 { g.owner[(i & 511).to_u64()] = f_name }
-    for i in z.0..z.1 { g.owner[(i & 511).to_u64()] = z_name }
+    g.any_busy = true
+    for i in f.0..f.1 {
+        g.owner[(i & 511).to_u64()] = f_name
+        g.busy[(i & 511).to_u64()] |= 1
+    }
+    for i in z.0..z.1 {
+        g.owner[(i & 511).to_u64()] = z_name
+        g.busy[(i & 511).to_u64()] |= 1
+    }
     for k in 0u32..sizes {
         let t = d.tex.pages(k)
-        for i in t.0..t.1 { g.read_by[(i & 511).to_u64()] = true }
+        for i in t.0..t.1 {
+            g.read_by[(i & 511).to_u64()] = true
+            g.busy[(i & 511).to_u64()] |= 2
+        }
     }
 }

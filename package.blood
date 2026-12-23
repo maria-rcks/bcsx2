@@ -5,6 +5,13 @@ Package {
     toolchain: "0.0.19"
     ffi: Ffi {
         symbols: ["pthread_mutex_*", "pthread_cond_*", "mmap", "munmap", "mprotect", "memcpy", "memset", "memcmp", "ftruncate", "memfd_create", "shm_open", "shm_unlink", "open", "openat", "pread", "lseek", "close", "fdopendir", "readdir", "closedir", "sigaction", "sigaltstack", "signal",
-            "__clear_cache", "pthread_jit_write_protect_np", "sys_icache_invalidate", "bcsx2_*", "@indirect"]
+            "__clear_cache", "pthread_jit_write_protect_np", "sys_icache_invalidate", "bcsx2_*", "@indirect",
+            "UTF8String", "localizedDescription", "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "MTLCompileOptions", "MTLRenderPassDescriptor", "MTLRenderPipelineDescriptor", "MTLTextureDescriptor", "NSString", "colorAttachments", "commandBuffer", "commit", "drawPrimitives:vertexStart:vertexCount:", "endEncoding", "new", "newBufferWithBytesNoCopy:length:options:deallocator:", "newCommandQueue", "newFunctionWithName:", "newLibraryWithSource:options:error:", "newRenderPipelineStateWithDescriptor:error:", "newTextureWithDescriptor:", "objectAtIndexedSubscript:", "release", "renderCommandEncoderWithDescriptor:", "renderPassDescriptor", "retain", "setFastMathEnabled:", "setFragmentBuffer:offset:atIndex:", "setFragmentFunction:", "setLoadAction:", "setPixelFormat:", "setRenderPipelineState:", "setStorageMode:", "setStoreAction:", "setTexture:", "setUsage:", "setVertexBuffer:offset:atIndex:", "setVertexFunction:", "status", "stringWithUTF8String:", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", "waitUntilCompleted"]
+        linux: Link { c_sources: ["src/app/none.c"] }
+        macos: Link {
+            c_sources: ["src/app/mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "AudioToolbox", "CoreAudio", "Foundation", "GameController", "Metal", "QuartzCore", "UniformTypeIdentifiers"]
+        }
     }
 }

@@ -425,6 +425,7 @@ fn GsPort.carry_out(mut g: GsPort, j: Order) needs { std.Unsafe } {
         if j.edges { g.soften_all(j) }
         return
     }
+    let plain = if j.kind == 2 { g.draw.plain(j.shape) } else { Option<u32>.None }
     let ramps = j.shape.ramps()
     let strip = j.first >> 4
     while strip <= j.last >> 4 {
@@ -438,6 +439,16 @@ fn GsPort.carry_out(mut g: GsPort, j: Order) needs { std.Unsafe } {
             }
             if strip * 16 > first { first = strip * 16 }
             if strip * 16 + 15 < last { last = strip * 16 + 15 }
+        }
+        if j.kind == 2 && plain is .Some(color) {
+            g.count.pixels += ((j.p.1 - j.p.0 + 1) * (last - first + 1)).to_u64()
+            g.draw.fb.flood(g.vram, g.draw.fb_base, g.draw.bw, j.p, (first, last), to_frame(g.draw.fb, color))
+            if g.draw.z_write {
+                let z = (j.shape.z.at >> 24).to_u32()
+                g.draw.zb.flood(g.vram, g.draw.z_base, g.draw.bw, j.p, (first, last), if z > g.draw.z_max { g.draw.z_max } else { z })
+            }
+            strip = if g.hands > 1 { strip + 1 } else { (j.last >> 4) + 1 }
+            continue
         }
         let y = first & ~1
         while y <= last {

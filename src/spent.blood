@@ -8,14 +8,18 @@ pub const SPENT_VU: u64 = 1
 pub const SPENT_GS: u64 = 2
 pub const SPENT_IOP: u64 = 3
 pub const SPENT_SOUND: u64 = 4
-pub const SPENT_NAMES: [str; 5] = ["main processor", "vector units", "graphics", "second processor", "sound"]
+pub const SPENT_SHOW: u64 = 5
+pub const SPENT_NAMES: [str; 6] = ["main processor", "vector units", "graphics", "second processor", "sound", "window"]
+
+/// One picture: its number, then the microseconds of the whole and of each part.
+@derive(Copy) pub struct SpentRow { pub n: u64, pub us: [u64; 7] }
 
 pub struct Spent {
     pub on: bool = false
     part: u64 = 0
     since: u64 = 0
     /// Nanoseconds since the last picture.
-    pub ns: [u64; 5] = [0; 5]
+    pub ns: [u64; 6] = [0; 6]
 }
 
 /// The time from now on is `part`'s. Returns whose it was, to give it back.
@@ -25,24 +29,78 @@ pub fn Machine.spend(mut m: Machine, part: u64) -> u64 { if m.spent.on { m.spent
 @overflow(wrap)
 fn Spent.turn(mut s: Spent, part: u64) -> u64 {
     let now = std.perf.now_ns()
-    s.ns[s.part % 5] += now - s.since
+    s.ns[s.part % 6] += now - s.since
     s.since = now
     let was = s.part
     s.part = part
     was
 }
 
-/// One line for the picture that just ended, in microseconds: number, whole time, then each part.
+/// The picture that just ended.
 @overflow(wrap)
-pub fn Machine.spent_line(mut m: Machine, n: u64, mut out: std.bytes.Bytes) {
+pub fn Machine.spent_row(mut m: Machine, n: u64) -> SpentRow {
     let _ = m.spend(m.spent.part)
-    let all: u64 = 0
-    for x in m.spent.ns { all += x }
-    out.push_u64(n)
-    out.push_str(" ${all / 1000}")
-    for x in m.spent.ns { out.push_str(" ${x / 1000}") }
-    out.push_byte('\n')
-    m.spent.ns = [0; 5]
+    let r = SpentRow { n, us: [0; 7] }
+    for i in 0u64..6u64 {
+        r.us[0] += m.spent.ns[i] / 1000
+        r.us[i + 1] = m.spent.ns[i] / 1000
+    }
+    m.spent.ns = [0; 6]
+    r
+}
+/// Leaves out the time until now: it was only waited.
+pub fn Machine.spent_go_on(mut m: Machine) { if m.spent.on { m.spent.since = std.perf.now_ns() } }
+
+/// A line for each picture: number, whole, then the parts, in microseconds.
+pub fn spent_lines(rows: Vec<SpentRow>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for r in rows {
+        out.push_u64(r.n)
+        for x in r.us { out.push_str(" $x") }
+        out.push_byte('\n')
+    }
+    out
+}
+
+fn ms(us: u64) -> str {
+    let part = us % 1000 / 10
+    "${us / 1000}.${if part < 10 { "0" } else { "" }}$part"
+}
+fn wide(s: str, n: u64) -> str {
+    let out = s.clone()
+    while out.len() < n { out.push(" ") }
+    out
+}
+
+/// For each part of a run: the median of each column, and what 99 of 100 pictures stay under.
+pub fn spent_table(rows: Vec<SpentRow>, parts: Vec<(str, u64, u64)>) -> str {
+    let out = wide("ms, median (99%)", 18)
+    out.push(wide("whole", 18))
+    for name in SPENT_NAMES { out.push(wide(name, 18)) }
+    out.push("over 16.7 ms\n")
+    for (name, from, to) in parts {
+        out.push(wide(name, 18))
+        let count: u64 = 0
+        let over: u64 = 0
+        for r in rows {
+            if r.n >= from && r.n <= to {
+                count += 1
+                if r.us[0] > 16683 { over += 1 }
+            }
+        }
+        if count == 0 {
+            out.push("no pictures\n")
+            continue
+        }
+        for k in 0u64..7u64 {
+            let v: Vec<u64> = []
+            for r in rows { if r.n >= from && r.n <= to { v.push(r.us[k]) } }
+            v.sort()
+            out.push(wide("${ms(v[count / 2])} (${ms(v[count * 99 / 100])})", 18))
+        }
+        out.push("$over of $count\n")
+    }
+    out
 }
 
 /// Starts the clock.
