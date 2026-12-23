@@ -30,7 +30,9 @@ static CAMetalLayer *layer;
 static dispatch_queue_t presenter;   // waits for the display, so that the console doesn't
 static _Atomic uint32_t presenting;
 static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
-static _Atomic uint64_t missed;
+static _Atomic uint64_t missed;       // pictures left out, 21 bits for each reason: two were on their way,
+                                     // the display gave no place, there was no memory for it
+enum { BUSY = 0, NO_PLACE = 21, NO_PAGE = 42 };
 
 static NSString *const shader =
     @"#include <metal_stdlib>\nusing namespace metal;\n"
@@ -203,7 +205,7 @@ void bcsx2_app_end(void) { dispatch_async(dispatch_get_main_queue(), ^{ stop(); 
 static void present(id<MTLTexture> page) {
   @autoreleasepool {
     id<CAMetalDrawable> to = atomic_load(&closing) ? nil : [layer nextDrawable];
-    if (!to) { atomic_fetch_add(&missed, 1); atomic_fetch_sub(&presenting, 1); return; }
+    if (!to) { atomic_fetch_add(&missed, 1ull << NO_PLACE); atomic_fetch_sub(&presenting, 1); return; }
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = to.texture;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -228,7 +230,7 @@ void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) {
   static uint32_t turn;
   if (!w || !h || !draw || atomic_load(&closing)) return;
   // Two may be on their way. A third means that the display doesn't take them: leave it out, and say so.
-  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1); return; }
+  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1ull << BUSY); return; }
   @autoreleasepool {
     uint32_t n = turn++ % 3;
     if (!pages[n] || pages[n].width != w || pages[n].height != h) {
@@ -248,7 +250,7 @@ void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h
   static id<MTLBuffer> memory[3];
   static id<MTLTexture> ready[3];
   if (!commands || !w || !h || !draw || atomic_load(&closing)) return;
-  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1); return; }
+  if (atomic_load(&presenting) >= 2) { atomic_fetch_add(&missed, 1ull << BUSY); return; }
   @autoreleasepool {
     int n = 0;
     while (n < 2 && memory[n] && (uint64_t)memory[n].contents != at) n++;
@@ -261,7 +263,7 @@ void bcsx2_app_show_after(uint64_t commands, uint64_t at, uint32_t w, uint32_t h
       ready[n] = [memory[n] newTextureWithDescriptor:d offset:0 bytesPerRow:row * 4];
     }
     id<MTLTexture> page = ready[n];
-    if (!page) { atomic_fetch_add(&missed, 1); return; }
+    if (!page) { atomic_fetch_add(&missed, 1ull << NO_PAGE); return; }
     atomic_fetch_add(&presenting, 1);
     [(__bridge id<MTLCommandBuffer>)(void *)commands addCompletedHandler:^(id<MTLCommandBuffer> c) { dispatch_async(presenter, ^{ present(page); }); }];
   }
