@@ -66,7 +66,9 @@ fn Asm.jump_unordered(mut a: Asm) -> u32 {
 
 // ---- The console's float registers in ours. Number 32 is the accumulator.
 
-const F_POOL: u64 = 10
+const F_MOST: u64 = 10
+/// x86-64 needs some of its 16 for whole 128-bit registers.
+fn Work.f_pool(w: Work) -> u64 { if w.a.arm { 10 } else { 6 } }
 /// The first of them on each processor; the ones below are for passing values on.
 fn Work.f_host(w: Work, k: u64) -> u32 { if w.a.arm { k.to_u32() + 16 } else { k.to_u32() + 6 } }
 fn f_at(g: u32) -> u32 { if g == 32 { 680 } else { AT_FPR + g * 4 } }
@@ -76,7 +78,7 @@ fn Work.f_hold(mut w: Work, g: u32, filled: bool) -> u32 {
     w.clock += 1
     let best: u64 = 0
     let oldest = 0xffffffffu32
-    for k in 0..F_POOL {
+    for k in 0..w.f_pool() {
         if w.h.f_owner[k].to_u32() == g + 1 {
             w.h.f_used[k] = w.clock
             return w.f_host(k)
@@ -105,7 +107,7 @@ fn Work.f_write(mut w: Work, g: u32) -> u32 {
 }
 @overflow(wrap)
 fn Work.f_store_all(mut w: Work) {
-    for k in 0..F_POOL {
+    for k in 0..F_MOST {
         if w.h.f_owner[k] == 0 { continue }
         let g = (w.h.f_owner[k] - 1).to_u32()
         if (w.h.f_dirty >> g.to_u64()) & 1 != 0 { w.a.f_put(w.f_host(k), f_at(g)) }

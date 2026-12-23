@@ -89,6 +89,7 @@ fn Work.part(mut w: Work, op: u32) {
 /// A result that needs the old value of its register.
 fn Work.write_over(mut w: Work, g: u32) -> u32 {
     let host = w.read(g)
+    w.q_release(g, false)
     w.h.dirty |= 1u32 << g
     w.h.known &= ~(1u32 << g)
     host
@@ -167,8 +168,8 @@ fn Work.division(mut w: Work, op: u32) {
     w.a.aim(done, end)
     w.a.sign32(x, x)
     w.a.sign32(y, y)
-    w.a.put64(x, AT_LO)
-    w.a.put64(y, AT_HI)
+    w.a.put64(x, AT_LO + w.upper)
+    w.a.put64(y, AT_HI + w.upper)
 }
 fn Asm.zero32(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x2a0003e0 | (s << 16) | d) } else { a.xr(false, 0x89, s, d) } }
 

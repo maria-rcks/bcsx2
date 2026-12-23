@@ -36,6 +36,9 @@ pub struct Vu {
     q_flags: u32 = 0
     p_new: u32 = 0
     p_at: u64 = 0
+    /// Room for machine code, and the numbers it needs, each four times.
+    spare: [u32; 64] = [0; 64]
+    numbers: [u32; 32] = VU_NUMBERS
     /// 0 or 1.
     pub which: u32
     /// The instruction to run now and the one after it, counted in pairs of 8 bytes.
@@ -94,6 +97,21 @@ pub const VU_RUNNING: u32 = 620
 pub const VU_Q_NEW: u32 = 624
 /// 64 bits, 0 when no quotient is on its way.
 pub const VU_Q_AT: u32 = 632
+const VU_SPARE: u32 = 656
+const VU_23: u32 = 912
+const VU_LIMIT: u32 = 928
+const VU_MANTISSA: u32 = 944
+const VU_HIDDEN: u32 = 960
+const VU_126: u32 = 976
+const VU_ONE: u32 = 992
+/// The powers of two of the fixed-point formats, down and up, one word each.
+const VU_DOWN: u32 = 1008
+const VU_UP: u32 = 1024
+const VU_NUMBERS: [u32; 32] = [
+    23, 23, 23, 23, 0x7f7ffffe, 0x7f7ffffe, 0x7f7ffffe, 0x7f7ffffe, 0x7fffff, 0x7fffff, 0x7fffff, 0x7fffff,
+    0x800000, 0x800000, 0x800000, 0x800000, 126, 126, 126, 126, 1, 1, 1, 1,
+    0x3f800000, 0x3d800000, 0x39800000, 0x38000000, 0x3f800000, 0x41800000, 0x45800000, 0x47000000
+]
 
 pub fn Vu.new(which: u32) -> Vu {
     let v = Vu { which }
