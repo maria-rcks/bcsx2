@@ -92,7 +92,8 @@ fn Asm.vu_negate(mut a: Asm, v: u32) {
     a.q(.Xor, 2, v, v, 4)
 }
 
-/// Leaves when a field of v2 is at the limit of the host's numbers: the console's go further.
+/// Leaves when a field of v2 is at the limit of the host's numbers: the console's go further. A lost
+/// carry may have taken one off the largest.
 fn Asm.vu_check_limit(mut a: Asm, state: u32, mask: u32, mut made: VuMade) {
     a.q_shift(.Left, 2, 3, 2, 1)
     a.q_shift(.Right, 2, 3, 3, 1)
