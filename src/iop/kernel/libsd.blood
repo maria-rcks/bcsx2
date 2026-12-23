@@ -1,0 +1,376 @@
+/// The sound library of the console's ROM (`libsd`): it only writes the sound chip's registers, and tells
+/// modules when a transfer is over.
+namespace bcsx2
+
+pub struct SdLibrary {
+    /// For each half: functions for the end of a transfer, with and without an argument of their own.
+    done: [LineHandler; 2] = [LineHandler {}; 2]
+    callback: [u32; 2] = [0; 2]
+    irq: LineHandler = LineHandler {}
+    irq_callback: u32 = 0
+    /// A transfer in blocks: address, size of a block, which of the two runs, and whether it goes round.
+    block_at: [u32; 2] = [0; 2]
+    block_size: [u32; 2] = [0; 2]
+    block: [u32; 2] = [0; 2]
+    loops: [bool; 2] = [false; 2]
+    blocks: [bool; 2] = [false; 2]
+    /// A transfer for voices hasn't ended.
+    moving: [bool; 2] = [false; 2]
+    effect: [[u32; 5]; 2] = [[0; 5]; 2]
+    spdif: u32 = 0
+}
+pub fn SdLibrary.new() -> SdLibrary { SdLibrary {} }
+
+const SOUND: u32 = 0x1f900000
+/// Where each kind of value begins, for the number in the upper half of a name.
+const SD_AT: [u32; 35] = [
+    0, 2, 4, 6, 8, 10, 12, 14, 0x198, 0x760, 0x762, 0x764, 0x766, 0x768, 0x76a, 0x76c, 0x76e, 0x770, 0x772
+    0x180, 0x184, 0x1a0, 0x1a4, 0x340, 0x188, 0x18c, 0x190, 0x194, 0x2e0, 0x33c, 0x1a8, 0x19c, 0x1c0, 0x1c4, 0x1c8,
+]
+/// Bytes that each kind of reverb needs.
+const REVERB_SIZES: [u32; 10] = [0x10, 0x26c0, 0x1f40, 0x4840, 0x6fe0, 0xade0, 0xf6c0, 0x18040, 0x18040, 0x3c00]
+
+/// The register that a name stands for: bit 0 is the half, bits 1 to 5 the voice.
+@overflow(wrap)
+fn sd_register(name: u32) -> u32 {
+    let kind = (name >> 8) & 0xff
+    if kind >= 35 { return SOUND + 0x7f0 }
+    let half = (name & 1) * (if kind >= 9 && kind <= 18 { 40 } else { 0x400 })
+    let voice = ((name >> 1) & 31) * (if kind < 8 { 16 } else if kind >= 32 { 12 } else { 0 })
+    SOUND + SD_AT[kind.to_u64()] + half + voice
+}
+fn Machine.sd_put(mut m: Machine, at: u32, x: u32) needs { std.Unsafe, Host } { m.spu_write(at, x & 0xffff, 2) }
+fn Machine.sd_get(mut m: Machine, at: u32) -> u32 needs { std.Unsafe, Host } { m.spu_read(at, 2) }
+
+@overflow(wrap)
+fn Machine.sd_set_address(mut m: Machine, name: u32, x: u32) needs { std.Unsafe, Host } {
+    let at = sd_register(name)
+    m.sd_put(at, x >> 17)
+    if ((name >> 8) & 0xff) != 0x1d { m.sd_put(at + 2, x >> 1) }
+}
+@overflow(wrap)
+fn Machine.sd_address(mut m: Machine, name: u32) -> u32 needs { std.Unsafe, Host } {
+    let at = sd_register(name)
+    let top = m.sd_get(at) << 17
+    top | (if ((name >> 8) & 0xff) == 0x1d { 0x1ffff } else { m.sd_get(at + 2) << 1 })
+}
+
+const SD_BITS: [u32; 4] = [7, 6, 14, 8]
+@overflow(wrap)
+fn Machine.sd_attribute(mut m: Machine, name: u32, x: Option<u32>) -> u32 needs { std.Unsafe, Host } {
+    let at = SOUND + 0x19a + (name & 1) * 0x400
+    let was = m.sd_get(at)
+    let what = name & 0xe
+    if what == 10 {
+        if x is .Some(x) { m.iop.k.services.sd.spdif = x }
+        return m.iop.k.services.sd.spdif
+    }
+    let shift = if what == 8 { 8 } else { SD_BITS[(((what >> 1) - 1) & 3).to_u64()] }
+    let mask = if what == 8 { 0x3fu32 } else { 1u32 }
+    if x is .Some(x) { m.sd_put(at, (was & ~(mask << shift)) | ((x & mask) << shift)) }
+    (was >> shift) & mask
+}
+
+/// The pitch for a note, when a sample was recorded at another one.
+@overflow(wrap)
+fn note_to_pitch(center: u32, center_fine: u32, note: u32, fine: u32) -> u32 {
+    let all = (note.to_i32() - center.to_i32()) * 128 + sx16(fine.to_u16()).to_i32() + center_fine.to_i32() + 1536 * 64
+    if all < 0 { return 0 }
+    let octave = all.to_u32() / 1536
+    let rest = (all.to_u32() % 1536).to_u64()
+    let x = (HALF_TONES[rest / 128] * FINE_TONES[rest % 128]) >> 16
+    if octave >= 66 { return (x << (octave - 66)) & 0xffff }
+    let by = 66 - octave
+    if by > 20 { 0 } else { (x + (1u32 << (by - 1))) >> by }
+}
+/// The note whose pitch comes closest to `pitch` from below: half tone in the upper byte, and its 128ths.
+@overflow(wrap)
+fn pitch_to_note(center: u32, center_fine: u32, pitch: u32) -> u32 {
+    let want = if pitch > 0x3fff { 0x3fffu32 } else { pitch }
+    let best: u32 = 0
+    let step: u32 = 1536 * 16
+    while step > 0 {
+        let at = best + step
+        if at < 1536 * 16 && note_to_pitch(12 * 12, 0, at / 128, at % 128) <= want { best = at }
+        step = step / 2
+    }
+    let all = best + center * 128 + center_fine - 12 * 12 * 128
+    ((all / 128) << 8 | (all % 128) & 0x7e) & 0xfffe
+}
+
+@overflow(wrap)
+fn Machine.sd_effect(mut m: Machine, c: u32, mode: u32, delay: u32, feedback: u32) needs { std.Unsafe, Host } {
+    let core = SOUND + c * 0x400
+    let kind = mode & 0xff
+    let end = (m.sd_get(core + 0x33c) << 17) | 0x1ffff
+    let from = end + 1 - REVERB_SIZES[kind.to_u64()]
+    let attr = m.sd_get(core + 0x19a)
+    m.sd_put(core + 0x19a, attr & 0xff7f)
+    let v: [u32; 32] = [0; 32]
+    if kind > 0 { for i in 0u64..32u64 { v[i] = REVERBS[kind.to_u64() - 1][i].to_u32() } }
+    if kind == 7 || kind == 8 {
+        // Echo and delay have a length and a strength of their own.
+        let long = (delay + 1) << 5
+        v[7] = ((feedback << 7) + feedback) << 1
+        v[10] = (long << 1) - v[0]
+        v[11] = long - v[1]
+        v[16] = v[17] + long
+        v[12] = v[13] + long
+        v[27] = v[29] + long
+        v[26] = v[28] + long
+    }
+    for i in 0u32..2u32 { m.sd_wide(core + 0x2e4 + i * 4, v[i.to_u64()]) }
+    for i in 0u32..20u32 { m.sd_wide(core + 0x2ec + i * 4, v[10 + i.to_u64()]) }
+    let volumes = SOUND + 0x774 + c * 40
+    for i in 0u32..8u32 { m.sd_put(volumes + i * 2, v[2 + i.to_u64()]) }
+    for i in 0u32..2u32 { m.sd_put(volumes + 16 + i * 2, v[30 + i.to_u64()]) }
+    m.sd_put(core + 0x2e0, from >> 17)
+    m.sd_put(core + 0x2e2, from >> 1)
+    if (mode & 0x100) != 0 { m.sd_clear(from, end) }
+    m.sd_put(core + 0x19a, attr)
+}
+/// An address of the reverb, that the tables have in steps of 8 bytes.
+fn Machine.sd_wide(mut m: Machine, at: u32, x: u32) needs { std.Unsafe, Host } {
+    m.sd_put(at, (x & 0xffff) >> 14)
+    m.sd_put(at + 2, x << 2)
+}
+fn Machine.sd_clear(mut m: Machine, from: u32, end: u32) needs { std.Unsafe, Host } {
+    m.spu_catch_up()
+    for i in from / 2..=end / 2 { m.iop.spu.ram[(i & 0xfffff).to_u64()] = 0 }
+}
+
+@overflow(wrap)
+fn Machine.sd_start(mut m: Machine) needs { std.Unsafe, Host } {
+    m.iop.k.services.sd = SdLibrary.new()
+    for c in 0u32..2u32 {
+        let core = SOUND + c * 0x400
+        m.sd_put(core + 0x1b0, 0)
+        m.sd_put(core + 0x19a, if c == 0 { 0xc000 } else { 0xc001 })
+        for r in [0x188u32, 0x18cu32, 0x190u32, 0x194u32] {
+            m.sd_put(core + r, 0xffff)
+            m.sd_put(core + r + 2, 0xff)
+        }
+        m.sd_put(core + 0x1a4, 0xffff)
+        m.sd_put(core + 0x1a6, 0xff)
+        m.sd_put(core + 0x198, if c == 0 { 0xff0 } else { 0xffc })
+        m.sd_put(core + 0x33c, 14 + c)
+        for r in 0u32..8u32 { m.sd_put(SOUND + 0x760 + c * 40 + r * 2, if c == 1 && (r == 4 || r == 5) { 0x7fff } else { 0 }) }
+        for r in [0x180u32, 0x182u32, 0x184u32, 0x186u32] { m.sd_put(core + r, 0) }
+    }
+    for line in [0x24u32, 0x28u32, 9u32] { let _ = m.line_switch(line, true) }
+}
+
+/// Starts the DMA channel of half `c`.
+@overflow(wrap)
+fn Machine.sd_dma(mut m: Machine, c: u32, at: u32, bytes: u32, write: bool) needs { std.Unsafe, Host } {
+    let i: u64 = if c == 0 { 4 } else { 7 }
+    m.iop.ch[i].madr = at & 0xffffff
+    m.iop.ch[i].bcr = (((bytes + 63) / 64) << 16) | 0x10
+    m.iop.ch[i].chcr = 0x1000200 | (if write { 1 } else { 0 })
+    m.spu_dma(c.to_u64())
+}
+
+/// Line 0x24 or 0x28, a transfer, or line 9, the chip itself, when no module has a function for it.
+@overflow(wrap)
+fn Machine.sound_line(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
+    if line == 9 {
+        let told = (m.sd_get(SOUND + 0x7c2) >> 2) & 3
+        for c in 0u32..2u32 { if ((told >> c) & 1) != 0 { m.sd_put(SOUND + 0x19a + c * 0x400, m.sd_get(SOUND + 0x19a + c * 0x400) & 0xffbf) } }
+        let h = m.iop.k.services.sd.irq
+        if h.entry != 0 { m.iop.k.calls.push_back(IrqCall { entry: h.entry, a0: told, a1: h.arg }) } else if m.iop.k.services.sd.irq_callback != 0 {
+            m.iop.k.calls.push_back(IrqCall { entry: m.iop.k.services.sd.irq_callback })
+        }
+        return
+    }
+    if line != 0x24 && line != 0x28 { return }
+    let c: u64 = if line == 0x24 { 0 } else { 1 }
+    let core = SOUND + c.to_u32() * 0x400
+    if m.iop.k.services.sd.blocks[c] {
+        if m.iop.k.services.sd.loops[c] {
+            m.iop.k.services.sd.block[c] = m.iop.k.services.sd.block[c] ^ 1
+            m.sd_dma(c.to_u32(), m.iop.k.services.sd.block_at[c] + m.iop.k.services.sd.block[c] * m.iop.k.services.sd.block_size[c], m.iop.k.services.sd.block_size[c], true)
+        } else {
+            m.iop.k.services.sd.blocks[c] = false
+            m.sd_put(core + 0x1b0, 0)
+        }
+    } else {
+        m.sd_put(core + 0x19a, m.sd_get(core + 0x19a) & 0xffcf)
+        m.iop.k.services.sd.moving[c] = false
+        m.threads_wake(ON_SOUND, c.to_u32())
+    }
+    let h = m.iop.k.services.sd.done[c]
+    if h.entry != 0 { m.iop.k.calls.push_back(IrqCall { entry: h.entry, a0: c.to_u32(), a1: h.arg }) } else if m.iop.k.services.sd.callback[c] != 0 {
+        m.iop.k.calls.push_back(IrqCall { entry: m.iop.k.services.sd.callback[c] })
+    }
+}
+
+/// `sceSdBlockTrans`: streams from memory, once or round and round in two halves.
+@overflow(wrap)
+fn Machine.sd_block(mut m: Machine, c: u32, mode: u32, at: u32, bytes: u32, start: u32) -> u32 needs { std.Unsafe, Host } {
+    let i = c.to_u64()
+    let core = SOUND + c * 0x400
+    let ch: u64 = if c == 0 { 4 } else { 7 }
+    if (mode & 3) == 2 {
+        let was = m.sd_block_state(c)
+        m.iop.ch[ch].chcr &= 0xfeffffff
+        m.sd_put(core + 0x1b0, 0)
+        m.iop.k.services.sd.blocks[i] = false
+        return was
+    }
+    if (mode & 3) == 1 {
+        m.miss("iop.libsd.block.read")
+        return err(1)
+    }
+    if (m.iop.ch[ch].chcr & 0x1000000) != 0 || (m.sd_get(core + 0x19a) & 0x30) != 0 { return err(1) }
+    let loops = (mode & 0x10) != 0
+    let size = if loops { bytes / 2 } else { bytes }
+    let skip = if (mode & 3) == 3 && start != 0 { start - at } else { 0 }
+    m.iop.k.services.sd.block[i] = 0
+    if skip >= size && skip != 0 {
+        if !loops { return err(1) }
+        skip -= size
+        m.iop.k.services.sd.block[i] = 1
+    }
+    skip &= 0xfffffc00
+    m.iop.k.services.sd.block_at[i] = at
+    m.iop.k.services.sd.block_size[i] = size
+    m.iop.k.services.sd.loops[i] = loops
+    m.iop.k.services.sd.blocks[i] = true
+    m.sd_put(core + 0x1b0, 1u32 << c)
+    m.sd_dma(c, at + m.iop.k.services.sd.block[i] * size + skip, size - skip, true)
+    0
+}
+/// Which of the two halves runs, above the address where the channel stands.
+fn Machine.sd_block_state(mut m: Machine, c: u32) -> u32 needs { std.Unsafe, Host } {
+    m.spu_catch_up()
+    let at = if m.iop.k.services.sd.blocks[c.to_u64()] { m.iop.ch[if c == 0 { 4 } else { 7 }].madr } else { 0 }
+    (m.iop.k.services.sd.block[c.to_u64()] << 24) | (at & 0xffffff)
+}
+
+/// One line of a list of orders. Its answer, or `.None` for an order that doesn't exist.
+@overflow(wrap)
+fn Machine.sd_order(mut m: Machine, what: u32, name: u32, x: u32, answers: u32) -> Option<u32> needs { std.Unsafe, Host } {
+    match what {
+        1 => m.sd_put(sd_register(name), x)
+        2 => {
+            m.sd_put(sd_register(name), x)
+            m.sd_put(sd_register(name) + 2, x >> 16)
+        }
+        3 => m.sd_set_address(name, x)
+        4 => { let _ = m.sd_attribute(name, .Some(x)) }
+        5 => {}
+        6 => { let _ = m.sif_send(x, [name.to_u8(), (name >> 8).to_u8(), 0, 0], false) }
+        7 => {
+            let data = m.iop_take(answers, name)
+            let _ = m.sif_send(x, move data, false)
+        }
+        0x11 => return .Some(m.sd_get(sd_register(name)))
+        0x12 => return .Some(m.sd_get(sd_register(name)) | (m.sd_get(sd_register(name) + 2) << 16))
+        0x13 => return .Some(m.sd_address(name))
+        0x14 => return .Some(m.sd_attribute(name, .None))
+        _ => return .None
+    }
+    .Some(0)
+}
+
+@overflow(wrap)
+fn Machine.lib_libsd(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
+    let r = m.iop.cpu
+    let a0 = r.r[4]
+    let a1 = r.r[5]
+    let a2 = r.r[6]
+    let a3 = r.r[7]
+    let c = a0 & 1
+    let i = c.to_u64()
+    let core = SOUND + c * 0x400
+    let fifth = m.iop_word(r.r[29] + 16)
+    match n {
+        2 => m.iop_ret(0)
+        4 => {
+            m.sd_start()
+            m.iop_ret(0)
+        }
+        5 => m.sd_put(sd_register(a0), a1)
+        6 => m.iop_ret(m.sd_get(sd_register(a0)))
+        7 => { let _ = m.sd_order(2, a0, a1, 0) }
+        8 => m.iop_ret(m.sd_order(0x12, a0, 0, 0) ?? 0)
+        9 => m.sd_set_address(a0, a1)
+        10 => m.iop_ret(m.sd_address(a0))
+        11 => { let _ = m.sd_attribute(a0, .Some(a1)) }
+        12 => m.iop_ret(m.sd_attribute(a0, .None))
+        13 => m.iop_ret(note_to_pitch(a0 & 0xffff, a1 & 0xffff, a2 & 0xffff, a3 & 0xffff))
+        14 => m.iop_ret(pitch_to_note(a0 & 0xffff, a1 & 0xffff, a2 & 0xffff))
+        // Lists of orders. In the second kind voice 31 stands for every voice in a mask.
+        15 | 16 => {
+            let count: u32 = 0
+            for k in 0u32..a2 {
+                let head = m.iop_word(a0 + k * 8)
+                let x = m.iop_word(a0 + k * 8 + 4)
+                let all = n == 16 && ((head >> 16) & 0x3e) == 0x3e && (head & 0xf) != 2 && (head & 0xf) != 4
+                for v in 0u32..(if all { 24u32 } else { 1u32 }) {
+                    if all && ((fifth >> v) & 1) == 0 { continue }
+                    let name = if all { ((head >> 16) & 0xffc1) | (v << 1) } else { head >> 16 }
+                    let .Some(y) = m.sd_order(head & 0xffff, name, x, a1) else { return m.iop_ret(0 - 1 - count) }
+                    if a1 != 0 { m.iop_set_word(a1 + count * 4, y) }
+                    count += 1
+                }
+            }
+            m.iop_ret(count)
+        }
+        17 => {
+            if m.iop.k.services.sd.moving[i] || m.iop.k.services.sd.blocks[i] { return m.iop_ret(err(1)) }
+            m.sd_put(core + 0x1a8, a3 >> 17)
+            m.sd_put(core + 0x1aa, a3 >> 1)
+            m.iop_ret(fifth)
+            if (a1 & 8) != 0 {
+                // Without the channel: the words go through a register, and it is done at once.
+                for k in 0u32..fifth / 2 { m.sd_put(core + 0x1ac, m.iop_word((a2 + k * 2) & 0xfffffffc) >> (((a2 + k * 2) & 2) * 8)) }
+                return
+            }
+            let write = (a1 & 3) == 0
+            m.sd_put(core + 0x19a, (m.sd_get(core + 0x19a) & 0xffcf) | (if write { 0x20 } else { 0x30 }))
+            m.iop.k.services.sd.moving[i] = true
+            m.sd_dma(c, a2, fifth, write)
+        }
+        18 => m.iop_ret(m.sd_block(c, a1, a2, a3, fifth))
+        19 => {
+            m.iop_ret(if m.iop.k.services.sd.moving[i] && (a1 & 1) == 0 { 0 } else { 1 })
+            if m.iop.k.services.sd.moving[i] && (a1 & 1) != 0 { m.block_iop(ON_SOUND, c) }
+        }
+        20 => m.iop_ret(m.sd_block_state(c))
+        21 => {
+            m.iop_ret(m.iop.k.services.sd.callback[i])
+            m.iop.k.services.sd.callback[i] = a1
+        }
+        22 => {
+            m.iop_ret(m.iop.k.services.sd.irq_callback)
+            m.iop.k.services.sd.irq_callback = a0
+        }
+        // Half, kind, depth of both sides, length and strength.
+        23 => {
+            let mode = m.iop_word(a1 + 4)
+            if (mode & 0xff) > 9 { return m.iop_ret(err(1)) }
+            for k in 0u32..5u32 { m.iop.k.services.sd.effect[i][k.to_u64()] = m.iop_word(a1 + k * 4) }
+            m.sd_effect(c, mode, m.iop_word(a1 + 12), m.iop_word(a1 + 16))
+            m.sd_put(SOUND + 0x764 + c * 40, m.iop_word(a1 + 8))
+            m.sd_put(SOUND + 0x766 + c * 40, m.iop_word(a1 + 8) >> 16)
+            m.iop_ret(0)
+        }
+        24 => for k in 0u32..5u32 { m.iop_set_word(a1 + k * 4, m.iop.k.services.sd.effect[i][k.to_u64()]) }
+        25 => {
+            if a2 > 9 { return m.iop_ret(err(1)) }
+            let end = (m.sd_get(core + 0x33c) << 17) | 0x1ffff
+            m.sd_clear(end + 1 - REVERB_SIZES[a2.to_u64()], end)
+            m.iop_ret(0)
+        }
+        26 => {
+            m.iop_ret(m.iop.k.services.sd.done[i].entry)
+            m.iop.k.services.sd.done[i] = LineHandler { entry: a1, arg: a2 }
+        }
+        27 => {
+            m.iop_ret(m.iop.k.services.sd.irq.entry)
+            m.iop.k.services.sd.irq = LineHandler { entry: a0, arg: a1 }
+        }
+        _ => m.iop_unknown(25, n)
+    }
+}

@@ -90,8 +90,6 @@ pub struct IopKernel {
 pub const SOFT_ALARM: u32 = 1
 pub const SOFT_SIF: u32 = 2
 pub const SOFT_DISC: u32 = 4
-pub const SOFT_SOUND: u32 = 8
-pub const SOFT_TIMER: u32 = 16
 
 pub fn IopKernel.new() -> IopKernel {
     let lines: Vec<LineHandler> = []
@@ -312,7 +310,6 @@ fn Machine.irq_next(mut m: Machine) needs { std.Unsafe, Host } {
             if (soft & SOFT_ALARM) != 0 { m.alarms_ring() }
             if (soft & SOFT_SIF) != 0 { m.sif_command_arrived() }
             if (soft & SOFT_DISC) != 0 { m.disc_tells() }
-            if (soft & SOFT_SOUND) != 0 { m.sound_tells() }
             continue(true)
         }
         let lines = m.iop.i_stat & m.iop.i_mask
@@ -349,9 +346,9 @@ fn Machine.irq_line(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
     if line >= 14 && line <= 16 { m.timer_tells((line - 11).to_u64()) }
     m.irq_call(line)
 }
-fn Machine.irq_call(mut m: Machine, line: u32) {
+fn Machine.irq_call(mut m: Machine, line: u32) needs { std.Unsafe, Host } {
     let h = m.iop.k.lines[(line & 63).to_u64()]
-    if h.entry != 0 { m.iop.k.calls.push_back(IrqCall { entry: h.entry, a0: h.arg, kind: .Line, x: line }) }
+    if h.entry != 0 { m.iop.k.calls.push_back(IrqCall { entry: h.entry, a0: h.arg, kind: .Line, x: line }) } else { m.sound_line(line) }
 }
 /// Calls `entry` in an interrupt, as soon as one is allowed.
 pub fn Machine.irq_later(mut m: Machine, entry: u32, a0: u32, a1: u32) {

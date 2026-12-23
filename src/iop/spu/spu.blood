@@ -1,0 +1,427 @@
+/// The sound chip (SPU2): two halves of 24 voices, 2 MB of its own memory, streams from the second
+/// processor and 48000 samples in a second. It is brought up to date whenever somebody looks at it.
+namespace bcsx2
+
+/// Cycles of the second processor in one sample.
+const SAMPLE: u64 = 768
+
+pub struct Core {
+    voices: Vec<Voice>
+    pub attr: u32 = 0
+    /// Voices that bend their pitch, that give noise, and that go to each side directly and into the reverb.
+    pmon: u32 = 0
+    noisy: u32 = 0
+    dry: [u32; 2] = [0; 2]
+    wet: [u32; 2] = [0; 2]
+    mmix: u32 = 0
+    irq_at: u32 = 0
+    ended: u32 = 0
+    to: u32 = 0
+    /// A transfer is on its way until then.
+    busy_until: u64 = 0
+    pub stream: u32 = 0
+    main: [Volume; 2] = [Volume {}; 2]
+    /// Volumes of the reverb, of the other half's sound and of the stream.
+    effect: [i32; 2] = [0; 2]
+    other: [i32; 2] = [0; 2]
+    input: [i32; 2] = [0; 2]
+    reverb: Reverb = Reverb {}
+    /// Which halves of the stream's buffer hold something that wasn't heard yet, and which is filled next.
+    fresh: [bool; 2] = [false; 2]
+    fill: u64 = 0
+    noise: i32 = 1
+    noise_timer: i32 = 0
+}
+pub struct Spu {
+    ram: Vec<u16>
+    cores: Vec<Core>
+    /// Registers that only remember, and the ones that are read as they were written.
+    regs: Vec<u16>
+    /// When the next sample is due, and the place in the small rings of the memory.
+    at: u64 = 0
+    ring: u32 = 0
+    /// Halves that asked for an interrupt: bits 2 and 3 of a register.
+    told: u32 = 0
+    /// What it plays: left and right, 16 bits each.
+    pub out: std.bytes.Bytes
+    /// Keep what it plays for whoever takes it.
+    pub keep: bool = false
+}
+
+pub fn Spu.new() -> Spu {
+    let cores: Vec<Core> = []
+    for _c in 0..2 { cores.push(Core { voices: Vec.filled(24, Voice {}) }) }
+    Spu { ram: Vec.filled(0x100000, 0u16), cores: move cores, regs: Vec.filled(1024, 0u16), out: std.bytes.Bytes.new() }
+}
+
+/// Notes that memory from `at` on was touched, `n` steps of 16 bits.
+@inline @overflow(wrap)
+fn Spu.touch(mut s: Spu, at: u32, n: u32) {
+    for c in 0u64..2u64 { if (s.cores[c].attr & 0x40) != 0 && s.cores[c].irq_at - at < n { s.told |= 4u32 << c.to_u32() } }
+}
+
+/// The next sample of everything.
+@overflow(wrap)
+fn Spu.tick(mut s: Spu) {
+    let ring = s.ring
+    let armed = ((s.cores[0].attr | s.cores[1].attr) & 0x40) != 0
+    if armed {
+        // The small rings at the start of the memory: voices 1 and 3, both mixes, and the streams.
+        for c in 0u64..2u64 {
+            let at = s.cores[c].irq_at
+            if (s.cores[c].attr & 0x40) != 0 && at >= 0x400 && at < 0x2800 && (at & 0x1ff) == ring { s.told |= 4u32 << c.to_u32() }
+        }
+    }
+    let from: [i32; 2] = [0; 2]
+    for c in 0u64..2u64 {
+        let base = 0x400 + c * 0x800 + ring.to_u64()
+        let dry: [i32; 2] = [0; 2]
+        let wet: [i32; 2] = [0; 2]
+        s.cores[c].noise_step()
+        let before: i32 = 0
+        for i in 0u64..24u64 {
+            let bit = 1u32 << i.to_u32()
+            if s.cores[c].voices[i].phase == 0 && !armed {
+                s.cores[c].voices[i].out = 0
+                before = 0
+                continue
+            }
+            if s.cores[c].voices[i].at >= 28 {
+                s.touch(s.cores[c].voices[i].next & 0xffff8, 8)
+                s.cores[c].voices[i].at -= 28
+                if s.cores[c].voices[i].unpack(s.ram) { s.cores[c].ended |= bit }
+            }
+            let bend = if (s.cores[c].pmon & bit) != 0 && i > 0 { before + 0x8000 } else { 0x8000 }
+            let noise: Option<i32> = if (s.cores[c].noisy & bit) != 0 { .Some(s.cores[c].noise) } else { .None }
+            let x = s.cores[c].voices[i].sample(bend, noise)
+            s.cores[c].voices[i].envelope()
+            before = x
+            for side in 0u64..2u64 {
+                let y = times(x, s.cores[c].voices[i].volume[side].level)
+                if (s.cores[c].dry[side] & bit) != 0 { dry[side] += y }
+                if (s.cores[c].wet[side] & bit) != 0 { wet[side] += y }
+                s.cores[c].voices[i].volume[side].move_on()
+            }
+            if i == 1 { s.ram[base] = x.to_u16() }
+            if i == 3 { s.ram[base + 0x200] = x.to_u16() }
+        }
+        let stream: [i32; 2] = [0; 2]
+        let half = (ring >> 8).to_u64()
+        if s.cores[c].fresh[half] {
+            for side in 0u64..2u64 { stream[side] = times(sx16(s.ram[0x2000 + c * 0x400 + side * 0x200 + ring.to_u64()]).to_i32(), s.cores[c].input[side]) }
+        }
+        let mix = s.cores[c].mmix
+        let sum: [i32; 2] = [0; 2]
+        let send: [i32; 2] = [0; 2]
+        for side in 0u64..2u64 {
+            let k = side.to_u32()
+            let far = times(from[side], s.cores[c].other[side])
+            sum[side] = clamp16((if (mix & (0x800 >> k)) != 0 { clamp16(dry[side]) } else { 0 }) + (if (mix & (0x80 >> k)) != 0 { stream[side] } else { 0 })
+                + (if (mix & (8 >> k)) != 0 { far } else { 0 }))
+            send[side] = clamp16((if (mix & (0x200 >> k)) != 0 { clamp16(wet[side]) } else { 0 }) + (if (mix & (0x20 >> k)) != 0 { stream[side] } else { 0 })
+                + (if (mix & (2 >> k)) != 0 { far } else { 0 }))
+        }
+        let rings = 0x1000 + c * 0x800 + ring.to_u64()
+        s.ram[rings] = sum[0].to_u16()
+        s.ram[rings + 0x200] = sum[1].to_u16()
+        let (l, r) = s.cores[c].reverb.run(mut s.ram, send[0], send[1], (s.cores[c].attr & 0x80) != 0)
+        s.ram[rings + 0x400] = l.to_u16()
+        s.ram[rings + 0x600] = r.to_u16()
+        for side in 0u64..2u64 {
+            let whole = clamp16(sum[side] + times(if side == 0 { l } else { r }, s.cores[c].effect[side]))
+            from[side] = times(whole, s.cores[c].main[side].level)
+            s.cores[c].main[side].move_on()
+        }
+        if (ring & 0xff) == 0xff { s.cores[c].fresh[half] = false }
+    }
+    if s.keep {
+        s.out.push_u16_le(from[0].to_u16())
+        s.out.push_u16_le(from[1].to_u16())
+    }
+    s.ring = (ring + 1) & 0x1ff
+}
+
+@overflow(wrap)
+fn Core.noise_step(mut c: Core) {
+    if c.noisy == 0 { return }
+    let shift = (c.attr >> 10) & 15
+    c.noise_timer -= 4 + ((c.attr >> 8) & 3).to_i32()
+    if c.noise_timer >= 0 { return }
+    let n = c.noise.to_u32()
+    let bit = ((n >> 15) ^ (n >> 12) ^ (n >> 11) ^ (n >> 10) ^ 1) & 1
+    c.noise = sx16(((n << 1) | bit).to_u16()).to_i32()
+    c.noise_timer += (0x20000u32 >> shift).to_i32()
+    if c.noise_timer < 0 { c.noise_timer += (0x20000u32 >> shift).to_i32() }
+}
+
+/// Plays up to now.
+@overflow(wrap)
+pub fn Machine.spu_catch_up(mut m: Machine) needs { std.Unsafe, Host } {
+    if m.iop.spu.at == 0 { m.iop.spu.at = m.iop.now }
+    while m.iop.spu.at + SAMPLE <= m.iop.now {
+        m.iop.spu.at = m.iop.spu.at + SAMPLE
+        m.iop.spu.tick()
+        // Half of a stream's buffer was heard: the channel can fill it again.
+        if (m.iop.spu.ring & 0xff) == 0 {
+            m.stream_fill(0)
+            m.stream_fill(1)
+        }
+    }
+    if m.iop.spu.told != 0 { m.spu_tell() }
+}
+fn Machine.spu_tell(mut m: Machine) {
+    let new = m.iop.spu.told & ~m.iop.spu.regs[0x3e1].to_u32()
+    m.iop.spu.regs[0x3e1] = (m.iop.spu.regs[0x3e1].to_u32() | m.iop.spu.told).to_u16()
+    m.iop.spu.told = 0
+    if new != 0 { m.iop_raise(IRQ_SOUND) }
+}
+
+@overflow(wrap)
+fn Machine.spu_due(mut m: Machine) needs { std.Unsafe, Host } {
+    m.spu_catch_up()
+    for c in 0u64..2u64 {
+        let until = m.iop.spu.cores[c].busy_until
+        if until != 0 && until <= m.iop.now {
+            m.iop.spu.cores[c].busy_until = 0
+            m.iop_dma_done(if c == 0 { 4 } else { 7 })
+        }
+    }
+    m.spu_plan()
+}
+/// Comes back when something can happen that nobody asked for: an interrupt, the end of a transfer, or half a
+/// stream's buffer.
+@overflow(wrap)
+fn Machine.spu_plan(mut m: Machine) {
+    let armed = ((m.iop.spu.cores[0].attr | m.iop.spu.cores[1].attr) & 0x40) != 0
+    let next = m.iop.now + SAMPLE * (if armed { 8 } else { 256 - (m.iop.spu.ring & 0xff).to_u64() })
+    for c in 0u64..2u64 {
+        let until = m.iop.spu.cores[c].busy_until
+        if until != 0 && until < next { next = until }
+    }
+    m.iop_plan_at(.Sound, next)
+}
+
+// ---- Transfers
+
+/// The DMA channel of half `c` was started.
+@overflow(wrap)
+fn Machine.spu_dma(mut m: Machine, c: u64) needs { std.Unsafe, Host } {
+    m.spu_catch_up()
+    let place: u64 = if c == 0 { 4 } else { 7 }
+    let ch = m.iop.ch[place]
+    if (m.iop.spu.cores[c].stream & (1u32 << c.to_u32())) != 0 {
+        if !m.iop.spu.cores[c].fresh[0] && !m.iop.spu.cores[c].fresh[1] { m.iop.spu.cores[c].fill = ((m.iop.spu.ring >> 8) ^ 1).to_u64() }
+        m.stream_fill(c)
+        return m.spu_plan()
+    }
+    let bytes = ch.bytes()
+    let n = bytes / 2
+    let to = m.iop.spu.cores[c].to
+    m.iop.spu.touch(to, n)
+    let from = ch.madr & 0x1ffffe
+    if (ch.chcr & 1) != 0 {
+        for i in 0u32..n { m.iop.spu.ram[((to + i) & 0xfffff).to_u64()] = peek16(m.mem.iop + ((from + i * 2) & 0x1ffffe).to_u64()) }
+    } else {
+        for i in 0u32..n { poke16(m.mem.iop + ((from + i * 2) & 0x1ffffe).to_u64(), m.iop.spu.ram[((to + i) & 0xfffff).to_u64()]) }
+    }
+    m.iop.spu.cores[c].to = (to + n) & 0xfffff
+    m.iop.ch[place].madr = (ch.madr + bytes) & 0xffffff
+    m.iop.ch[place].bcr = ch.bcr & 0xffff
+    m.iop.spu.cores[c].busy_until = m.iop.now + (bytes / 4 * 3).to_u64() + 100
+    if m.iop.spu.told != 0 { m.spu_tell() }
+    m.spu_plan()
+}
+
+/// Moves the next 1024 bytes of a stream into the half of the buffer that was heard: 256 samples for the left
+/// and 256 for the right.
+@overflow(wrap)
+fn Machine.stream_fill(mut m: Machine, c: u64) needs { std.Unsafe, Host } {
+    let i: u64 = if c == 0 { 4 } else { 7 }
+    loop (going: bool = true) {
+        if !going { break }
+        let ch = m.iop.ch[i]
+        let half = m.iop.spu.cores[c].fill
+        if (ch.chcr & 0x1000000) == 0 || (m.iop.spu.cores[c].stream & (1u32 << c.to_u32())) == 0 || m.iop.spu.cores[c].fresh[half] { return }
+        let left = ch.bytes()
+        let n = if left < 1024 { left / 2 } else { 512 }
+        let base = 0x2000 + c * 0x400 + half * 0x100
+        let from = ch.madr & 0x1ffffe
+        for k in 0u32..512u32 {
+            let x = if k < n { peek16(m.mem.iop + ((from + k * 2) & 0x1ffffe).to_u64()) } else { 0 }
+            m.iop.spu.ram[base + (k & 0xff).to_u64() + (k >> 8).to_u64() * 0x200] = x
+        }
+        m.iop.spu.cores[c].fresh[half] = true
+        m.iop.spu.cores[c].fill = half ^ 1
+        m.iop.ch[i].madr = (ch.madr + n * 2) & 0xffffff
+        let step = (ch.bcr & 0xffff) * 4
+        let blocks = ch.bcr >> 16
+        let used = if step == 0 { blocks } else { (n * 2 + step - 1) / step }
+        if used >= blocks {
+            m.iop.ch[i].bcr = ch.bcr & 0xffff
+            return m.iop_dma_done(i.to_u32())
+        }
+        m.iop.ch[i].bcr = (ch.bcr & 0xffff) | ((blocks - used) << 16)
+        continue(true)
+    }
+}
+
+// ---- Registers
+
+fn high(old: u32, x: u16) -> u32 { ((x.to_u32() << 16) | (old & 0xffff)) & 0xfffff }
+fn low(old: u32, x: u16) -> u32 { (old & 0xf0000) | x.to_u32() }
+/// One of a pair of registers with a bit for each voice.
+fn bits(old: u32, second: bool, x: u16) -> u32 { if second { (old & 0xffff) | ((x.to_u32() & 0xff) << 16) } else { (old & 0xff0000) | x.to_u32() } }
+
+@overflow(wrap)
+fn Machine.spu_read(mut m: Machine, p: u32, size: u32) -> u32 needs { std.Unsafe, Host } {
+    if size == 4 { return m.spu_read(p, 2) | (m.spu_read(p + 2, 2) << 16) }
+    m.spu_catch_up()
+    let r = p & 0x7fe
+    if r >= 0x760 {
+        if r < 0x7b0 && (r - 0x760) % 40 >= 0x10 && (r - 0x760) % 40 < 0x14 { return m.iop.spu.cores[((r - 0x760) / 40).to_u64()].main[(((r - 0x760) % 40 - 0x10) / 2).to_u64()].level.to_u32() & 0xffff }
+        return m.iop.spu.regs[(r / 2).to_u64()].to_u32()
+    }
+    let c = (r >> 10).to_u64()
+    let q = r & 0x3ff
+    if q < 0x180 {
+        let v = m.iop.spu.cores[c].voices[(q >> 4).to_u64()]
+        return match q & 14 { 10 => v.level.to_u32() & 0xffff, 12 => v.volume[0].level.to_u32() & 0xffff, 14 => v.volume[1].level.to_u32() & 0xffff, _ => m.iop.spu.regs[(r / 2).to_u64()].to_u32() }
+    }
+    if q >= 0x1c0 && q < 0x2e0 {
+        let v = m.iop.spu.cores[c].voices[((q - 0x1c0) / 12).to_u64()]
+        let k = (q - 0x1c0) % 12
+        let x = if k < 4 { v.start } else if k < 8 { v.again } else { v.next }
+        return if (k & 2) == 0 { x >> 16 } else { x & 0xffff }
+    }
+    match q {
+        0x19a => m.iop.spu.cores[c].attr
+        0x1a8 => m.iop.spu.cores[c].to >> 16
+        0x1aa => m.iop.spu.cores[c].to & 0xffff
+        0x1ac => {
+            let to = m.iop.spu.cores[c].to
+            m.iop.spu.cores[c].to = (to + 1) & 0xfffff
+            m.iop.spu.ram[to.to_u64()].to_u32()
+        }
+        0x1b0 => m.iop.spu.cores[c].stream
+        0x340 => m.iop.spu.cores[c].ended & 0xffff
+        0x342 => m.iop.spu.cores[c].ended >> 16
+        // Ready for the next transfer, or in the middle of one.
+        0x344 => if (m.iop.spu.cores[c].attr & 0x30) == 0 { 0 } else if m.iop.spu.cores[c].busy_until != 0 { 0x400 } else { 0x80 }
+        _ => m.iop.spu.regs[(r / 2).to_u64()].to_u32()
+    }
+}
+
+@overflow(wrap)
+fn Machine.spu_write(mut m: Machine, p: u32, word: u32, size: u32) needs { std.Unsafe, Host } {
+    if size == 4 {
+        m.spu_write(p, word & 0xffff, 2)
+        return m.spu_write(p + 2, word >> 16, 2)
+    }
+    m.spu_catch_up()
+    let x = word.to_u16()
+    let r = p & 0x7fe
+    m.iop.spu.regs[(r / 2).to_u64()] = x
+    if r >= 0x760 {
+        if r >= 0x7b0 { return }
+        let c = ((r - 0x760) / 40).to_u64()
+        let q = (r - 0x760) % 40
+        let side = ((q >> 1) & 1).to_u64()
+        let signed = sx16(x).to_i32()
+        match q >> 2 {
+            0 => m.iop.spu.cores[c].main[side].set(x)
+            1 => m.iop.spu.cores[c].effect[side] = signed
+            2 => m.iop.spu.cores[c].other[side] = signed
+            3 => m.iop.spu.cores[c].input[side] = signed
+            4 => {}
+            _ => m.iop.spu.cores[c].reverb.v[((q - 0x14) / 2).to_u64()] = signed
+        }
+        return
+    }
+    let c = (r >> 10).to_u64()
+    let q = r & 0x3ff
+    if q < 0x180 {
+        let v = (q >> 4).to_u64()
+        match q & 14 {
+            0 => m.iop.spu.cores[c].voices[v].volume[0].set(x)
+            2 => m.iop.spu.cores[c].voices[v].volume[1].set(x)
+            4 => m.iop.spu.cores[c].voices[v].pitch = x.to_u32()
+            6 => m.iop.spu.cores[c].voices[v].adsr1 = x.to_u32()
+            8 => m.iop.spu.cores[c].voices[v].adsr2 = x.to_u32()
+            10 => m.iop.spu.cores[c].voices[v].level = sx16(x).to_i32()
+            _ => {}
+        }
+        return
+    }
+    if q >= 0x1c0 && q < 0x2e0 {
+        let v = ((q - 0x1c0) / 12).to_u64()
+        match (q - 0x1c0) % 12 {
+            0 => m.iop.spu.cores[c].voices[v].start = high(m.iop.spu.cores[c].voices[v].start, x)
+            2 => m.iop.spu.cores[c].voices[v].start = low(m.iop.spu.cores[c].voices[v].start, x)
+            4 => m.iop.spu.cores[c].voices[v].again = high(m.iop.spu.cores[c].voices[v].again, x)
+            6 => m.iop.spu.cores[c].voices[v].again = low(m.iop.spu.cores[c].voices[v].again, x)
+            8 => m.iop.spu.cores[c].voices[v].next = high(m.iop.spu.cores[c].voices[v].next, x)
+            _ => m.iop.spu.cores[c].voices[v].next = low(m.iop.spu.cores[c].voices[v].next, x)
+        }
+        return
+    }
+    if q >= 0x2e0 && q < 0x33e { return m.iop.spu.reverb_register(c, q, x) }
+    let second = (q & 2) != 0
+    match q {
+        0x180 | 0x182 => m.iop.spu.cores[c].pmon = bits(m.iop.spu.cores[c].pmon, second, x)
+        0x184 | 0x186 => m.iop.spu.cores[c].noisy = bits(m.iop.spu.cores[c].noisy, second, x)
+        0x188 | 0x18a => m.iop.spu.cores[c].dry[0] = bits(m.iop.spu.cores[c].dry[0], second, x)
+        0x18c | 0x18e => m.iop.spu.cores[c].wet[0] = bits(m.iop.spu.cores[c].wet[0], second, x)
+        0x190 | 0x192 => m.iop.spu.cores[c].dry[1] = bits(m.iop.spu.cores[c].dry[1], second, x)
+        0x194 | 0x196 => m.iop.spu.cores[c].wet[1] = bits(m.iop.spu.cores[c].wet[1], second, x)
+        0x198 => m.iop.spu.cores[c].mmix = x.to_u32()
+        0x19a => {
+            m.iop.spu.cores[c].attr = x.to_u32()
+            // Switching the interrupt off also takes back that it was asked for.
+            if (x & 0x40) == 0 { m.iop.spu.regs[0x3e1] = m.iop.spu.regs[0x3e1] & ~(4u16 << c.to_u16()) }
+            m.spu_plan()
+        }
+        0x19c => m.iop.spu.cores[c].irq_at = high(m.iop.spu.cores[c].irq_at, x)
+        0x19e => m.iop.spu.cores[c].irq_at = low(m.iop.spu.cores[c].irq_at, x)
+        0x1a0 | 0x1a2 => {
+            let on = bits(0, second, x)
+            for v in 0u64..24u64 { if ((on >> v.to_u32()) & 1) != 0 { m.iop.spu.cores[c].voices[v].on() } }
+            m.iop.spu.cores[c].ended &= ~on
+        }
+        0x1a4 | 0x1a6 => {
+            let off = bits(0, second, x)
+            for v in 0u64..24u64 { if ((off >> v.to_u32()) & 1) != 0 { m.iop.spu.cores[c].voices[v].off() } }
+        }
+        0x1a8 => m.iop.spu.cores[c].to = high(m.iop.spu.cores[c].to, x)
+        0x1aa => m.iop.spu.cores[c].to = low(m.iop.spu.cores[c].to, x)
+        0x1ac => {
+            let to = m.iop.spu.cores[c].to
+            m.iop.spu.touch(to, 1)
+            m.iop.spu.ram[to.to_u64()] = x
+            m.iop.spu.cores[c].to = (to + 1) & 0xfffff
+        }
+        0x1b0 => {
+            m.iop.spu.cores[c].stream = x.to_u32()
+            if x == 0 { m.iop.spu.cores[c].fresh = [false; 2] }
+        }
+        0x340 | 0x342 => m.iop.spu.cores[c].ended = 0
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+fn Spu.reverb_register(mut s: Spu, c: u64, q: u32, x: u16) {
+    let second = (q & 2) != 0
+    let put = if second { low(s.reverb_value(c, q), x) } else { high(s.reverb_value(c, q), x) }
+    if q < 0x2e4 {
+        s.cores[c].reverb.from = put
+        s.cores[c].reverb.at = put
+    } else if q == 0x33c { s.cores[c].reverb.end = ((x.to_u32() & 15) << 16) | 0xffff } else if q < 0x2ec {
+        s.cores[c].reverb.size[((q - 0x2e4) >> 2).to_u64()] = put
+    } else if q < 0x33c { s.cores[c].reverb.d[((q - 0x2ec) >> 2).to_u64()] = put }
+}
+fn Spu.reverb_value(s: Spu, c: u64, q: u32) -> u32 {
+    if q < 0x2e4 { return s.cores[c].reverb.from }
+    if q < 0x2ec { return s.cores[c].reverb.size[((q - 0x2e4) >> 2).to_u64()] }
+    if q < 0x33c { return s.cores[c].reverb.d[((q - 0x2ec) >> 2).to_u64()] }
+    0
+}
