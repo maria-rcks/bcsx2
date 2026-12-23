@@ -19,7 +19,7 @@ now=$(tests/before-push.sh source); passed=$(sed -n 's/^source //p' out/before-p
 if [ "$now" != "$passed" ] && [ -z "${UNTESTED:-}" ]; then echo "tests/before-push.sh hasn't passed for this source ($now, but ${passed:-nothing} has)" >&2; exit 1; fi
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
-blood --db "${MAC_STORE:-/tmp/bcsx2-mac-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null
+tools/blood-ir.sh macos-arm64 "$w/ir" "${MAC_STORE:-}"
 tools/mac-objects.sh "$w/ir" "$out/parts"
 cp src/app/mac.m LICENSE THIRD-PARTY.md "$out/"
 if [ "$now" = "$passed" ]; then cp out/before-push "$out/tested"; else echo "source $now, NOT TESTED" > "$out/tested"; fi
