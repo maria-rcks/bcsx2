@@ -54,8 +54,11 @@ pub struct Jit {
     idle_at: u32 = 0
     idle_events: u64 = 0
     pub skipped: u64 = 0
+    /// Which instructions went to the interpreter how often, when somebody wants to know.
+    pub count: bool = false
+    pub counted: Map<u32, u64>
 }
-pub fn Jit.off() -> Jit { Jit { blocks: [], source: [], by_pc: Map.new(), joins: [], sites: [] } }
+pub fn Jit.off() -> Jit { Jit { blocks: [], source: [], by_pc: Map.new(), joins: [], sites: [], counted: Map.new() } }
 
 fn is_arm() -> bool {
     if std.os.target_os() == 1u8 { return true }
@@ -247,6 +250,23 @@ pub fn Machine.run_native(mut m: Machine) needs { std.Unsafe, Host, Code, CacheL
     while m.cpu.cycles < m.limit { m.native_visit() }
 }
 
+/// An instruction without its operands.
+fn kind_of(op: u32) -> u32 {
+    match op >> 26 {
+        0x00 => op & 0xfc00003f
+        0x01 => op & 0xfc1f0000
+        0x10 | 0x12 => op & 0xffe0003f
+        0x11 => op & 0xffe0003f
+        0x1c => match op & 63 { 0x08 | 0x09 | 0x28 | 0x29 | 0x30 => op & 0xfc0007ff, _ => op & 0xfc00003f }
+        _ => op & 0xfc000000
+    }
+}
+fn Machine.count_one(mut m: Machine) needs { std.Unsafe } {
+    let kind = kind_of(m.mem.word(m.cpu.pc))
+    let n = m.jit.counted.get_cloned(kind) ?? 0
+    m.jit.counted.insert(kind, n + 1)
+}
+
 /// Runs translated code until it comes back, and does what it came back for.
 @overflow(wrap)
 fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
@@ -254,6 +274,7 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
     let code = if m.cpu.next == pc + 4 { m.code_for(pc) } else { 0 }
     if code == 0 {
         m.jit.interpreted += 1
+        if m.jit.count { m.count_one() }
         m.interpret_one()
         return
     }
@@ -294,6 +315,7 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
         }
         INTERPRET => {
             m.jit.interpreted += 1
+            if m.jit.count { m.count_one() }
             m.interpret_one()
         }
         _ => {}

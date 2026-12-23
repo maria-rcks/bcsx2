@@ -54,6 +54,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks")
             return 0
         }
+        m.jit.count = log
         let begun = std.perf.now_ns()
         let fields: u64 = 0
         while !m.stopped && fields < seconds * 60 {
@@ -74,6 +75,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let took = std.perf.now_ns() - begun
             std.sys.Stdio.eprintln("${m.cpu.cycles / 1000} thousand instructions and waits in ${took / 1000000} ms, at ${hex(m.cpu.pc)}")
             if m.jit.on { std.sys.Stdio.eprintln("${m.jit.translated} blocks, ${m.jit.interpreted} visits to the interpreter, ${m.jit.slow} to devices, ${m.jit.resets} times all code forgotten, ${m.jit.skipped / 1000} thousand cycles of waiting skipped") }
+            let kinds = m.jit.counted.entries()
+            kinds.sort_by { a, b => b.1.cmp(a.1) }
+            for i in 0..kinds.len() { if i < 12 && kinds[i].1 > 1000 { std.sys.Stdio.eprintln("interpreted ${kinds[i].1} times: ${hex(kinds[i].0)}") } }
             for (what, n) in m.missing.entries() { std.sys.Stdio.eprintln("not there yet: $what ($n)") }
         }
         if m.stopped { 0 } else { 3 }

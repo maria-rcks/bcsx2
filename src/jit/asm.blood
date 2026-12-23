@@ -177,7 +177,8 @@ pub fn Asm.word_alu(mut a: Asm, op: Alu, d: u32, n: u32, m: u32) {
 }
 pub fn Asm.sign32(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x93407c00 | (s << 5) | d) } else { a.xr(true, 0x63, d, s) } }
 
-/// d = n op a constant that fits 32 bits with its sign.
+/// d = n op a constant that fits 32 bits with its sign. On arm64 a constant above 4095, or any for
+/// AND, OR and XOR, goes through t1, so nothing that is still needed may be there.
 @overflow(wrap)
 pub fn Asm.alu_imm(mut a: Asm, op: Alu, d: u32, n: u32, x: u32) {
     if a.arm {
