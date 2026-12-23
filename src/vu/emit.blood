@@ -110,29 +110,61 @@ fn Asm.vu_test(mut a: Asm, any: bool, n: u32, mask: u32) -> u32 {
 }
 
 /// v2 = v0 * v1. `round` says that the second factor surely ends in 16 zeros, so nothing can be lost.
+///
+/// The low bits of the exact product say whether a lost carry can show. Exponents and hidden bits only add from bit
+/// 23 on. It shows when bits 16 to 22 are zero, unless the second factor ends in 16 zeros, for then there is no digit
+/// that could carry.
+///
+/// Up to half of all products in real programs have 0 or a power of two as their first factor, as matrices are full of
+/// them. For those it is simple: the product is the second factor, and one less when that has a negative digit, which
+/// is a bit at an odd place below 16. That is done here. The others that it can show for, about 1 in 60, are for the
+/// routine.
 fn Asm.vu_product(mut a: Asm, state: u32, mask: u32, round: bool, mut made: VuMade) {
     a.q(.FMul, 2, 2, 0, 1)
     if round { return }
-    // The low bits of the exact product. Exponents and hidden bits only add from bit 23 on. A carry
-    // shows when bits 16 to 22 are zero, unless the second factor ends in 16 zeros, for then there is
-    // no digit that could carry. Both at once: its low bits are more than those.
     a.q_multiply_words(3, 0, 1)
     if a.arm {
-        // cmtst: all ones where a bit from 16 to 22 is set. Then the second factor without those fields,
-        // of which the test only sees the low 16 bits.
+        // cmtst: v3 = where one of the bits 16 to 22 is set. shl, cmeq: v5 = where the first factor has no digits
+        // besides its hidden one.
         a.rrr(0x4ea08c00, 3, 3, KEPT_CARRY)
+        a.q_shift(.Left, 2, 5, 0, 9)
+        a.i(0x4ea09800 | (5u32 << 5) | 5)
+        // The low halves of v3 are those of the second factor for which the routine is needed.
         a.q(.AndNot, 2, 3, 1, 3)
+        a.q(.AndNot, 2, 3, 3, 5)
+        // v5 = where it is a power of two and the second factor has a bit at an odd place: cmtst with the exponent,
+        // movi v4.16b, #0xaa, ushr and cmtst.
+        a.q(.And, 2, 5, 5, 0)
+        a.rrr(0x4ea08c00, 5, 5, KEPT_EXPONENT)
+        a.i(0x4f05e544)
+        a.q_shift(.Right, 2, 4, 4, 16)
+        a.rrr(0x4ea08c00, 4, 1, 4)
+        a.q(.And, 2, 5, 5, 4)
     } else {
         a.vu_with(.And, 3, 3, state, VU_CARRY)
         a.vu_with(.And, 4, 1, state, VU_LOW)
         a.q(.Greater, 2, 3, 4, 3)
+        a.q_shift(.Left, 2, 5, 0, 9)
+        a.q_zero(4)
+        a.q(.Equal, 2, 5, 5, 4)
+        a.q(.AndNot, 2, 3, 3, 5)
+        a.q(.And, 2, 5, 5, 0)
+        a.vu_with(.And, 5, 5, state, VU_EXPONENT)
+        a.vu_with(.And, 4, 1, state, VU_ODD)
+        a.q(.Min, 2, 5, 5, 4)
+        a.q_zero(4)
+        a.q(.Greater, 2, 5, 5, 4)
     }
+    // The test uses register 4.
     let on = a.vu_test(false, 3, mask)
     a.mov(a.plan.t1, state)
     made.calls.push(a.here())
     let _ = a.subroutine()
+    // It did those too.
+    a.q_zero(5)
     let there = a.here()
     a.aim(on, there)
+    a.q(.Add, 2, 2, 2, 5)
 }
 
 /// v2 = v0 + v1. First each loses the bits that the console's adder doesn't see: those more than one
@@ -539,12 +571,8 @@ fn Asm.vu_larger(mut a: Asm, larger: bool) {
 }
 
 /// The routine for lost carries: v0 and v1 are the factors and v2 their product cut off, which comes
-/// back one lower where the console loses a carry that shows. Register 3 has all ones where that is
-/// possible, and other numbers on arm64. The state is in t1. All else is kept, except for registers 3 to 5 and t0.
-///
-/// A first factor without its low 16 bits, such as 0, 1.0 and 0.5, has rows of only zeros or only ones,
-/// and loses a carry whenever a digit is negative: when the second one has a bit at an odd place there.
-/// Matrices are full of those, so they have a way of their own.
+/// back one lower where the console loses a carry that shows. The state is in t1. All else is kept, except for
+/// registers 3 to 5.
 @overflow(wrap)
 pub fn Asm.vu_carry_routine(mut a: Asm) {
     let state = a.plan.t1
@@ -553,23 +581,6 @@ pub fn Asm.vu_carry_routine(mut a: Asm) {
         r[i.to_u64()] = i + if a.arm { 16 } else { 6 }
         a.q_put_at(r[i.to_u64()], state, VU_SPARE + i * 16)
     }
-    // On arm64 it has the low bits of the second factor there: cmtst with themselves.
-    if a.arm {
-        a.q_shift(.Left, 2, 3, 3, 16)
-        a.rrr(0x4ea08c00, 3, 3, 3)
-    }
-    a.vu_with(.And, 4, 0, state, VU_LOW)
-    a.q_zero(5)
-    a.q(.Greater, 2, 4, 4, 5)
-    a.q(.And, 2, 4, 4, 3)
-    let usual = a.vu_test(true, 4, 15)
-    a.vu_from(4, 0xaaaa)
-    a.q(.And, 2, r[2], 1, 4)
-    a.q(.Greater, 2, r[2], r[2], 5)
-    a.q_shift(.Right, 2, r[2], r[2], 31)
-    let quick = a.jump()
-    let tree = a.here()
-    a.aim(usual, tree)
     // Only the low 16 bits of everything count, so each word holds two rows. Row i is the first factor
     // times digit i, moved up by 2i. Digit i, moved like that, is the bits 2i and 2i - 1 of the second
     // factor less bit 2i + 1, each in its place. A negative row is one less, and the ones for it are
@@ -629,8 +640,6 @@ pub fn Asm.vu_carry_routine(mut a: Asm) {
     a.vu_with(.And, s4, s4, state, VU_LOW)
     a.q(.Add, 2, r[2], r[0], s4)
     a.q_shift(.Right, 2, r[2], r[2], 16)
-    let shows = a.here()
-    a.aim(quick, shows)
     // It shows when all bits below the result are zero down to bit 16: 16 to 22, and 23 as well
     // when the product has 48 bits. Then the exponents of the factors add up to 126 more.
     let ma = r[3]
