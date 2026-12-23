@@ -61,16 +61,41 @@ fn build_entry(memory: u64, name: u64, why: u32) -> u64 needs { std.Unsafe, Host
     builder_wake(memory)
     at
 }
-/// The pipeline for primitives of `kind` with `key`, or 0 as long as the general one has to draw them.
-fn pipeline_now(memory: u64, key: u64, kind: u32) -> u64 needs { std.Unsafe, Host } {
+/// How long the card's worker may wait for pipelines: at the beginning and after a change of the scale, how much each shown
+/// picture adds, and for one pipeline at most. macOS remembers what it compiled once, and then one takes about a
+/// millisecond. The general shader took an M2 seven to ten times as long for a picture as the special one, up to 60 ms, so
+/// a short wait is much cheaper. Without memory of it, one takes 20 ms, and then the general one has to help.
+const WAIT_AT_FIRST: u64 = 100000000
+const WAIT_MORE: u64 = 1000000
+const WAIT_ONCE: u64 = 30000000
+/// The pipeline for primitives of `kind` with `key`, or 0 as long as the general one has to draw them. Takes the time that it
+/// waits from `budget`.
+@overflow(wrap)
+fn pipeline_now(memory: u64, key: u64, kind: u32, mut budget: u64) -> u64 needs { std.Unsafe, Host } {
     // Without bit 0 it is the general one that is meant.
     if (key & 1) == 0 { return 0 }
-    let known = peek32(memory + B_COUNT)
-    let at = build_entry(memory, name_of(key, kind), 1)
-    // A new one at a higher resolution: the next step down may be needed suddenly.
-    let scale = (key >> 60) & 3
-    if scale > 0 && peek32(memory + B_COUNT) != known { let _ = build_entry(memory, name_of((key & ~(3u64 << 60)) | ((scale - 1) << 60), kind), 0) }
-    if at != 0 && seen(at + 12) == 1 { return peek64(at + 16) }
+    let name = name_of(key, kind)
+    let at = build_entry(memory, name, 0)
+    if at == 0 {
+        poke32(memory + B_WITHOUT, peek32(memory + B_WITHOUT) + 1)
+        return 0
+    }
+    if (peek32(at + 8) & 1) == 0 {
+        // Wanted for the first time, though it may be known from an earlier run or the common ones.
+        poke32(at + 8, peek32(at + 8) | 1)
+        builder_wake(memory)
+        // The next step down may be needed suddenly.
+        let scale = (key >> 60) & 3
+        if scale > 0 { let _ = build_entry(memory, name_of((key & ~(3u64 << 60)) | ((scale - 1) << 60), kind), 0) }
+    }
+    if seen(at + 12) == 0 && budget > 0 {
+        let begun = std.perf.now_ns()
+        let most = if budget < WAIT_ONCE { budget } else { WAIT_ONCE }
+        let spent: u64 = 0
+        while seen(at + 12) == 0 && spent < most { spent = std.perf.now_ns() - begun }
+        budget = if spent < budget { budget - spent } else { 0 }
+    }
+    if seen(at + 12) == 1 { return peek64(at + 16) }
     poke32(memory + B_WITHOUT, peek32(memory + B_WITHOUT) + 1)
     0
 }
