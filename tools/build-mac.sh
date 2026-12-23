@@ -86,6 +86,12 @@ if [ -f game.iso ]; then
   ./bcsx2 --background --mute --scale 2 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" || echo "FAIL the window didn't run"
   echo "== and with the processor's cores"
   ./bcsx2 --background --mute --hands 3 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+  # Another game may show its first picture at once, before a slow window would be there.
+  for g in games/*.iso; do
+    [ "$g" -ef game.iso ] && continue
+    echo "== the first three seconds of $(basename "$g" .iso)"
+    ./bcsx2 --background --mute --seconds 3 --disc "$g" 2>&1 | grep -E "pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+  done
 fi
 for p in int mem float; do
   [ -f programs/bench-ee-$p.elf ] && nice -n 10 ./bcsx2 --within 1500 --log programs/bench-ee-$p.elf 2>&1 | grep "thousand instr" | sed "s/^/$p: /"
