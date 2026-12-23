@@ -178,9 +178,12 @@ fn VuWork.put_back(mut w: VuWork, h: VuHeld) {
 @inline fn VuWork.r(w: VuWork, i: u32) -> u32 { w.a.pool(i) }
 @inline fn vi_at(r: u32) -> u32 { VU_VI + (r & 15) * 4 }
 
-/// Writes 16 bits from host register `s`, which is changed.
+/// Writes 16 bits from host register `s`, which may be changed.
+@overflow(wrap)
 fn VuWork.put_vi(mut w: VuWork, r: u32, s: u32) {
     if (r & 15) == 0 { return }
+    // strh: the upper half is always 0.
+    if w.a.arm { return w.a.i(0x79000000 | ((vi_at(r) / 2) << 10) | (w.a.plan.cpu << 5) | s) }
     w.a.alu_imm(.And, s, s, 0xffff)
     w.a.put32(s, vi_at(r))
 }
@@ -261,6 +264,8 @@ fn VuWork.quad(mut w: VuWork, base: u32, x: u32) {
     if (base & 15) == 0 { w.a.imm(t0, (x & if w.which == 0 { 0xff } else { 0x3ff }).to_u64() * 16) } else {
         w.a.get32(t0, vi_at(base))
         if x != 0 { w.a.alu_imm(.Add, t0, t0, x) }
+        // ubfiz x, x, #4, #8 or #10
+        if w.a.arm { return w.a.i(0xd37c0000 | (if w.which == 0 { 7u32 } else { 9 }) << 10 | (t0 << 5) | t0) }
         w.a.alu_imm(.And, t0, t0, if w.which == 0 { 0xff } else { 0x3ff })
         w.a.shift(.Left, true, t0, t0, 4)
     }
