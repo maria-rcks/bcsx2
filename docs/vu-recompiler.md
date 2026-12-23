@@ -1,10 +1,29 @@
 # The vector units in machine code
 
-A plan. Only the interpreter exists, and it stays as the reference.
+`src/vu/native.blood` translates the programs of both units, block by block. The interpreter (`unit.blood`, `upper.blood`, `lower.blood`, `elementary.blood`) stays the reference and does everything that isn't translated.
 
-## What was measured
+## How it works
 
-Fields computed by multiply and add instructions, in 5 seconds of ps2sdk's samples (counted in the interpreter):
+- **Plan first** (`plan.blood`). A block is planned for its address and for what is still on its way in the pipelines when it begins, packed into two numbers (`VuShape`). From that, every wait, the arrival of Q and P, and which flags an instruction sees are fixed. So the same instructions can be several blocks, and a jump goes straight to the one that fits.
+- **Arithmetic** (`emit.blood`). Sums and products of four floats, exact to the bit: the adder's cut with shifts per field, and the multiplier's lost carry in a shared routine that is only called when the low bits of the product allow one. COP2 in the main processor's blocks uses the same code.
+- **Division** in a shared routine that finds the same 25 digits as `f_quotient`.
+- **Flags** of an instruction go to one of 8 slots, and into place when something reads them or the block ends.
+- **Way out.** Before anything of an instruction is written, a block can leave it to the interpreter: for a number at the limit, an underflow, or VU0's window into VU1. The state of the pipelines at that point is worked out again from the plan.
+- **Blocks are kept by content.** The code memory has one number for all it holds, so a program that is uploaded again finds its blocks.
+- **Translating is done by the main loop.** A block that is missing is noted and interpreted meanwhile.
+
+Still interpreted: SQRT, RSQRT, the elementary functions, random numbers, and the bits D, T and M.
+
+## How it is checked
+
+- `--compare` runs every block of the units a second time in the interpreter, from the state before it, and compares registers, flags, pipelines, time and data memory.
+- Few programs at hand use the units, so random ones were made: 125,000 programs with 1.8 million blocks on x86-64 and arm64, 119 million divisions and 45 million single instructions, without a difference at the end. On the way they found what no sample had: mixed-up clip bits, a quotient that arrives exactly behind a block, and in the interpreter a wait for VI00.
+
+**Not proven by any program from a console:** that a branch sees the old value of a whole-number register calculated right before it. Both the interpreter and the translator do it that way, after Play!.
+
+## What was measured before
+
+The host's own results differ from the console's in the last bit, and no exception flag shows it. Counted in 5 seconds of ps2sdk's samples:
 
 | Program | Unit | Operations | At the limit, over or under | Products with a lost carry | Sums that the host cuts differently |
 |---|---|---|---|---|---|
@@ -13,16 +32,12 @@ Fields computed by multiply and add instructions, in 5 seconds of ps2sdk's sampl
 | `teapot` | VU0 | 75.9 million | 0 | 0.14% | 14.1% |
 | `cube` | VU0 | 0.35 million | 0 | 1.8% | 6.2% |
 
-Real programs multiply by round numbers a lot, so the carry is lost far more often than in random products (0.14%). Commercial games weren't measured, and they are known to reach the limits.
+Commercial games weren't measured, and they are known to reach the limits.
 
-## What follows
+## Next
 
-- **Limits:** no clamping. Clear the host's flags at the start of a block and look at overflow and underflow at its end. If one is set, take the registers from the start of the block and interpret it. Infinity and NaN raise no flag when they come in, so a register that was loaded or converted is checked once before its first use as a float.
-- **Sums:** the smaller number has to be cut to one bit below the last one of the larger. For exponents at least 2 apart, adding and taking away half of the larger one's power of two, with the sign of the smaller, does it in the host's own float unit, for four fields at once. Closer ones need nothing.
-- **Products:** the carry can only be lost when bits 16 to 22 of the product are zero and the second factor doesn't end in 16 zeros. That was 7 of 100 products in the worst program, and almost all of those did lose it. So it can't be a rare way out: the rows have to be added in vector registers, for four fields at once. A constant second factor such as 1.0 or VF00w needs no test.
-- **Flags:** a program is known when it is uploaded. MAC, status and clip flags are only computed where an instruction can read them 4 cycles later, or at the end. Every wait and the arrival of Q and P get fixed places.
-- **Where it stops:** at XGKICK, at the end, and at a branch whose target isn't known. Blocks are kept by the content of the code memory, so uploading the same program again costs one comparison.
+Under full load, with the vertex loop of the `vu1` sample running back to back, VU1 doesn't reach the console's speed yet. `docs/climb.md` has the numbers. The time goes to the block itself (44%), the division (40%) and lost carries (15%).
 
-## Shared with the main processor
-
-`src/jit/asm.blood` (assembler for both hosts), `cache.blood` (code memory and faults) and `carry.blood`. Still needed: arithmetic on four floats, field masks, and register keeping for vectors. Each block is compared with the interpreter on the same state, as `--compare` does for the main processor.
+1. Keep registers in registers across a block, and compute MAC and status flags only where something can read them.
+2. Only the last digits of a quotient depend on how the rest is kept. Most divisions could start from the host's exact remainder.
+3. The rows for lost carries need 16 bits, so eight fit where four are now.
