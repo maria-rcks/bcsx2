@@ -26,6 +26,7 @@ pub struct Cpu {
     pub left: i64 = 0
     pub table: u64 = 0
     pub host_floats: u64 = 0
+    pub spare: [u64; 20] = [0; 20]
 }
 
 @inline pub fn Cpu.r(c: Cpu, i: u32) -> u64 { c.gpr[((i & 31) * 2).to_u64()] }

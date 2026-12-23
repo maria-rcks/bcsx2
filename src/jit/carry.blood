@@ -1,0 +1,153 @@
+/// The carry that the console's multiplier loses, in machine code: `lost_carry` in
+/// `src/ee/float.blood` says what it is. A shared routine works it out, and a block only calls it
+/// when the carry can change the result. Where it does, the interpreter does the product.
+namespace bcsx2
+
+/// Room in `Cpu` for the registers that the routine borrows.
+const AT_SPARE: u32 = 1640
+
+fn Asm.subroutine(mut a: Asm) -> u32 {
+    let at = a.here()
+    if a.arm { a.i(0x94000000) } else {
+        a.b(0xe8)
+        a.out.push_u32_le(0)
+    }
+    at
+}
+fn Asm.back(mut a: Asm) { if a.arm { a.i(0xd65f03c0) } else { a.b(0xc3) } }
+
+/// d = the sum of three numbers bit by bit, and x becomes its carries, both of 16 bits.
+@overflow(wrap)
+fn Asm.rows(mut a: Asm, x: u32, y: u32, z: u32) {
+    // sum = x ^ y ^ z, carries = (x & y) | (z & (x ^ y))
+    let t = a.plan.t0
+    let u = a.plan.t2
+    a.alu(.Xor, t, x, y)
+    a.alu(.And, x, x, y)
+    a.alu(.And, u, z, t)
+    a.alu(.Or, x, x, u)
+    a.alu(.Xor, z, z, t)
+    a.shift(.Left, true, x, x, 1)
+    a.keep16(x)
+}
+fn Asm.keep16(mut a: Asm, d: u32) { if a.arm { a.i(0x92403c00 | (d << 5) | d) } else { a.xr(false, 0x0fb7, d, d) } }
+
+/// t0 and t2 come in as the two mantissas. t0 goes out as the carry.
+@overflow(wrap)
+fn Asm.lost_carry_routine(mut a: Asm) {
+    let r: [u32; 9] = [0; 9]
+    for i in 0u32..9u32 {
+        r[i.to_u64()] = a.pool(i)
+        a.put64(a.pool(i), AT_SPARE + i * 8)
+    }
+    let first = r[7]
+    let digits = r[8]
+    let t0 = a.plan.t0
+    let t1 = a.plan.t1
+    let t2 = a.plan.t2
+    a.mov(first, t0)
+    a.shift(.Left, true, digits, t2, 1)
+    // Three rows at a time, because there aren't more registers: the tree is the same.
+    a.put64(first, AT_SPARE + 72)
+    a.put64(digits, AT_SPARE + 80)
+    for i in 0u32..8u32 { a.row(i, r[0], r[1]) }
+    // rows are in the spare room now, at 88 and on; `ones` at 152
+    a.ones(r[0], r[1])
+    for i in 0u32..8u32 { a.get64(r[i.to_u64()], AT_SPARE + 88 + i * 8) }
+    // (1 2 3) and (4 5 6): carries stay in the first of each, the sum in the last
+    a.rows(r[1], r[2], r[3])
+    a.rows(r[4], r[5], r[6])
+    // (0 s1 c1): row 0, sum r3, carries r1
+    a.rows(r[0], r[3], r[1])
+    // (s2 c2 7): sum r6, carries r4, row r7
+    a.rows(r[6], r[4], r[7])
+    // s3 = r1, c3 = r0, s4 = r7, c4 = r6. (s3 c3 s4)
+    a.rows(r[1], r[0], r[7])
+    // s5 = r7, c5 = r1. (c5 c4 0)
+    a.imm(r[2], 0)
+    a.rows(r[1], r[6], r[2])
+    // s6 = r2, c6 = r1. (s6 c6 ones)
+    a.get64(r[3], AT_SPARE + 152)
+    a.rows(r[2], r[1], r[3])
+    // s7 = r3, c7 = r2. (s5 s7 c7)
+    a.rows(r[7], r[3], r[2])
+    a.alu(.Add, r[2], r[2], r[7])
+    a.shift(.Right, true, t1, r[2], 16)
+    for i in 0u32..9u32 { a.get64(a.pool(i), AT_SPARE + i * 8) }
+    a.mov(t0, t1)
+    a.back()
+}
+
+/// Row `i` into its place: the first number times the digit, moved up, less one for a negative one.
+@overflow(wrap)
+fn Asm.row(mut a: Asm, i: u32, x: u32, y: u32) {
+    let t0 = a.plan.t0
+    let t2 = a.plan.t2
+    a.digit(i, x, y)
+    // x = the digit from -2 to 2
+    a.get64(t2, AT_SPARE + 72)
+    a.multiply(true, t0, t2, x)
+    a.shift(.Signed, true, y, x, 63)
+    a.alu(.Add, t0, t0, y)
+    a.shift(.Left, true, t0, t0, i * 2)
+    a.keep16(t0)
+    a.put64(t0, AT_SPARE + 88 + i * 8)
+}
+@overflow(wrap)
+fn Asm.digit(mut a: Asm, i: u32, x: u32, y: u32) {
+    // 0 1 1 2 -2 -1 -1 0, each plus 2, four bits apart
+    a.get64(x, AT_SPARE + 80)
+    a.shift(.Right, true, x, x, i * 2)
+    a.alu_imm(.And, x, x, 7)
+    a.shift(.Left, true, x, x, 2)
+    a.imm(y, 0x21104332)
+    a.shift_by(.Right, true, x, y, x)
+    a.alu_imm(.And, x, x, 15)
+    a.alu_imm(.Add, x, x, 0xfffffffe)
+}
+@overflow(wrap)
+fn Asm.ones(mut a: Asm, x: u32, y: u32) {
+    let t2 = a.plan.t2
+    a.imm(t2, 0)
+    a.put64(t2, AT_SPARE + 152)
+    for i in 0u32..8u32 {
+        a.digit(i, x, y)
+        a.shift(.Right, true, x, x, 63)
+        a.shift(.Left, true, x, x, i * 2)
+        a.get64(y, AT_SPARE + 152)
+        a.alu(.Or, x, x, y)
+        a.put64(x, AT_SPARE + 152)
+    }
+}
+
+/// Leaves the block when the product of `n` and `m` loses a carry that shows.
+@overflow(wrap)
+fn Work.f_check_carry(mut w: Work, n: u32, m: u32) {
+    let x = w.a.plan.t0
+    let z = w.a.plan.t2
+    w.a.mantissa(z, m)
+    w.a.mantissa(x, n)
+    w.a.multiply(false, x, x, z)
+    // It takes 1 away at bit 16. Only when the bits from there to what is kept are zero, it shows.
+    w.a.word_and(x, 0x7f0000)
+    w.a.compare_word(x, 0)
+    let most = w.a.jump_if(.Ne)
+    // With zeros below bit 16 there are no digits that could carry.
+    w.a.mov(x, z)
+    w.a.word_and(x, 0xffff)
+    w.a.compare_word(x, 0)
+    let round = w.a.jump_if(.Eq)
+    w.a.mantissa(x, n)
+    w.losts.push(w.a.here())
+    let _ = w.a.subroutine()
+    w.a.compare_imm(x, 0)
+    w.f_unless(.Ne)
+    let here = w.a.here()
+    w.a.aim(most, here)
+    w.a.aim(round, here)
+}
+fn Asm.mantissa(mut a: Asm, d: u32, v: u32) {
+    a.f_to_bits(d, v)
+    a.word_and(d, 0x7fffff)
+    a.alu_imm(.Or, d, d, 0x800000)
+}
