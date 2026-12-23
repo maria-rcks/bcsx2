@@ -14,6 +14,8 @@ const ON_SEMA: u32 = 2
 /// interrupt handler that return.
 pub const END_THREAD: u32 = 0x80000400
 const END_HANDLER: u32 = 0x80000410
+const END_CALL: u32 = 0x80000420
+const END_CALL_CALL: u32 = 0x7f1
 const HANDLER_STACK: u32 = 0x80007f00
 const END_HANDLER_CALL: u32 = 0x7f0
 
@@ -41,6 +43,8 @@ pub struct Sema { used: bool = false, count: i32 = 0, most: i32 = 0, first: i32 
 @derive(Copy) pub struct Call { entry: u32, a0: u32, a1: u32, a2: u32, gp: u32 }
 @derive(Copy) pub struct Alarm { id: u32, at: u64, time: u32, entry: u32, arg: u32, gp: u32 }
 
+@derive(Copy) pub struct Return { thread: u32, in_handler: bool, to: u32, ra: u64 }
+
 pub struct Kernel {
     threads: Vec<Thread>
     semas: Vec<Sema>
@@ -58,11 +62,13 @@ pub struct Kernel {
     vsync_csr: u32 = 0
     /// Functions of the program that replace ours, by number.
     replaced: Map<u32, u32>
+    /// Where such a function goes back to.
+    returns: Vec<Return>
     config: u32 = 0
 }
 
 pub fn Kernel.new() -> Kernel {
-    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], replaced: Map.new() }
+    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], replaced: Map.new(), returns: [] }
 }
 
 /// No thread can run and no handler does.
@@ -75,6 +81,8 @@ pub fn Machine.start(mut m: Machine, entry: u32) needs { std.Unsafe } {
     m.mem.set_word(END_THREAD + 4, 0x0000000c)
     m.mem.set_word(END_HANDLER, 0x24030000 | END_HANDLER_CALL)
     m.mem.set_word(END_HANDLER + 4, 0x0000000c)
+    m.mem.set_word(END_CALL, 0x24030000 | END_CALL_CALL)
+    m.mem.set_word(END_CALL + 4, 0x0000000c)
     m.kernel.threads.push(Thread { status: RUN, entry, stack: 0x1f00000, stack_size: 0xf0000, first_priority: 0, priority: 0 })
     m.kernel.current = 1
     m.cpu.cop0[12] = 0x70030c11
@@ -95,6 +103,8 @@ fn Machine.schedule(mut m: Machine) {
             || (m.kernel.threads[i].priority == m.kernel.threads[best].priority && m.kernel.threads[i].turn < m.kernel.threads[best].turn) { best = i }
     }
     let now = m.kernel.current.to_u64()
+    // A thread that suspended itself runs on, and this is where it counts as running again.
+    if now != 0 && m.kernel.threads[now].status == SUSPEND { m.kernel.threads[now].status = RUN }
     if now != 0 && m.kernel.threads[now].status == RUN {
         if best == 0 || m.kernel.threads[best].priority >= m.kernel.threads[now].priority { return }
         m.kernel.threads[now].status = READY
@@ -117,6 +127,8 @@ fn Machine.schedule(mut m: Machine) {
 fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.cycles = m.cpu.cycles
     saved.cop0 = m.cpu.cop0
+    saved.perf = m.cpu.perf
+    saved.perf_since = m.cpu.perf_since
     m.cpu = move saved
 }
 
@@ -196,6 +208,7 @@ fn Kernel.leave_queue(mut k: Kernel, i: u64) {
 fn Machine.end_thread(mut m: Machine, i: u64, delete: bool) {
     m.kernel.leave_queue(i)
     m.kernel.threads[i].status = if delete { 0 } else { DORMANT }
+    m.kernel.threads[i].priority = m.kernel.threads[i].first_priority
     m.kernel.threads[i].waits_on = 0
     m.schedule()
 }
@@ -347,12 +360,21 @@ fn Machine.add_handler(mut m: Machine, dma: bool, cause: u32, entry: u32, next: 
     let id = m.kernel.next_id
     m.kernel.next_id += 1
     let h = Handler { id, cause, dma, entry, arg, gp: m.cpu.w(28) }
-    // With 0 it goes before the others.
+    // With 0 it goes before all others, with the number of a handler before that one.
+    let rest = std.mem.take(mut m.kernel.handlers)
+    let placed = false
     if next == 0 {
-        let rest = std.mem.take(mut m.kernel.handlers)
         m.kernel.handlers.push(h)
-        for old in rest { m.kernel.handlers.push(old) }
-    } else { m.kernel.handlers.push(h) }
+        placed = true
+    }
+    for old in rest {
+        if !placed && old.id == next {
+            m.kernel.handlers.push(h)
+            placed = true
+        }
+        m.kernel.handlers.push(old)
+    }
+    if !placed { m.kernel.handlers.push(h) }
     m.answer(id.to_u64())
 }
 
@@ -402,6 +424,12 @@ fn Machine.run_calls(mut m: Machine, move calls: Vec<Call>) {
     m.next_call()
 }
 
+/// A handler has returned. A negative answer keeps the ones behind it from running.
+fn Machine.end_handler(mut m: Machine) {
+    if m.cpu.w(2).to_i32() < 0 { m.kernel.calls.clear() }
+    m.next_call()
+}
+
 fn Machine.next_call(mut m: Machine) {
     if (try m.kernel.calls.pop()).ok() is .Some(c) {
         m.cpu.jump(c.entry)
@@ -445,6 +473,20 @@ pub fn Machine.alarms_due(mut m: Machine) {
     m.run_calls(move calls)
 }
 
+fn Machine.end_replaced(mut m: Machine) {
+    let i = m.kernel.returns.len()
+    while i > 0 {
+        i -= 1
+        let r = m.kernel.returns[i]
+        if r.in_handler == m.kernel.in_handler && (r.in_handler || r.thread == m.kernel.current) {
+            let _ = m.kernel.returns.remove(i) ?? r
+            m.cpu.set(31, r.ra)
+            m.cpu.jump(r.to)
+            return
+        }
+    }
+}
+
 // ---- The table
 
 @overflow(wrap)
@@ -457,14 +499,16 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
     let a3 = m.cpu.w(7)
     if m.kernel.replaced.get_cloned(n) is .Some(entry) {
         // The program's own version runs as a function that returns behind the SYSCALL.
-        m.cpu.set(31, sx(m.cpu.pc))
+        m.kernel.returns.push(Return { thread: m.kernel.current, in_handler: m.kernel.in_handler, to: m.cpu.pc, ra: m.cpu.r(31) })
+        m.cpu.set(31, sx(END_CALL))
         m.cpu.jump(entry)
         return
     }
     if m.trace && n != END_HANDLER_CALL { m.note("call ${hex(n)} (${hex(a0)}, ${hex(a1)}, ${hex(a2)}, ${hex(a3)}) from ${hex(m.cpu.pc)}") }
     let now = m.kernel.current.to_u64()
     match n {
-        END_HANDLER_CALL => m.next_call()
+        END_HANDLER_CALL => m.end_handler()
+        END_CALL_CALL => m.end_replaced()
         0x02 => m.answer(0)
         0x04 | 0x06 | 0x7b => {
             m.exit_code = a0
@@ -562,7 +606,6 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             if i == 0 || m.kernel.threads[i].status == DORMANT || (m.kernel.threads[i].status & SUSPEND) != 0 { m.answer(FAILED) } else {
                 m.answer(i)
                 m.kernel.threads[i].status = if (m.kernel.threads[i].status & WAIT) != 0 { WAIT | SUSPEND } else { SUSPEND }
-                m.schedule()
             }
         }
         0x39 | 0x3a => {

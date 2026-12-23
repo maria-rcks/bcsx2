@@ -75,40 +75,64 @@ pub fn f_div(a: u32, b: u32) -> F {
     let ma = mantissa(a).to_u64()
     let mb = mantissa(b).to_u64()
     let e = ea - eb + 127
-    if ma < mb { return join(sign, e - 1, ((ma << 24) / mb).to_u32()) }
-    join(sign, e, ((ma << 23) / mb).to_u32())
+    // One more bit than fits, to round to the nearest: only the divider does that.
+    let q = if ma < mb { (ma << 25) / mb } else { (ma << 24) / mb }
+    let near = ((q + 1) >> 1).to_u32()
+    join(sign, if ma < mb { e - 1 } else { e }, near)
 }
 
 /// The root of the size of `a`. A negative number raises the invalid flag.
 @overflow(wrap)
 pub fn f_sqrt(a: u32) -> F {
     let e = exponent(a)
-    if e == 0 { return F { bits: a & 0x80000000 } }
+    if e == 0 { return F { bits: 0 } }
     let flags = if (a >> 31) != 0 { INVALID } else { 0 }
     let half = e - 127
-    let m = mantissa(a).to_u64() << 23
+    let m = mantissa(a).to_u64()
     if (half & 1) != 0 {
         m <<= 1
         half -= 1
     }
-    let root: u64 = 0
-    let bit: u64 = 1u64 << 24
-    while bit != 0 {
-        let next = root | bit
-        if next * next <= m { root = next }
-        bit >>= 1
-    }
-    let out = join(0, half / 2 + 127, root.to_u32())
+    // One more bit than fits, to round to the nearest.
+    let out = join(0, half / 2 + 127, ((root(m << 25) + 1) >> 1).to_u32())
     F { bits: out.bits, flags: out.flags | flags }
 }
 
+/// The whole part of the root.
+@overflow(wrap)
+fn root(m: u64) -> u64 {
+    let out: u64 = 0
+    let bit: u64 = 1u64 << 31
+    while bit != 0 {
+        let next = out | bit
+        if next * next <= m { out = next }
+        bit >>= 1
+    }
+    out
+}
+
+/// The root goes into the division with all its bits, and the result is cut off.
+@overflow(wrap)
 pub fn f_rsqrt(a: u32, b: u32) -> F {
     if exponent(b) == 0 {
-        return F { bits: ((a ^ b) & 0x80000000) | MAX_FLOAT, flags: BY_ZERO }
+        return F { bits: (a & 0x80000000) | MAX_FLOAT, flags: BY_ZERO }
     }
-    let root = f_sqrt(b)
-    let out = f_div(a, root.bits)
-    F { bits: out.bits, flags: out.flags | root.flags }
+    let flags = if (b >> 31) != 0 { INVALID } else { 0 }
+    let sign = a & 0x80000000
+    if exponent(a) == 0 { return F { bits: sign, flags } }
+    let half = exponent(b) - 127
+    let mb = mantissa(b).to_u64()
+    if (half & 1) != 0 {
+        mb <<= 1
+        half -= 1
+    }
+    let below = root(mb << 39)
+    let ma = mantissa(a).to_u64()
+    // below / 2^31 and ma / 2^23 both lie from 1 to 2.
+    let e = exponent(a) - half / 2
+    let q = (ma << 31) / below
+    let out = if q < 0x800000 { join(sign, e - 1, ((ma << 32) / below).to_u32()) } else { join(sign, e, q.to_u32()) }
+    F { bits: out.bits, flags: out.flags | flags }
 }
 
 /// To a whole number, cut off, and held at the limits of 32 bits.

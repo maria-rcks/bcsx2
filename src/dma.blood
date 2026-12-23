@@ -17,7 +17,8 @@ namespace bcsx2
 
 pub struct Dmac {
     pub ch: [Channel; 10] = [Channel {}; 10]
-    pub ctrl: u32 = 0
+    /// The kernel leaves the controller switched on.
+    pub ctrl: u32 = 1
     pub stat: u32 = 0
     pub pcr: u32 = 0
     pub sqwc: u32 = 0
@@ -92,7 +93,8 @@ pub fn Machine.dma_write(mut m: Machine, address: u32, x: u32) needs { std.Unsaf
             m.dmac.ch[i].chcr = x
             if (x & 0x100) != 0 { m.dma_start(i) }
         }
-        0x10 => m.dmac.ch[i].madr = x & 0xfffffff0
+        // The scratchpad channels have no choice of memory here.
+        0x10 => m.dmac.ch[i].madr = x & if i >= 8 { 0x7ffffff0 } else { 0xfffffff0 }
         0x20 => m.dmac.ch[i].qwc = x & 0xffff
         0x30 => m.dmac.ch[i].tadr = x & 0xfffffff0
         0x40 => m.dmac.ch[i].asr0 = x & 0xfffffff0

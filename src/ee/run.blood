@@ -67,7 +67,7 @@ pub fn Machine.interpret(mut m: Machine) needs { std.Unsafe, Host } {
 /// Branches when `yes`. A likely branch that isn't taken skips the instruction after it.
 @inline
 @overflow(wrap)
-fn Cpu.branch(mut c: Cpu, op: u32, pc: u32, yes: bool, likely: bool) {
+pub fn Cpu.branch(mut c: Cpu, op: u32, pc: u32, yes: bool, likely: bool) {
     if yes { c.next = pc + 4 + (sx16(op.to_u16()) << 2) } else if likely { c.jump(pc + 8) }
 }
 
@@ -110,7 +110,7 @@ fn Machine.step(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
         0x0f => m.cpu.set(rt, sx(op << 16))
         0x10 => m.cop0(op, pc)
         0x11 => m.cop1(op, pc)
-        0x12 => if !m.cop2(op) { m.unknown(op, pc) }
+        0x12 => if !m.cop2(op, pc) { m.unknown(op, pc) }
         0x18 | 0x19 => m.cpu.set(rt, m.cpu.r(rs) + sx(imm))
         0x1c => if !m.cpu.mmi(op) { m.unknown(op, pc) }
         0x2f | 0x33 => {}
@@ -176,7 +176,7 @@ fn Machine.memory(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
             let by = ((a & 7) * 8).to_u64()
             m.write64(a, (m.read64(a) & (0x00ffffffffffffffu64 >> (56 - by))) | (m.cpu.r(rt) << by))
         }
-        0x36 | 0x3e => if !m.cop2(op) { m.unknown(op, pc) }
+        0x36 | 0x3e => if !m.cop2(op, pc) { m.unknown(op, pc) }
         _ => m.unknown(op, pc)
     }
 }
@@ -269,12 +269,21 @@ fn Machine.cop0(mut m: Machine, op: u32, pc: u32) {
             let x = match rd {
                 9 => m.cpu.cycles.to_u32() - m.cpu.cop0[9]
                 15 => 0x2e20
+                25 => {
+                    m.cpu.settle_perf()
+                    if (op & 1) != 0 { m.cpu.perf[((op >> 1) & 1).to_u64()] } else { m.cpu.cop0[25] }
+                }
                 _ => m.cpu.cop0[rd]
             }
             m.cpu.set(rt, sx(x))
         }
         0x04 => {
             let x = m.cpu.w(rt)
+            if rd == 25 {
+                m.cpu.settle_perf()
+                if (op & 1) != 0 { m.cpu.perf[((op >> 1) & 1).to_u64()] = x } else if (op & 0x3e) == 0 { m.cpu.cop0[25] = x & 0x800ffbfe }
+                return
+            }
             // Count is kept as its distance from the clock.
             m.cpu.cop0[rd] = if rd == 9 { m.cpu.cycles.to_u32() - x } else { x }
             if rd == 12 { m.look() }
@@ -320,7 +329,7 @@ fn Machine.cop1(mut m: Machine, op: u32, pc: u32) {
     let fd = (op >> 6) & 31
     match (op >> 21) & 31 {
         0x00 => m.cpu.set(rt, sx(m.cpu.f(fs)))
-        0x02 => m.cpu.set(rt, if fs == 31 { sx(m.cpu.fcr31) } else if fs == 0 { 0x2e30 } else { 0 })
+        0x02 => m.cpu.set(rt, if fs >= 16 { sx(m.cpu.fcr31) } else { 0x2e30 })
         0x04 => m.cpu.set_f(fs, m.cpu.w(rt))
         0x06 => if fs == 31 { m.cpu.fcr31 = (m.cpu.w(rt) & 0x0083c078) | 0x01000001 }
         0x08 => m.cpu.branch(op, pc, ((m.cpu.fcr31 & 0x800000) != 0) == ((rt & 1) != 0), (rt & 2) != 0)

@@ -9,7 +9,7 @@ tests=${PS2AUTOTESTS:-$HOME/tests/ps2autotests}
 keep=${KEEP:-$(mktemp -d)}; mkdir -p "$keep"
 one() {
   name=${1#"$2"/tests/}; name=${name%.elf}; out="$3/${name//\//_}"
-  timeout 8 "$4" --seconds ${SECONDS_EACH:-1} --log "$1" 2> "$out.log" | tr -d '\r' > "$out.txt"
+  timeout 6 "$4" --seconds ${SECONDS_EACH:-1} --log "$1" 2> "$out.log" | tr -d '\r' > "$out.txt"
   tr -d '\r' < "${1%.elf}.expected" > "$out.want"
   total=$(wc -l < "$out.want")
   wrong=$(diff "$out.want" "$out.txt" | grep -c '^<')

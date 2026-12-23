@@ -1,0 +1,38 @@
+/// The two vector units and their interfaces, as the rest of the console sees them. Nothing is
+/// computed yet. See docs/parts.md.
+namespace bcsx2
+
+pub struct VuPort { pub started: bool = false }
+
+/// `n` times 16 bytes for vector interface `which`. Says how many were taken.
+pub fn Machine.vif_feed(mut m: Machine, which: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let _ = at
+    m.miss("vif$which")
+    n
+}
+/// The upper half of a DMA tag, which goes to the vector interface before the data.
+pub fn Machine.vif_tag(mut m: Machine, which: u32, x: u64) needs { std.Unsafe, Host } {
+    let _ = x
+    m.miss("vif$which.tag")
+}
+pub fn Machine.vif_read(mut m: Machine, address: u32) -> u32 {
+    let _ = address
+    m.miss("vif.read")
+    0
+}
+pub fn Machine.vif_write(mut m: Machine, address: u32, x: u32) {
+    let _ = address
+    let _ = x
+    m.miss("vif.write")
+}
+/// A COP2 instruction that was read at `pc`, including LQC2, SQC2 and the branches (`Cpu.branch`).
+/// False when there is no such instruction.
+pub fn Machine.cop2(mut m: Machine, op: u32, pc: u32) -> bool needs { std.Unsafe, Host } {
+    let _ = op
+    let _ = pc
+    m.miss("vu0.macro")
+    true
+}
+
+/// The time that was planned with `Event.Vu` has come.
+pub fn Machine.vu_due(mut m: Machine) needs { std.Unsafe, Host } { m.miss("vu.event") }

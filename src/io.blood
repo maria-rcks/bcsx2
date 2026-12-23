@@ -18,6 +18,7 @@ pub fn Machine.io_read(mut m: Machine, address: u32) -> u32 needs { std.Unsafe }
     if (a >> 16) != 0x1000 { return 0 }
     let r = a & 0xffff
     if r < 0x2000 { return m.timer_read(a) }
+    if r >= 0x3000 && r < 0x3800 { return m.gif_read(a) }
     if r >= 0x3800 && r < 0x4000 { return m.vif_read(a) }
     if r >= 0x8000 && r < 0xf000 { return m.dma_read(a) }
     match r {
@@ -51,6 +52,7 @@ pub fn Machine.io_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe
     if (a >> 16) != 0x1000 { return }
     let r = a & 0xffff
     if r < 0x2000 { return m.timer_write(a, x) }
+    if r >= 0x3000 && r < 0x3800 { return m.gif_write(a, x) }
     if r >= 0x3800 && r < 0x4000 { return m.vif_write(a, x) }
     if r >= 0x8000 && r < 0xf000 { return m.dma_write(a, x) }
     match r {

@@ -217,7 +217,7 @@ fn Cpu.pair_products(mut c: Cpu, rd: u32, s: Q, t: Q, minus: bool) {
         let a = (i16_of(s.h(i * 2)) * i16_of(t.h(i * 2))).to_u32()
         let b = (i16_of(s.h(i * 2 + 1)) * i16_of(t.h(i * 2 + 1))).to_u32()
         sums[i.to_u64()] = if minus { b - a } else { b + a }
-        odd[i.to_u64()] = if minus { ~a } else { b }
+        odd[i.to_u64()] = if minus { ~b } else { b }
     }
     c.set_lo(qw(sums[0], odd[0], sums[2], odd[2]))
     c.set_hi(qw(sums[1], odd[1], sums[3], odd[3]))
@@ -270,7 +270,7 @@ fn Cpu.mmi2(mut c: Cpu, which: u32, rd: u32, s: Q, t: Q) -> bool {
             for i in 0u32..4u32 {
                 let (q, r) = divide(s.w(i), b, true)
                 quotient[i.to_u64()] = q
-                rest[i.to_u64()] = sx16(r.to_u16())
+                rest[i.to_u64()] = r
             }
             c.set_lo(qw(quotient[0], quotient[1], quotient[2], quotient[3]))
             c.set_hi(qw(rest[0], rest[1], rest[2], rest[3]))

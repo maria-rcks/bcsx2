@@ -83,6 +83,7 @@ pub fn Mem.open() -> Option<Mem> needs { Host, HostLinux, HostMac } {
 @inline pub fn Mem.at(m: Mem, address: u32) -> u64 {
     let physical = address & 0x1fffffff
     if physical < 0x2000000 && (address >> 28) != 7 { return m.ram + physical.to_u64() }
+    if (address >> 28) == 3 { return m.ram + (address & 0x1ffffff).to_u64() }
     if (address >> 28) == 7 { return m.pad + (address & 0x3fff).to_u64() }
     if (physical >> 21) == 0xe0 { return m.iop + (physical & 0x1fffff).to_u64() }
     0
