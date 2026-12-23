@@ -233,7 +233,7 @@ fn GsPort.wraps_well(g: GsPort, j: Order) -> bool {
     let d = g.draw
     if !g.fast || ((d.z_write || d.z_test != 1) && d.zb.high != d.fb.high) { return false }
     let turns = d.right.to_u32() / (d.bw * 64)
-    turns <= 3 && j.last + 1 + (turns << d.fb.high).to_i32() <= d.bottom
+    turns <= 3 && j.last + 1 + (turns << d.fb.high).to_i32() <= d.reach
 }
 
 /// Puts a primitive on the ring. Without a team, or when `fits` says that its pixels may not be drawn
@@ -446,7 +446,7 @@ fn GsPort.in_use(g: GsPort, p: (u32, u32), change: bool) -> bool {
 @overflow(wrap)
 fn GsPort.claim(mut g: GsPort) needs { std.Unsafe, Host } {
     let d = g.draw
-    let last = d.bottom.to_u32()
+    let last = d.reach.to_u32()
     let f = d.fb.pages(d.fb_base, d.bw, last)
     let z = if d.z_write || d.z_test != 1 { d.zb.pages(d.z_base, d.bw, last) } else { (0u32, 0u32) }
     // The same place, width and order of pixels: then a pixel belongs to the same worker as before.

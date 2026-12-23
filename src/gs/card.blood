@@ -303,8 +303,8 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
 fn Collected.add_edge(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal: u64, s: Shape, p: (i32, i32), q: (i32, i32), r: (i32, i32)) needs { std.Unsafe, Host, Metal } {
     if p.0 == q.0 && p.1 == q.1 { return }
     let d = known.draw
-    let first = between((least(p.1, q.1, q.1) >> 4) - 1, d.top, d.bottom + 1)
-    let last = between(up(greatest(p.1, q.1, q.1)) + 1, d.top - 1, d.bottom)
+    let first = between((least(p.1, q.1, q.1) >> 4) - 1, d.top, d.reach + 1)
+    let last = between(up(greatest(p.1, q.1, q.1)) + 1, d.top - 1, d.reach)
     if first > last { return }
     let right = between(up(greatest(p.0, q.0, q.0)) + 1, 0, d.right)
     let turn = right.to_u32() / (d.bw * 64)
@@ -408,8 +408,8 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
     let deep = d.z_write || d.z_test != 1
     if !c.open {
         // What waits for the end of a pass may lie where this one draws.
-        let f = d.fb.pages(d.fb_base, d.bw, d.bottom.to_u32())
-        let z = if deep { d.zb.pages(d.z_base, d.bw, d.bottom.to_u32()) } else { (0u32, 0u32) }
+        let f = d.fb.pages(d.fb_base, d.bw, d.reach.to_u32())
+        let z = if deep { d.zb.pages(d.z_base, d.bw, d.reach.to_u32()) } else { (0u32, 0u32) }
         for i in c.images { if !apart(i.pages(), f) || (deep && !apart(i.pages(), z)) {
             c.end_pass(mut card, memory)
             break
@@ -425,7 +425,7 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
         c.forget(c.prims)
         c.draw = d
         c.deep = deep
-        c.height = d.bottom.to_u32() + 1
+        c.height = d.reach.to_u32() + 1
     }
     let arena = memory + c.arena.to_u64() * ARENA
     write_state(arena + STATES_AT + c.states.to_u64() * STATE_SIZE, known, pal, from.0, from.1, from.2)
@@ -439,7 +439,7 @@ fn Collected.begin_state(mut c: Collected, mut card: Gpu, memory: u64, known: Kn
 fn Collected.goes_on(c: Collected, d: Draw) -> bool {
     let deep = d.z_write || d.z_test != 1
     let o = c.draw
-    if o.fb != d.fb || o.fb_base != d.fb_base || o.bw != d.bw || d.bottom.to_u32() >= c.height || (deep && !(c.deep && o.zb == d.zb && o.z_base == d.z_base)) { return false }
+    if o.fb != d.fb || o.fb_base != d.fb_base || o.bw != d.bw || d.reach.to_u32() >= c.height || (deep && !(c.deep && o.zb == d.zb && o.z_base == d.z_base)) { return false }
     if (d.mode & TEXTURED) == 0 { return true }
     let f = o.fb.pages(o.fb_base, o.bw, c.height - 1)
     let z = if c.deep { o.zb.pages(o.z_base, o.bw, c.height - 1) } else { (0u32, 0u32) }

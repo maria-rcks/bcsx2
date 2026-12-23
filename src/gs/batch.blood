@@ -111,31 +111,44 @@ fn GsPort.fill_tables(g: GsPort) needs { std.Unsafe } {
 }
 @inline fn apart(a: (u32, u32), b: (u32, u32)) -> bool { a.1 <= b.0 || b.1 <= a.0 }
 
-/// Whether batches give the same as one pixel after the other: nothing is read that the same
-/// primitive writes.
+/// Whether the state's pixels can be drawn in any order, and down to which row. That's the case as
+/// long as they lie apart from the depths and from the texture. Programs like to let the scissor end
+/// a row too late, or to never set it, and to keep a texture right behind the picture. So where the
+/// scissor's rows are too many, the most that are apart are taken. What goes further down is rare.
 @overflow(wrap)
 fn GsPort.settle_fast(mut g: GsPort) needs { std.Unsafe } {
     let d = g.draw
     g.fast = false
+    g.draw.reach = d.bottom
     if g.simple || d.bw == 0 { return }
-    let f = d.fb.pages(d.fb_base, d.bw, d.bottom.to_u32())
-    if f.1 > 512 { return }
-    if d.z_write || d.z_test != 1 {
-        let z = d.zb.pages(d.z_base, d.bw, d.bottom.to_u32())
-        if z.1 > 512 || !apart(f, z) { return }
-        if (d.mode & TEXTURED) != 0 && d.z_write && !g.texture_apart(z) { return }
+    let last = d.bottom
+    while !g.apart_down_to(last) {
+        // One row of pages less.
+        let rows = (1u32 << d.fb.high).to_i32()
+        last = (last | (rows - 1)) - rows
+        if last < d.top { return }
     }
-    if (d.mode & TEXTURED) != 0 {
-        if !g.texture_apart(f) { return }
-        g.how_sampled = d.tex.way()
-    }
+    g.draw.reach = last
+    if (d.mode & TEXTURED) != 0 { g.how_sampled = d.tex.way() }
     g.fast = true
 }
-/// Whether a primitive that reaches up to `right`, in sixteenths, can go into batches. Behind the
-/// buffer's width, pixels are the same as others further down.
-@inline @overflow(wrap) fn GsPort.fits(g: GsPort, right: i32) -> bool {
+@overflow(wrap)
+fn GsPort.apart_down_to(g: GsPort, last: i32) -> bool {
+    let d = g.draw
+    let f = d.fb.pages(d.fb_base, d.bw, last.to_u32())
+    if f.1 > 512 { return false }
+    let textured = (d.mode & TEXTURED) != 0
+    if d.z_write || d.z_test != 1 {
+        let z = d.zb.pages(d.z_base, d.bw, last.to_u32())
+        if z.1 > 512 || !apart(f, z) || (textured && d.z_write && !g.texture_apart(z)) { return false }
+    }
+    !textured || g.texture_apart(f)
+}
+/// Whether a primitive that reaches to `right`, in sixteenths, and down to row `last` can go into
+/// batches. Behind the buffer's width, pixels are the same as others further down.
+@inline @overflow(wrap) fn GsPort.fits(g: GsPort, right: i32, last: i32) -> bool {
     let end = g.draw.bw.to_i32() * 64
-    g.fast && (g.draw.right < end || up(right) <= end)
+    g.fast && (g.draw.right < end || up(right) <= end) && (last <= g.draw.reach || g.draw.reach == g.draw.bottom)
 }
 /// How many sizes of the texture may be read.
 @inline fn Texture.sizes(t: Texture) -> u32 { if t.levels == 0 || t.far < 2 { 1 } else { t.levels + 1 } }
