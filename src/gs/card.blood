@@ -13,6 +13,8 @@ const STATE_SIZE: u64 = 1360
 const STATES_HERE: u32 = 2048
 const PASS: u64 = 256
 const PASSES: u32 = 1024
+/// Behind the numbers for the shader: the runs of a pass.
+const RUNS_AT: u64 = 128
 /// Numbers for the card lie in one of three arenas, so that one can be filled while others are drawn.
 pub const ARENAS: u32 = 3
 const ARENA: u64 = 0x1800000
@@ -44,7 +46,19 @@ struct Collected {
     draw: Draw = Draw {}
     deep: bool = false
     height: u32 = 0
+    /// The part of the picture that it touches: the first column and row, and the last.
+    left: i32 = NOWHERE
+    top: i32 = NOWHERE
+    right: i32 = -1
+    bottom: i32 = -1
+    /// The first primitive replaces all of that, so nobody needs what was there.
+    fresh: bool = false
+    /// Primitives in a row that the same shader draws: which one (0 any, 1 plain rectangles) and how many.
+    runs: [u32; 32] = [0; 32]
+    run: u32 = 0
 }
+const NOWHERE: i32 = 4096
+const RUNS: u32 = 16
 
 /// Waits for the card worker to open the card. False when there is none.
 pub fn card_there(team: u64) -> bool needs { std.Unsafe } {
@@ -84,9 +98,13 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
     // Works out which pixels a line or a soft edge has.
     let hand = GsPort { vram, listing: true }
     let known = Known { draw: Draw {}, how_sampled: 0, indexed: false }
+    let begun = std.perf.now_ns()
+    let idle: u64 = 0
     while true {
         let granted = peek32(team + GRANTED)
+        let rest = std.perf.now_ns()
         let ready = card_next(team, done, granted)
+        idle += std.perf.now_ns() - rest
         while done != ready {
             let at = team + ORDERS + (done & (ORDERS_KEPT - 1)).to_u64() * ORDER
             if peek32(at) == 0 {
@@ -145,7 +163,8 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
             c.end_pass(mut card, memory)
             card.commit(c.arena)
             for k in 0u32..ARENAS { card.wait(k) }
-            for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, card.count.uploads), (24u64, card.count.ns)] { poke64(team + CARD + 16 + i, x) }
+            let busy = std.perf.now_ns() - begun - idle
+            for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, card.count.uploads), (24u64, card.count.ns), (32u64, busy)] { poke64(team + CARD + 16 + i, x) }
             show(team + GRANTED, wish)
         }
         if peek32(team + CLOSED) != 0 {
@@ -188,9 +207,65 @@ fn Collected.add(mut c: Collected, mut card: Gpu, memory: u64, known: Known, pal
         write_state(arena + STATES_AT, known, pal)
         c.states = 1
     }
+    // Where it is, as far as it can be seen.
+    let d = known.draw
+    let shift = (turn * d.bw * 64).to_i32()
+    let down = (turn << d.fb.high).to_i32()
+    let left = if j.kind == 2 { j.p.0 } else { least(j.p.0, j.q.0, j.r.0) >> 4 }
+    let right = if j.kind == 2 { j.p.1 } else { up(greatest(j.p.0, j.q.0, j.r.0)) - 1 }
+    left = between(left, d.left, d.right + 1) - shift
+    right = between(right, d.left - 1, d.right) - shift
+    if left < 0 { left = 0 }
+    if right >= (d.bw * 64).to_i32() { right = (d.bw * 64).to_i32() - 1 }
+    let top = j.first + down
+    let bottom = j.last + down
+    if left > right || top > bottom { return }
+    let whole = j.kind == 2 && cover == 0
+    if whole && left <= c.left && top <= c.top && right >= c.right && bottom >= c.bottom && d.replaces() && (!c.deep || d.z_write) {
+        // Nothing of what was drawn in this pass can be seen any more.
+        c.forget(c.prims)
+        c.fresh = d.fb.bits != 24 && (!c.deep || d.zb.bits != 24)
+    } else if left < c.left || top < c.top || right > c.right || bottom > c.bottom { c.fresh = false }
+    if left < c.left { c.left = left }
+    if top < c.top { c.top = top }
+    if right > c.right { c.right = right }
+    if bottom > c.bottom { c.bottom = bottom }
+    let plain = whole && (right - left + 1) * (bottom - top + 1) >= 4096 && d.plain(j.shape) is .Some(_)
+    c.count_run(if plain { 1 } else { 0 })
     write_prim(arena + c.prims.to_u64() * PRIM, j, c.states - 1, cover, turn)
     c.prims += 1
 }
+/// The open pass begins at primitive `n`, with nothing in it.
+fn Collected.forget(mut c: Collected, n: u32) {
+    c.first = n
+    c.run = 0
+    c.fresh = false
+    c.left = NOWHERE
+    c.top = NOWHERE
+    c.right = -1
+    c.bottom = -1
+}
+@overflow(wrap)
+fn Collected.count_run(mut c: Collected, kind: u32) {
+    let last = ((c.run - 1) * 2 & 31).to_u64()
+    if c.run > 0 && c.runs[last] == kind {
+        c.runs[last + 1] += 1
+        return
+    }
+    if c.run == RUNS {
+        // Too many changes: the shader that can draw anything takes them all.
+        c.runs[0] = 0
+        c.runs[1] = c.prims - c.first + 1
+        c.run = 1
+        return
+    }
+    let next = (c.run * 2 & 31).to_u64()
+    c.runs[next] = kind
+    c.runs[next + 1] = 1
+    c.run += 1
+}
+@inline fn between(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }
+@inline fn least(a: i32, b: i32, c: i32) -> i32 { if a < b { if a < c { a } else { c } } else if b < c { b } else { c } }
 
 /// Goes on in the next arena, as soon as the card has drawn what was in it.
 @overflow(wrap)
@@ -221,7 +296,7 @@ fn Collected.new_state(mut c: Collected, mut card: Gpu, memory: u64, d: Draw) ne
         c.end_pass(mut card, memory)
     }
     c.open = true
-    c.first = c.prims
+    c.forget(c.prims)
     c.draw = d
     c.deep = deep
     c.height = d.bottom.to_u32() + 1
@@ -241,9 +316,11 @@ fn Collected.end_pass(mut c: Collected, mut card: Gpu, memory: u64) needs { std.
         poke32(memory + at + i, x)
         i += 4
     }
-    card.pass(c.arena, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, n)
+    for k in 0u64..32u64 { poke32(memory + at + RUNS_AT + k * 4, c.runs[k]) }
+    let part = Part { x: c.left.to_u64(), y: c.top.to_u64(), w: (c.right - c.left + 1).to_u64(), h: (c.bottom - c.top + 1).to_u64() }
+    card.pass(memory, arena + c.first.to_u64() * PRIM, arena + STATES_AT, at, WHERE_AT, w, c.height, part, c.fresh, c.run)
     c.passes += 1
-    c.first = c.prims
+    c.forget(c.prims)
     // The card shouldn't have to wait for the end of everything.
     c.new_ones += 1
     if c.new_ones >= 4 || n >= 4096 {
@@ -327,8 +404,9 @@ fn write_prim(at: u64, j: Order, state: u32, cover: u32, turn: u32) needs { std.
     p.u(turn)
 }
 
-/// What the card did, when everything is drawn.
-pub fn GsPort.card_numbers(g: GsPort) -> str needs { std.Unsafe } {
+/// What the card did so far, when everything is drawn: passes, command buffers, uploads, nanoseconds in
+/// which it was busy, and those in which its worker was, waits for the card included.
+pub fn GsPort.card_did(g: GsPort) -> [u64; 5] needs { std.Unsafe } {
     let at = g.team + CARD + 16
-    "the card, which had ${peek64(at)} passes and ${peek64(at + 16)} uploads in ${peek64(at + 8)} command buffers and worked ${peek64(at + 24) / 1000} us"
+    [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32)]
 }

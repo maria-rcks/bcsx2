@@ -213,6 +213,16 @@ fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[c
   return o;
 }
 
+// A rectangle that takes nothing but writing (`plain` in batch.blood).
+fragment Pixel flat_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device const Prim *prims [[buffer(1)]],
+    constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]]) {
+  device const Prim &p = prims[in.prim]; constant State &d = states[p.state]; Pixel o; o.depth = depth;
+  uint c = (uint(p.r.at >> 24) & 255) | ((uint(p.g.at >> 24) & 255) << 8) | ((uint(p.b.at >> 24) & 255) << 16) | ((uint(p.a.at >> 24) & 255) << 24) | d.force;
+  o.color = pass.fb.bits == 16 ? c & 0x80f8f8f8 : pass.fb.bits == 24 ? (c & 0xffffff) | (color & 0xff000000) : c;
+  if (d.z_write) { uint z = uint(p.z.at >> 24); if (z > d.z_max) z = d.z_max; o.depth = z | (depth & (pass.zb.bits == 24 ? 0xff000000 : 0)); }
+  return o;
+}
+
 // An upload: pixel after pixel of the data goes into a rectangle.
 struct Load { Place l; uint base, bw, x, y, w, first, pad[2]; };
 kernel void load_k(uint i [[thread_position_in_grid]], device uint *vram [[buffer(0)]], constant Load &u [[buffer(1)]], device const uint *data [[buffer(2)]], constant uint *where [[buffer(4)]]) {

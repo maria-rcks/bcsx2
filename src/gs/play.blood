@@ -94,6 +94,7 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
         }
         let spent: u64 = 0
         let fields: u64 = 0
+        let before: [u64; 5] = if g.card { g.card_did() } else { [0; 5] }
         let on = true
         while on {
             let start = std.perf.now_ns()
@@ -114,7 +115,7 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
             }
         }
         if spent < best { best = spent }
-        shown = "$fields fields, ${g.count.prims} primitives, ${g.pixels()} pixels, ${g.count.uploaded} bytes uploaded, ${g.count.waits} waits for ${if hands == 0 && team != 0 { g.card_numbers() } else { "$hands more cores" }}"
+        shown = "$fields fields, ${g.count.prims} primitives, ${g.pixels()} pixels, ${g.count.uploaded} bytes uploaded, ${g.count.waits} waits for ${if g.card { card_line(before, g.card_did()) } else { "$hands more cores" }}"
     }
     std.sys.Stdio.eprintln("$shown in ${best / 1000} us")
     0
@@ -128,4 +129,9 @@ fn reason(memory: u64) -> str needs { std.Unsafe } {
         out.push_byte(c)
     }
     std.text.from_utf8_lossy(out)
+}
+
+/// What the card did in this round.
+fn card_line(a: [u64; 5], b: [u64; 5]) -> str {
+    "the card: ${b[0] - a[0]} passes and ${b[2] - a[2]} uploads in ${b[1] - a[1]} command buffers, busy ${(b[3] - a[3]) / 1000} us, its worker ${(b[4] - a[4]) / 1000} us"
 }
