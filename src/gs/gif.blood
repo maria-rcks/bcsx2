@@ -175,6 +175,7 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
             let hi = peek64(here + 8)
             g.gif.tag = [lo.to_u32(), (lo >> 32).to_u32(), hi.to_u32(), (hi >> 32).to_u32()]
             g.gif.q = 1.0
+            g.arrive(GS_CYCLE)
             i += 1
             p.left = (lo & 0x7fff).to_u32()
             p.last = (lo & 0x8000) != 0
@@ -190,6 +191,7 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
         }
         if p.kind >= 2 {
             let run = if n - i < p.left { n - i } else { p.left }
+            g.arrive_image(run.to_u64())
             g.upload(here, run.to_u64() * 16)
             p.left -= run
             i += run
@@ -197,10 +199,11 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
             let lo = peek64(here)
             let hi = peek64(here + 8)
             let reg = ((p.list >> (p.next * 4)) & 15).to_u32()
-            if reg == 14 && (hi & 0x7f) == 0x60 && (g.csr & CSR_SIGNAL) != 0 {
+            if reg == 14 && (hi & 0x7f) == 0x60 && g.signal_pending() {
                 g.gif.stalled = true
                 break
             }
+            g.arrive(GS_CYCLE)
             g.packed(reg, lo, hi)
             i += 1
             p.next += 1
@@ -209,6 +212,7 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
                 p.left -= 1
             }
         } else {
+            g.arrive(GS_CYCLE * 2)
             for half in 0u64..2u64 {
                 // The last half of an odd list is only there to fill the quadword.
                 if p.left == 0 { break }
@@ -225,6 +229,7 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
         if p.left == 0 && p.last { p.open = false }
     }
     g.gif.paths[slot] = p
+    if i > 0 { g.free_path(path) }
     g.hand_out()
     if g.tape.on && i > 0 { g.tape.packets(path, at, i) }
     i

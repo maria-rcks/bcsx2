@@ -170,6 +170,13 @@ pub fn Machine.dma_done(mut m: Machine, i: u64) {
 fn Machine.dma_step(mut m: Machine, i: u64) needs { std.Unsafe, Host } {
     let c = m.dmac.ch[i]
     if (c.chcr & 0x100) == 0 { return }
+    // The graphics chip may still be drawing what came before (gs/clock.blood). Then the next piece, or the end,
+    // has to wait. A block is still taken at once, so MADR and QWC jump to its end.
+    let wait = m.gs_wait(i)
+    if wait > 0 {
+        m.dma_go(i, wait)
+        return
+    }
     if c.qwc > 0 {
         let moved = m.dma_move(i, c)
         if moved == 0 { return }

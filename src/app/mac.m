@@ -10,9 +10,11 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 enum { RING = 48000 };              // frames of sound that fit, one second
 static int16_t ring[RING * 2];
@@ -32,8 +34,10 @@ static _Atomic uint32_t presenting;
 static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
 static _Atomic int sharpness = 1, drawn;       // what the menu says, and what the card does instead if that is too much
 static _Atomic bool up;              // the window is there and has a size
-static _Atomic bool playing, away;   // the game has begun, and nobody can see it: then it waits
-static id<NSObject> activity;        // held while a game runs, so that macOS gives it the fast cores
+static _Atomic bool away, resting;   // nobody can see the window, and the console waits for that reason
+static id<NSObject> activity;        // held by the console's thread while a game runs, so that it gets the fast cores
+static uint32_t worked, slow;        // see bcsx2_app_slow
+static bool counting;
 // Pictures that were left out: how many, and of the first ones which and why.
 enum { BUSY, NO_PLACE, NO_PAGE, NOTED = 64 };
 static _Atomic uint64_t handed, missed, left_out[NOTED];
@@ -109,14 +113,7 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
   [NSApp activateIgnoringOtherApps:YES];
   if (!atomic_load(&chosen)) dispatch_async(dispatch_get_main_queue(), ^{ [self open:nil]; });
 }
-// Without the activity, macOS put the console's thread on slow cores for a part of the time, and a quarter of a heavy
-// game's pictures came too late. It ends with the game, and while the game waits.
-- (void)settle {
-  bool hidden = NSApp.hidden || self.window.miniaturized, runs = atomic_load(&playing) && !hidden && !atomic_load(&closing);
-  atomic_store(&away, hidden);
-  if (runs && !activity) activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"A game runs"];
-  if (!runs && activity) { [NSProcessInfo.processInfo endActivity:activity]; activity = nil; }
-}
+- (void)settle { atomic_store(&away, NSApp.hidden || self.window.miniaturized); }
 - (void)windowDidMiniaturize:(NSNotification *)n { [self settle]; }
 - (void)windowDidDeminiaturize:(NSNotification *)n { [self settle]; }
 - (void)applicationDidHide:(NSNotification *)n { [self settle]; }
@@ -153,7 +150,7 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
 static OSStatus fill(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *t, UInt32 bus, UInt32 n, AudioBufferList *out) {
   int16_t *to = out->mBuffers[0].mData;
   uint64_t at = atomic_load(&played), have = atomic_load(&written) - at;
-  if (!atomic_load(&sounding) || atomic_load(&away)) { memset(to, 0, n * 4); return noErr; }
+  if (!atomic_load(&sounding) || atomic_load(&resting)) { memset(to, 0, n * 4); return noErr; }
   UInt32 take = have < n ? (UInt32)have : n;
   for (UInt32 i = 0; i < take; i++) memcpy(to + i * 2, ring + ((at + i) % RING) * 2, 4);
   if (take < n) { memset(to + take * 2, 0, (n - take) * 4); atomic_fetch_add(&silent, n - take); }
@@ -215,7 +212,6 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
     }
     [NSApp run];
     atomic_store(&closing, 1);
-    [host settle];
     if (unit) { AudioOutputUnitStop(unit); AudioComponentInstanceDispose(unit); }
     [host.window orderOut:nil];
   }
@@ -352,16 +348,62 @@ uint64_t bcsx2_app_buttons(void) {
 // The game waits while its window is minimised or the app is hidden.
 int32_t bcsx2_app_away(void) { return atomic_load(&away); }
 
-// The game begins. Tells macOS how much of each picture's time this thread needs, as sound programs do.
+// The game begins, or goes on after a rest. For the console's own thread, and the order counts: first the activity, then
+// how much of each picture's time this thread needs. The other way round, or with the activity asked for on another
+// thread, macOS put this one on slow cores in about 130 of the first 200 pictures.
 int32_t bcsx2_app_punctual(uint64_t period_ns) {
-  atomic_store(&playing, true);
-  dispatch_async(dispatch_get_main_queue(), ^{ [(Host *)NSApp.delegate settle]; });
+  @autoreleasepool {
+    if (!activity) activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"A game runs"];
+  }
   mach_timebase_info_data_t b;
   mach_timebase_info(&b);
   double ticks = (double)b.denom / b.numer;
   thread_time_constraint_policy_data_t p = { (uint32_t)(period_ns * ticks), (uint32_t)(8e6 * ticks), (uint32_t)(14e6 * ticks), 1 };
-  return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  int32_t refused = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  worked = slow = 0;
+  atomic_store(&resting, false);
+  return refused;
 }
+// The game waits or has ended. Gives back what `punctual` asked for, on the same thread.
+void bcsx2_app_rest(void) {
+  atomic_store(&resting, true);
+  thread_standard_policy_data_t p = { 0 };
+  thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_STANDARD_POLICY, (thread_policy_t)&p, THREAD_STANDARD_POLICY_COUNT);
+  @autoreleasepool {
+    if (activity) [NSProcessInfo.processInfo endActivity:activity];
+    activity = nil;
+  }
+}
+
+// Whether the console's thread gets fast cores: a check for the scripts, so only without focus. `thread_selfcounts` isn't
+// in Apple's public headers, and where it is missing nothing is said.
+struct counts { uint64_t instructions, cycles, user, system; };   // for each kind of core, the fast ones first
+enum { KINDS = 4, FIRST = 200 };
+static struct counts before[KINDS];
+static int count_now(struct counts *to) {
+  static int (*ask)(uint32_t, void *, size_t);
+  static int kinds;
+  if (!kinds) {
+    size_t n = sizeof kinds;
+    ask = (int (*)(uint32_t, void *, size_t))dlsym(RTLD_DEFAULT, "thread_selfcounts");
+    if (!ask || sysctlbyname("hw.nperflevels", &kinds, &n, NULL, 0) || kinds < 2 || kinds > KINDS) kinds = -1;
+  }
+  return kinds > 0 && !ask(4, to, sizeof *to * (size_t)kinds) ? kinds : 0;
+}
+// Around the work for one picture.
+void bcsx2_app_work_begins(void) { if (quiet && worked < FIRST) counting = count_now(before) > 0; }
+void bcsx2_app_work_ends(void) {
+  struct counts now[KINDS];
+  if (!quiet || worked >= FIRST || !counting || !count_now(now)) return;
+  mach_timebase_info_data_t b;
+  mach_timebase_info(&b);
+  uint64_t ticks = now[1].user - before[1].user + now[1].system - before[1].system;
+  if (ticks * b.numer / b.denom > 200000) slow++;
+  worked++;
+}
+// How many of the first pictures since the last beginning, `FIRST` at most, had more than 0.2 ms of their work done on slow
+// cores, and from bit 32 on how many were looked at. 0 when nobody can say.
+uint64_t bcsx2_app_slow(void) { return (uint64_t)worked << 32 | slow; }
 void bcsx2_app_sleep(uint64_t ns) {
   mach_timebase_info_data_t b;
   mach_timebase_info(&b);

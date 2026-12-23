@@ -57,20 +57,9 @@ pub fn GsPort.write(mut g: GsPort, reg: u32, x: u64) needs { std.Unsafe, Host } 
             g.start_transfer()
         }
         0x54 => g.upload_word(x)
-        0x60 => {
-            let mask = x >> 32
-            g.siglblid = (g.siglblid & ~mask) | (x & mask)
-            g.csr |= CSR_SIGNAL
-            g.news |= CSR_SIGNAL
-        }
-        0x61 => {
-            g.csr |= CSR_FINISH
-            g.news |= CSR_FINISH
-        }
-        0x62 => {
-            let mask = x & 0xffffffff00000000
-            g.siglblid = (g.siglblid & ~mask) | ((x << 32) & mask)
-        }
+        0x60 => g.say_later(1, x)
+        0x61 => g.say_later(0, 0)
+        0x62 => g.say_later(2, x)
         _ => if reg < 0x60 { g.set(reg, x) }
     }
 }

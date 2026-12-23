@@ -7,7 +7,7 @@ set -eu
 out=$(realpath -m "$1")
 cd "$(dirname "$0")/.."
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-blood --db "${ARM_STORE:-/tmp/bcsx2-arm-store}" build --target linux-arm64 --emit ir -o "$w/ir" >/dev/null
+tools/blood-ir.sh linux-arm64 "$w/ir" "${ARM_STORE:-}"
 f=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt"); mkdir "$w/o"
 if [ -n "${JOINED:-}" ]; then llvm-link "$w"/ir/*.ll -o "$w/all.bc"; clang -c $f "$w/all.bc" -o "$w/o/all.o"; else
 ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "clang -c $f \$1 -o $w/o/\$(basename \$1 .ll).o" _ {}

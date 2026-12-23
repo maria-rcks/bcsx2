@@ -76,9 +76,30 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 | Both circuits, their place, size and repeated pixels, and the merge with a fixed or the picture's alpha | documented as registers, the exact rounding is assumed. No program can read the result back |
 | With `INT` and `FFMD` set, each line of the buffer is shown in both fields | assumed. The PNG has every line twice |
 
+## How long drawing takes
+
+`src/gs/clock.blood` estimates it for each primitive and each 16 bytes, on the console's clock. No table of the chip's timing is public, so the estimate follows one rule: **it is never slower than any published number**. The numbers and where they are from stand beside each other in that file.
+
+| What | Behavior | Basis |
+|---|---|---|
+| Pixels | 16 per cycle of the chip, 8 with a texture, for all formats, depth and blending included | documented: Sony's rates, as quoted by G. Bain (AGDC 2002) and others |
+| Small triangles | at least 2 cycles, 4 with a texture | documented: 75 and 37.5 million per second. Bain's chart for 2 by 2 and 4 by 4 agrees |
+| Data of images | 8 bytes per cycle, slower for 8 and 4 bits | documented: the bus carries 1.2 GB/s. Bain measured 1090, 1075, 800 and 385 MB/s |
+| FINISH | when everything before it is drawn | documented |
+| SIGNAL, LABEL | when the chip gets to them, which may be before the last primitive is drawn | assumed |
+| A channel or path | is free when the chip has got to all but the last 16 quadwords | assumed, from the size of the interface's queue |
+| VU1 | goes on while its packet is drawn. Its next XGKICK waits, and so do FLUSH and FLUSHA | documented |
+
+What is missing makes a console slower than this: leaving a page of memory, textures drawn smaller than they are, turning around in copies. Compared with Bain's chart, triangles of 8 by 8 take 60 to 70% of the time that he measured, and those of 64 by 64 about 55 to 80%.
+
+No program of ps2autotests measures any of it, so all of them print the same with and without this clock.
+
+- **A block of DMA is still taken at once.** MADR and QWC jump to its end, and only CHCR, D_STAT and the interrupt come later. A program that watches those two sees no time pass.
+- **The ring buffer in memory** (MFIFO) has no check against writing over what the chip's channel hasn't read. Nothing describes what a console does then. Programs look at TADR before they write, and that is always true here. The chip is never slower than a console's, so a program that doesn't look, and works there, works here.
+
 ## On the graphics card
 
-`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a Mac's window the card draws unless `--hands` asks for the cores, and the menu's "Draw with the Graphics Card" changes between both while a game runs. The cores draw the first pictures, until the card is open, and all of them when no card can.
+`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a Mac's window the card draws unless `--hands` asks for the cores, and the menu's "Draw with the Graphics Card" changes between both while a game runs. The card is opened while the window comes up, and a game begins when both are ready. After a second without it, or when no card can, the cores draw.
 
 - The card reads and writes the graphics memory where it is. A pass loads the part of the picture that it touches into the card's tiles, draws, and stores it.
 - What a later rectangle covers completely isn't drawn, and then nothing has to be loaded either.

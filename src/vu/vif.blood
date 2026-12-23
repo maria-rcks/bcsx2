@@ -406,10 +406,13 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
             // They wait for the program, and some also for packets that are on their way.
             m.vu_catch_up(which)
             let packets = cmd == 0x11 || cmd == 0x13 || cmd == 0x15
-            let sending = m.vu.kick_left > 0 || m.gs.gif.paths[0].open || m.gs.gif.paths[1].open
+            let drawn = if m.vu.unit[1].kick_until > m.gs_until(2) { m.vu.unit[1].kick_until } else { m.gs_until(2) }
+            let sending = m.vu.kick_left > 0 || m.gs.gif.paths[0].open || m.gs.gif.paths[1].open || drawn > m.cpu.cycles
             let third = m.gs.gif.paths[2].open || (m.dmac.ch[GIF].chcr & 0x100) != 0
             if m.vu.unit[w].running || (packets && sending) || (cmd == 0x13 && third && !m.gs.gif.holds_path3()) {
                 m.vif_waits(which)
+                // The end of the drawing is known, so nobody has to look for it.
+                if packets && drawn > m.cpu.cycles && drawn < m.queue.due[Event.Vu.slot()] { m.plan_at(.Vu, drawn) }
                 return false
             }
             if cmd == 0x14 || cmd == 0x15 { m.vif_start(which, code & 0xffff) } else if cmd == 0x17 { m.vif_start(which, m.vu.unit[w].pc) }
