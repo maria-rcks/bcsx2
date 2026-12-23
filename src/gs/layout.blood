@@ -1,0 +1,141 @@
+/// How the graphics chip lays out pixels in its 4 MB, for each of its formats.
+///
+/// Memory is split into pages of 8 KiB and those into 32 blocks of 256 bytes. Inside a page, the
+/// place of a pixel is one number that depends on x alone, XORed with one that depends on y alone.
+/// So there is a small table for each direction, and the depth formats only turn two bits over.
+namespace bcsx2
+
+pub const CT32: u32 = 0x00
+pub const CT24: u32 = 0x01
+pub const CT16: u32 = 0x02
+pub const CT16S: u32 = 0x0a
+pub const T8: u32 = 0x13
+pub const T4: u32 = 0x14
+pub const T8H: u32 = 0x1b
+pub const T4HL: u32 = 0x24
+pub const T4HH: u32 = 0x2c
+pub const Z32: u32 = 0x30
+pub const Z24: u32 = 0x31
+pub const Z16: u32 = 0x32
+pub const Z16S: u32 = 0x3a
+
+/// One of the 5 arrangements, and how a pixel lies in its unit of storage.
+@derive(Copy, Eq) pub struct Layout {
+    pub psm: u32 = 0
+    /// Where this arrangement's 128 entries begin in the tables.
+    pub table: u32 = 0
+    /// Turns the blocks over for depth formats.
+    pub flip: u32 = 0
+    /// Page size: the shifts for x and y.
+    pub wide: u32 = 6
+    pub high: u32 = 5
+    /// Units of storage in memory: 2^20 words, 2^21 halves, 2^22 bytes or 2^23 nibbles.
+    pub units: u32 = 20
+    /// Bits in a pixel, and where they begin in the unit.
+    pub bits: u32 = 32
+    pub low: u32 = 0
+}
+
+pub fn layout(psm: u32) -> Layout {
+    match psm {
+        0x01 => Layout { psm, bits: 24 }
+        0x02 => Layout { psm, table: 128, wide: 6, high: 6, units: 21, bits: 16 }
+        0x0a => Layout { psm, table: 256, wide: 6, high: 6, units: 21, bits: 16 }
+        0x13 => Layout { psm, table: 384, wide: 7, high: 6, units: 22, bits: 8 }
+        0x14 => Layout { psm, table: 512, wide: 7, high: 7, units: 23, bits: 4 }
+        0x1b => Layout { psm, bits: 8, low: 24 }
+        0x24 => Layout { psm, bits: 4, low: 24 }
+        0x2c => Layout { psm, bits: 4, low: 28 }
+        0x30 => Layout { psm, flip: 0x600 }
+        0x31 => Layout { psm, flip: 0x600, bits: 24 }
+        0x32 => Layout { psm, table: 128, flip: 0xc00, wide: 6, high: 6, units: 21, bits: 16 }
+        0x3a => Layout { psm, table: 256, flip: 0xc00, wide: 6, high: 6, units: 21, bits: 16 }
+        _ => Layout { psm: 0 }
+    }
+}
+
+/// Whether there is such a format.
+pub fn known_psm(psm: u32) -> bool { psm == 0 || layout(psm).psm == psm }
+
+/// XORs together the entries of `bits` whose bit is set in `n`.
+fn spread(n: u32, bits: [u32; 7]) -> u32 {
+    let out: u32 = 0
+    for i in 0u32..7u32 { if ((n >> i) & 1) != 0 { out ^= bits[i.to_u64()] } }
+    out
+}
+
+const X_BITS: [[u32; 7]; 5] = [
+    [1, 4, 8, 64, 256, 1024, 0],
+    [2, 8, 16, 1, 256, 1024, 0],
+    [2, 8, 16, 1, 256, 2048, 0],
+    [4, 16, 32, 2, 256, 1024, 4096],
+    [8, 32, 64, 2, 4, 1024, 4096],
+]
+const Y_BITS: [[u32; 7]; 5] = [
+    [2, 16, 32, 128, 512, 0, 0],
+    [4, 32, 64, 128, 512, 2048, 0],
+    [4, 32, 64, 128, 1024, 512, 0],
+    [8, 33, 96, 128, 512, 2048, 0],
+    [16, 65, 192, 256, 512, 2048, 8192],
+]
+
+fn tables(bits: [[u32; 7]; 5]) -> [u32; 640] {
+    let out: [u32; 640] = [0; 640]
+    for t in 0u64..5u64 {
+        for n in 0u32..128u32 { out[t * 128 + n.to_u64()] = spread(n, bits[t]) }
+    }
+    out
+}
+pub const X_AT: [u32; 640] = tables(X_BITS)
+pub const Y_AT: [u32; 640] = tables(Y_BITS)
+
+/// The first unit of block `base`, for a layout with this many units.
+@inline @overflow(wrap) pub fn Layout.base(l: Layout, base: u32) -> u32 { base << (l.units - 14) }
+
+/// Everything of a pixel's place that depends on y, for a buffer `bw` times 64 pixels wide. The
+/// lower half is XORed with the part for x, the upper is added.
+@inline @overflow(wrap) pub fn Layout.row(l: Layout, base: u32, bw: u32, y: u32) -> Row {
+    let pages = if l.wide == 7 { bw >> 1 } else { bw }
+    Row {
+        start: l.base(base) + (((y >> l.high) * pages) << (l.units - 9))
+        inside: Y_AT[(l.table + (y & ((1u32 << l.high) - 1))).to_u64()] ^ l.flip
+    }
+}
+@derive(Copy) pub struct Row { pub start: u32, pub inside: u32 }
+
+/// The unit of storage that pixel `x` of a row is in.
+@inline @overflow(wrap) pub fn Layout.at(l: Layout, r: Row, x: u32) -> u32 {
+    let page = (x >> l.wide) << (l.units - 9)
+    (r.start + page + (r.inside ^ X_AT[(l.table + (x & ((1u32 << l.wide) - 1))).to_u64()])) & ((1u32 << l.units) - 1)
+}
+
+/// The bits of the pixel in unit `at` of the graphics memory that begins at `vram`.
+@inline @overflow(wrap) pub fn Layout.get(l: Layout, vram: u64, at: u32) -> u32 needs { std.Unsafe } {
+    match l.units {
+        20 => {
+            let x = peek32(vram + (at & 0xfffff).to_u64() * 4)
+            if l.bits == 32 { x } else { (x >> l.low) & ((1u32 << l.bits) - 1) }
+        }
+        21 => peek16(vram + (at & 0x1fffff).to_u64() * 2).to_u32()
+        22 => peek8(vram + (at & 0x3fffff).to_u64()).to_u32()
+        _ => (peek8(vram + ((at >> 1) & 0x3fffff).to_u64()).to_u32() >> ((at & 1) * 4)) & 15
+    }
+}
+@inline @overflow(wrap) pub fn Layout.put(l: Layout, vram: u64, at: u32, x: u32) needs { std.Unsafe } {
+    match l.units {
+        20 => {
+            let to = vram + (at & 0xfffff).to_u64() * 4
+            if l.bits == 32 { poke32(to, x) } else {
+                let mask = ((1u32 << l.bits) - 1) << l.low
+                poke32(to, (peek32(to) & ~mask) | ((x << l.low) & mask))
+            }
+        }
+        21 => poke16(vram + (at & 0x1fffff).to_u64() * 2, x.to_u16())
+        22 => poke8(vram + (at & 0x3fffff).to_u64(), x.to_u8())
+        _ => {
+            let to = vram + ((at >> 1) & 0x3fffff).to_u64()
+            let shift = (at & 1) * 4
+            poke8(to, ((peek8(to).to_u32() & ~(15u32 << shift)) | ((x & 15) << shift)).to_u8())
+        }
+    }
+}
