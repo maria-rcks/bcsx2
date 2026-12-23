@@ -42,8 +42,4 @@ Commercial games weren't measured, and they are known to reach the limits.
 
 ## Next
 
-`docs/climb.md` has the numbers. What counts is the Apple M2. In the real programs above, graphics takes the most time and the units a third or less. In `logo`, the heaviest for them, the blocks themselves come first, then the interface that unpacks, then quotients.
-
-1. Hold whole-number registers across a block too.
-2. One test instead of two for a product and its sum, if the M2 gains from it.
-3. Go on in machine code when a turn's time is up and nothing else waits: most visits end only because of that.
+Nothing for speed: no game at hand is held up by the units. Ideas that weren't tried: whole-number registers held across a block, one test instead of two for a product and its sum, and going on in machine code when a turn's time is up and nothing else waits.
