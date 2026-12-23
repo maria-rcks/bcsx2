@@ -27,7 +27,7 @@ General knowledge of the MIPS, arm64 and x86-64 instruction sets and of the Mach
 
 PCSX2 2.8.2 was downloaded as a program, to see which processor its Mac build is made for. It will be measured against. Its source was not opened.
 
-[Play!](https://github.com/jpd002/Play-) may be read under its BSD license, with credit in THIRD-PARTY.md. One file was opened, `Source/gs/GsPixelFormats.cpp`, to check the order of blocks and columns in graphics memory. bcsx2 has them as formulas of its own. At fcca0c4, `Source/ee/IPU.cpp` was read for what the documentation leaves open about the video decoder: how `IDEC` begins and ends a slice, what `IPU_CMD` shows before the first command, and that games start DMA again right after a command.
+[Play!](https://github.com/jpd002/Play-) may be read under its BSD license, with credit in THIRD-PARTY.md. One file was opened, `Source/gs/GsPixelFormats.cpp`, to check the order of blocks and columns in graphics memory. bcsx2 has them as formulas of its own. At fcca0c4, `Source/ee/IPU.cpp` was read for what the documentation leaves open about the video decoder: how `IDEC` begins and ends a slice, what `IPU_CMD` shows before the first command, and that games start DMA again right after a command. To measure it beside bcsx2, its own build of commit fcca0c4a is run, and these were read to see how it is started, counts pictures and where it keeps files: `Source/ui_libretro/`, parts of `Source/gs/GSHandler.cpp` and `Source/PS2VM.cpp`, and `src/PathUtils.cpp` of its Framework. Nothing of them is in bcsx2.
 
 [gsKit](https://github.com/ps2dev/gsKit) (AFL 2.0): its example programs are run as tests. They aren't part of this repository.
 
