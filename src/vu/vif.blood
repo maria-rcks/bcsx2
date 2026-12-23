@@ -1,0 +1,451 @@
+/// The vector interfaces: they read a stream of commands and data, unpack vectors into the units'
+/// memory, load and start their programs, and hand packets to the graphics chip on path 2.
+namespace bcsx2
+
+const VIF_QUEUE: u32 = 256
+
+pub struct Vif {
+    /// Words that were taken but not used yet.
+    queue: [u32; 256] = [0; 256]
+    first: u32 = 0
+    count: u32 = 0
+    /// Bytes of the first word that an unpacking already used.
+    used: u32 = 0
+    /// The command that is being carried out, and whether it still needs something.
+    pub code: u32 = 0
+    busy: bool = false
+    /// It waits for the unit's program or for the way to the graphics chip.
+    waits: bool = false
+    /// Bits 6 to 13 of the status, and the direction in bit 23.
+    pub stat: u32 = 0
+    pub err: u32 = 0
+    pub mark: u32 = 0
+    pub cycle: u32 = 0
+    pub mode: u32 = 0
+    /// Vectors, words or quadwords left.
+    pub num: u32 = 0
+    pub mask: u32 = 0
+    pub itops: u32 = 0
+    pub base: u32 = 0
+    pub offset: u32 = 0
+    pub tops: u32 = 0
+    pub itop: u32 = 0
+    pub top: u32 = 0
+    pub row: [u32; 4] = [0; 4]
+    pub col: [u32; 4] = [0; 4]
+    /// Where the next vector goes, its place in the write cycle, and the last data.
+    to: u32 = 0
+    step: u32 = 0
+    last: [u32; 4] = [0; 4]
+    /// The channel was told to wait, or was stopped after the current command.
+    full: bool = false
+    stopping: bool = false
+}
+
+const VIF_MARKED: u32 = 0x40
+const VIF_SECOND: u32 = 0x80
+const VIF_STOPPED: u32 = 0x100
+const VIF_BROKEN: u32 = 0x200
+const VIF_INT_STALL: u32 = 0x400
+const VIF_INT: u32 = 0x800
+const VIF_BAD: u32 = 0x2000
+
+@overflow(wrap)
+fn Vif.push(mut f: Vif, x: u32) {
+    f.queue[((f.first + f.count) & 255).to_u64()] = x
+    f.count += 1
+}
+@overflow(wrap)
+fn Vif.pop(mut f: Vif) -> u32 {
+    let x = f.queue[(f.first & 255).to_u64()]
+    f.first += 1
+    f.count -= 1
+    x
+}
+/// Byte `i` from where unpacking stands, or 0 behind the end of what has come.
+@overflow(wrap)
+@inline fn Vif.byte(f: Vif, i: u32) -> u32 {
+    let at = f.used + i
+    if (at >> 2) >= f.count { 0 } else { (f.queue[((f.first + (at >> 2)) & 255).to_u64()] >> ((at & 3) * 8)) & 0xff }
+}
+fn Vif.stalled(f: Vif) -> bool { (f.stat & (VIF_STOPPED | VIF_BROKEN | VIF_INT_STALL | VIF_BAD)) != 0 }
+
+/// Element `i` of the vector that comes next, made 32 bits wide.
+@overflow(wrap)
+fn Vif.element(f: Vif, i: u32, size: u32, unsigned: bool) -> u32 {
+    let at = i * size
+    let b = f.byte(at)
+    if size == 1 { return if unsigned || b < 0x80 { b } else { b | 0xffffff00 } }
+    let h = b | (f.byte(at + 1) << 8)
+    if size == 2 { return if unsigned || h < 0x8000 { h } else { h | 0xffff0000 } }
+    h | (f.byte(at + 2) << 16) | (f.byte(at + 3) << 24)
+}
+
+/// Bytes of one vector in the stream.
+fn unpack_size(code: u32) -> u32 {
+    let kind = (code >> 24) & 15
+    if kind == 15 { 2 } else { ((kind >> 2) + 1) * (4u32 >> (kind & 3)) }
+}
+
+/// Reads the next vector. Two numbers fill all four fields, and behind three the fourth field gets
+/// whatever comes next in the stream.
+@overflow(wrap)
+fn Vif.vector(mut f: Vif) {
+    let kind = (f.code >> 24) & 15
+    let unsigned = (f.code & 0x4000) != 0
+    if kind == 15 {
+        let h = f.byte(0) | (f.byte(1) << 8)
+        f.last = [(h & 31) << 3, ((h >> 5) & 31) << 3, ((h >> 10) & 31) << 3, (h >> 15) << 7]
+    } else {
+        let size = 4u32 >> (kind & 3)
+        for i in 0u32..4u32 {
+            let from = if (kind >> 2) == 0 { 0 } else if (kind >> 2) == 1 { i & 1 } else { i }
+            f.last[i.to_u64()] = f.element(from, size, unsigned)
+        }
+    }
+    f.used += unpack_size(f.code)
+    while f.used >= 4 {
+        let _ = f.pop()
+        f.used -= 4
+    }
+}
+
+/// Unpacks as much as has come. True when the command is finished.
+@overflow(wrap)
+fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
+    let cl = f.cycle & 0xff
+    let wl = (f.cycle >> 8) & 0xff
+    if wl == 0 { wl = 256 }
+    let size = unpack_size(f.code)
+    let masked = (f.code & 0x10000000) != 0
+    let plain = (f.code & 0x0f000000) != 0x0f000000
+    while f.num > 0 {
+        // Within a cycle only the first CL writes take data. The others fill the rest.
+        let reads = f.step < cl || cl >= wl
+        if reads {
+            if f.used + size > f.count * 4 { return false }
+            f.vector()
+        }
+        let line = if f.step < 3 { f.step } else { 3 }
+        let at = data + (f.to & quads).to_u64() * 16
+        for i in 0u32..4u32 {
+            let how = if masked { (f.mask >> (line * 8 + i * 2)) & 3 } else { 0 }
+            let k = i.to_u64()
+            if how == 0 {
+                let x = f.last[k]
+                if plain && f.mode != 0 {
+                    if f.mode != 3 { x += f.row[k] }
+                    if f.mode != 1 { f.row[k] = x }
+                }
+                poke32(at + k * 4, x)
+            } else if how == 1 { poke32(at + k * 4, f.row[k]) } else if how == 2 { poke32(at + k * 4, f.col[line.to_u64()]) }
+        }
+        f.to += 1
+        f.step += 1
+        f.num -= 1
+        if f.step >= wl {
+            f.step = 0
+            if cl > wl { f.to += cl - wl }
+        }
+    }
+    // The next command begins at a whole word.
+    if f.used != 0 {
+        let _ = f.pop()
+        f.used = 0
+    }
+    true
+}
+
+/// Words that the interface keeps for itself: 8 quadwords, or 16 on VIF1.
+fn vif_room(which: u32) -> u32 { if which == 0 { 32 } else { 64 } }
+
+/// `n` times 16 bytes for vector interface `which`. Says how many were taken.
+@overflow(wrap)
+pub fn Machine.vif_feed(mut m: Machine, which: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    let took: u32 = 0
+    while took < n {
+        // A packet for the graphics chip goes there straight from memory.
+        if w == 1 && m.vu.vif[1].direct() && m.vu.vif[1].count == 0 && !m.vu.vif[1].stalled() {
+            let left = m.vu.vif[1].num
+            let some = if left < n - took { left } else { n - took }
+            let gone = m.gif_feed(2, at + took.to_u64() * 16, some)
+            took += gone
+            m.vu.vif[1].num = left - gone
+            if left == gone { m.vu.vif[1].busy = false }
+            if gone < some { break }
+            continue
+        }
+        if m.vu.vif[w].count + 4 > vif_room(which) { break }
+        for i in 0u64..4u64 { m.vu.vif[w].push(peek32(at + took.to_u64() * 16 + i * 4)) }
+        took += 1
+        m.vif_run(which)
+    }
+    m.vu.vif[w].full = took < n
+    took
+}
+
+/// The upper half of a DMA tag, which goes to the vector interface before the data.
+pub fn Machine.vif_tag(mut m: Machine, which: u32, x: u64) needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    if m.vu.vif[w].count + 2 > VIF_QUEUE {
+        m.miss("vif$which.tags without data")
+        return
+    }
+    m.vu.vif[w].push(x.to_u32())
+    m.vu.vif[w].push((x >> 32).to_u32())
+    m.vif_run(which)
+}
+
+fn Vif.direct(f: Vif) -> bool { f.busy && ((f.code >> 24) & 0x7e) == 0x50 }
+
+/// Goes on after something it waited for, and wakes its DMA channel.
+pub fn Machine.vif_wake(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    m.vif_run(which)
+    if m.vu.vif[w].full && m.vu.vif[w].count + 4 <= vif_room(which) { m.dma_go(w, 8) }
+}
+
+/// Carries out commands until data is missing or something is in the way.
+@overflow(wrap)
+fn Machine.vif_run(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    while !m.vu.vif[w].stalled() {
+        if !m.vu.vif[w].busy {
+            if m.vu.vif[w].stopping {
+                m.vu.vif[w].stopping = false
+                m.vu.vif[w].stat |= VIF_STOPPED
+                return
+            }
+            if m.vu.vif[w].count == 0 { return }
+            let code = m.vu.vif[w].pop()
+            m.vu.vif[w].code = code
+            m.vu.vif[w].busy = true
+            m.vu.vif[w].num = 0
+            m.vif_begin(which, code)
+        }
+        if m.vu.vif[w].stalled() || !m.vif_go_on(which) { return }
+        m.vu.vif[w].busy = false
+        let code = m.vu.vif[w].code
+        if (code >> 31) != 0 && (m.vu.vif[w].err & 1) == 0 {
+            // It interrupts and stops before the next command, but MARK only interrupts.
+            m.vu.vif[w].stat |= VIF_INT
+            if ((code >> 24) & 0x7f) != 7 { m.vu.vif[w].stat |= VIF_INT_STALL }
+            m.raise(4 + which)
+        }
+    }
+}
+
+/// What a command does at once, or prepares.
+@overflow(wrap)
+fn Machine.vif_begin(mut m: Machine, which: u32, code: u32) {
+    let w = (which & 1).to_u64()
+    let imm = code & 0xffff
+    let num = (code >> 16) & 0xff
+    let cmd = (code >> 24) & 0x7f
+    let one = w == 1
+    if cmd >= 0x60 {
+        let to = imm & 0x3ff
+        if one && (imm & 0x8000) != 0 { to += m.vu.vif[w].tops }
+        m.vu.vif[w].to = to
+        m.vu.vif[w].step = 0
+        m.vu.vif[w].num = if num == 0 { 256 } else { num }
+        return
+    }
+    match cmd {
+        0x00 | 0x10 | 0x14 | 0x17 => {}
+        0x01 => m.vu.vif[w].cycle = imm
+        0x02 if one => {
+            m.vu.vif[w].offset = imm & 0x3ff
+            m.vu.vif[w].stat &= ~VIF_SECOND
+            m.vu.vif[w].tops = m.vu.vif[w].base
+        }
+        0x03 if one => m.vu.vif[w].base = imm & 0x3ff
+        0x04 => m.vu.vif[w].itops = imm & 0x3ff
+        0x05 => m.vu.vif[w].mode = imm & 3
+        0x06 if one => m.vu.path3_masked = (imm & 0x8000) != 0
+        0x07 => {
+            m.vu.vif[w].mark = imm
+            m.vu.vif[w].stat |= VIF_MARKED
+        }
+        0x11 | 0x13 | 0x15 if one => {}
+        0x20 => m.vu.vif[w].num = 1
+        0x30 | 0x31 => m.vu.vif[w].num = 4
+        0x4a => {
+            m.vu.vif[w].num = if num == 0 { 256 } else { num }
+            m.vu.vif[w].to = imm
+        }
+        0x50 | 0x51 if one => m.vu.vif[w].num = if imm == 0 { 65536 } else { imm }
+        _ => {
+            m.miss("vif$which.command ${hex(cmd)}")
+            if (m.vu.vif[w].err & 4) == 0 { m.vu.vif[w].stat |= VIF_BAD }
+        }
+    }
+}
+
+/// Goes on with the current command. True when it is finished.
+@overflow(wrap)
+fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    let code = m.vu.vif[w].code
+    let cmd = (code >> 24) & 0x7f
+    m.vu.vif[w].waits = false
+    if cmd >= 0x60 {
+        let data = m.mem.vu + if w == 0 { 0x4000 } else { 0xc000 }
+        return m.vu.vif[w].unpack(data, if w == 0 { 0xff } else { 0x3ff })
+    }
+    match cmd {
+        0x10 | 0x11 | 0x13 | 0x14 | 0x15 | 0x17 => {
+            // They wait for the program, and some also for packets that are on their way.
+            let packets = cmd == 0x11 || cmd == 0x13 || cmd == 0x15
+            m.vu_catch_up(which)
+            if m.vu.unit[w].running || (packets && m.vu.kick_left > 0) {
+                m.vu.vif[w].waits = true
+                return false
+            }
+            if cmd == 0x14 || cmd == 0x15 { m.vif_start(which, code & 0xffff) } else if cmd == 0x17 { m.vif_start(which, m.vu.unit[w].pc) }
+            true
+        }
+        0x20 => {
+            if m.vu.vif[w].count == 0 { return false }
+            m.vu.vif[w].mask = m.vu.vif[w].pop()
+            m.vu.vif[w].num = 0
+            true
+        }
+        0x30 | 0x31 => {
+            while m.vu.vif[w].num > 0 {
+                if m.vu.vif[w].count == 0 { return false }
+                let x = m.vu.vif[w].pop()
+                let i = (4 - m.vu.vif[w].num).to_u64()
+                if cmd == 0x30 { m.vu.vif[w].row[i] = x } else { m.vu.vif[w].col[i] = x }
+                m.vu.vif[w].num = m.vu.vif[w].num - 1
+            }
+            true
+        }
+        0x4a => {
+            m.vu_catch_up(which)
+            if m.vu.unit[w].running {
+                m.vu.vif[w].waits = true
+                return false
+            }
+            let code_at = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
+            let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
+            while m.vu.vif[w].num > 0 {
+                if m.vu.vif[w].count < 2 { return false }
+                let to = code_at + (m.vu.vif[w].to & pairs).to_u64() * 8
+                poke32(to, m.vu.vif[w].pop())
+                poke32(to + 4, m.vu.vif[w].pop())
+                m.vu.vif[w].to = m.vu.vif[w].to + 1
+                m.vu.vif[w].num = m.vu.vif[w].num - 1
+            }
+            true
+        }
+        0x50 | 0x51 => {
+            // What is left over in the queue. The rest goes the short way in `vif_feed`.
+            let at = m.mem.vram + 0x400100
+            while m.vu.vif[w].num > 0 && m.vu.vif[w].count >= 4 {
+                for i in 0u32..4u32 { poke32(at + (i * 4).to_u64(), m.vu.vif[w].queue[((m.vu.vif[w].first + i) & 255).to_u64()]) }
+                if m.gif_feed(2, at, 1) == 0 {
+                    m.vu.vif[w].waits = true
+                    return false
+                }
+                m.vu.vif[w].first = m.vu.vif[w].first + 4
+                m.vu.vif[w].count = m.vu.vif[w].count - 4
+                m.vu.vif[w].num = m.vu.vif[w].num - 1
+            }
+            m.vu.vif[w].num == 0
+        }
+        _ => true
+    }
+}
+
+/// Starts a program with the data that was unpacked for it. VIF1 then turns to its other buffer.
+@overflow(wrap)
+fn Machine.vif_start(mut m: Machine, which: u32, pc: u32) {
+    let w = (which & 1).to_u64()
+    m.vu.vif[w].itop = m.vu.vif[w].itops
+    if w == 1 {
+        m.vu.vif[1].top = m.vu.vif[1].tops
+        let second = (m.vu.vif[1].stat & VIF_SECOND) == 0
+        m.vu.vif[1].stat ^= VIF_SECOND
+        m.vu.vif[1].tops = (m.vu.vif[1].base + if second { m.vu.vif[1].offset } else { 0 }) & 0x3ff
+    }
+    m.vu.unit[w].top = m.vu.vif[w].top
+    m.vu.unit[w].itop = m.vu.vif[w].itop
+    m.vu_start(which, pc)
+}
+
+fn Machine.vif_stat(mut m: Machine, which: u32) -> u32 {
+    let w = (which & 1).to_u64()
+    let out = m.vu.vif[w].stat
+    let left = m.vu.vif[w].count
+    if m.vu.vif[w].stalled() { if left > 0 || m.vu.vif[w].busy { out |= 2 } } else {
+        if m.vu.vif[w].busy { out |= if m.vu.vif[w].waits { 3 } else { 1 } }
+        // A console shows an empty queue while an interrupt holds it.
+        out |= ((left + 3) >> 2) << 24
+    }
+    if m.vu.vif[w].waits { out |= if ((m.vu.vif[w].code >> 24) & 0x7e) == 0x50 { 8 } else { 4 } }
+    out
+}
+
+pub fn Machine.vif_read(mut m: Machine, address: u32) -> u32 {
+    let which = (address >> 10) & 1
+    let w = which.to_u64()
+    match address & 0x3f0 {
+        0x000 => m.vif_stat(which)
+        0x020 => m.vu.vif[w].err
+        0x030 => m.vu.vif[w].mark
+        0x040 => m.vu.vif[w].cycle
+        0x050 => m.vu.vif[w].mode
+        // 256 only fits into VIF1's register.
+        0x060 => if w == 0 { m.vu.vif[w].num & 0xff } else { m.vu.vif[w].num }
+        0x070 => m.vu.vif[w].mask
+        0x080 => m.vu.vif[w].code
+        0x090 => m.vu.vif[w].itops
+        0x0a0 => m.vu.vif[w].base
+        0x0b0 => m.vu.vif[w].offset
+        0x0c0 => m.vu.vif[w].tops
+        0x0d0 => m.vu.vif[w].itop
+        0x0e0 => m.vu.vif[w].top
+        0x100 | 0x110 | 0x120 | 0x130 => m.vu.vif[w].row[((address >> 4) & 3).to_u64()]
+        0x140 | 0x150 | 0x160 | 0x170 => m.vu.vif[w].col[((address >> 4) & 3).to_u64()]
+        _ => 0
+    }
+}
+
+pub fn Machine.vif_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe, Host } {
+    let which = (address >> 10) & 1
+    let w = which.to_u64()
+    match address & 0x3f0 {
+        // Only the direction can be set, and only on VIF1.
+        0x000 => if w == 1 { m.vu.vif[1].stat = (m.vu.vif[1].stat & 0xff7fffff) | (x & 0x800000) }
+        0x010 => {
+            if (x & 1) != 0 {
+                m.vu.vif[w].first = 0
+                m.vu.vif[w].count = 0
+                m.vu.vif[w].used = 0
+                m.vu.vif[w].busy = false
+                m.vu.vif[w].waits = false
+                m.vu.vif[w].stopping = false
+                m.vu.vif[w].num = 0
+                m.vu.vif[w].stat = 0
+            }
+            if (x & 2) != 0 { m.vu.vif[w].stat |= VIF_BROKEN }
+            if (x & 4) != 0 {
+                if m.vu.vif[w].busy { m.vu.vif[w].stopping = true } else { m.vu.vif[w].stat |= VIF_STOPPED }
+            }
+            if (x & 8) != 0 {
+                m.vu.vif[w].stat &= ~(VIF_STOPPED | VIF_BROKEN | VIF_INT_STALL | VIF_INT | VIF_BAD | 0x1000)
+                // A command that was not understood is over.
+                m.vif_wake(which)
+            }
+            if (x & 1) != 0 && m.vu.vif[w].full { m.dma_go(w, 8) }
+        }
+        0x020 => m.vu.vif[w].err = x & 7
+        0x030 => {
+            m.vu.vif[w].mark = x & 0xffff
+            m.vu.vif[w].stat &= ~VIF_MARKED
+        }
+        _ => m.miss("vif.write ${hex(address)}")
+    }
+}
