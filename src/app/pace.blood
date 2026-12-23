@@ -21,11 +21,22 @@ const QUIET: u32 = 1200
 const PATIENCE: u32 = 300
 const PATIENCE_MOST: u32 = 9600
 const LASTED: u32 = 1800
+/// In the first second the card may still be waking up. Only pictures that take more than twice the time count then. A step
+/// down so early is soon tried again, when so many pictures in a row had a fair chance.
+const FIRST_SECOND: u32 = 60
+const FAR_TOO_LONG_NS: u64 = 33000000
+const SOON: u32 = 90
+const FAIR_ENOUGH: u32 = 30
 
 pub struct Pace {
     /// What was chosen, and what is drawn.
     pub chosen: u32 = 0
     pub fine: u32 = 1
+    /// Pictures since the choice, and whether the last step down was in the first second.
+    age: u32 = 0
+    early: bool = false
+    far: u32 = 0
+    fair: u32 = 0
     count: u32 = 0
     slow: u32 = 0
     slow_general: u32 = 0
@@ -50,9 +61,16 @@ fn Pace.begin_again(mut p: Pace) {
     p.long = 0
     p.room = 0
     p.quiet = 0
+    p.far = 0
+    p.fair = 0
 }
 /// Counts a picture that was drawn as fine as `fine` says. True when `fine` changed.
 pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
+    if p.age < FIRST_SECOND {
+        p.age += 1
+        // What came late meanwhile isn't held against the time after.
+        if p.age == FIRST_SECOND { p.begin_again() }
+    }
     p.count += 1
     p.quiet += 1
     if x.behind {
@@ -61,6 +79,8 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         if x.general { p.slow_general += 1 } else { p.slow += 1 }
     }
     if x.ns > LONG_NS { p.long += 1 } else if x.ns > 0 { p.long = 0 }
+    if x.ns > FAR_TOO_LONG_NS { p.far += 1 } else if x.ns > 0 { p.far = 0 }
+    if x.ns > FAIR_NS { p.fair = 0 } else if x.ns > 0 { p.fair += 1 }
     if x.ns > SHORT_NS { p.room = 0 } else if x.ns > 0 { p.room += 1 }
     if p.tried > 0 {
         p.tried += 1
@@ -70,11 +90,14 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         }
     }
     let surely = p.slow >= TOO_SLOW_SURELY && p.long >= 2 && !x.general
-    if p.fine > 1 && (p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || surely) {
+    let first = p.age < FIRST_SECOND
+    let too_slow = if first { p.slow + p.slow_general >= TOO_SLOW_SURELY && p.far >= 2 } else { p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || surely }
+    if p.fine > 1 && too_slow {
         p.fine -= 1
         if p.tried > 0 && p.patience < PATIENCE_MOST { p.patience = p.patience * 2 }
         p.tried = 0
-        p.rest = p.patience
+        p.early = first
+        p.rest = if first { SOON } else { p.patience }
         p.begin_again()
         return true
     }
@@ -88,9 +111,10 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         p.rest -= 1
         return false
     }
-    if p.room >= ROOM || (p.quiet >= QUIET && x.ns > 0 && x.ns <= FAIR_NS) {
+    if p.room >= ROOM || (p.early && p.fair >= FAIR_ENOUGH) || (p.quiet >= QUIET && x.ns > 0 && x.ns <= FAIR_NS) {
         p.fine += 1
         p.tried = 1
+        p.early = false
         p.begin_again()
         return true
     }
