@@ -577,6 +577,8 @@ fn Asm.vu_push_clip(mut a: Asm) {
 
 /// Where the routine for quotients finds its two numbers.
 const VU_DIVIDE: u32 = 912
+/// If this isn't 0, it takes the root of the second number instead, and makes this 0 again.
+const VU_WANTS_ROOT: u32 = 920
 
 /// VDIV: works out the quotient and its flags and puts them aside. Q itself stays as it is.
 @overflow(wrap)
@@ -596,6 +598,19 @@ fn Asm.vu_call_quotient(mut a: Asm, state: u32, mut made: VuMade) {
     a.mov(a.plan.t1, state)
     made.divides.push(a.here())
     let _ = a.subroutine()
+}
+
+/// VSQRT: puts aside the root of the number at `under` in the state, and its flag.
+fn Asm.vu_root(mut a: Asm, under: u32, state: u32, mut made: VuMade) {
+    let t0 = a.plan.t0
+    a.word_at(false, t0, state, under)
+    a.word_at(true, t0, state, VU_DIVIDE + 4)
+    a.vu_call_root(state, mut made)
+}
+fn Asm.vu_call_root(mut a: Asm, state: u32, mut made: VuMade) {
+    a.imm(a.plan.t0, 1)
+    a.word_at(true, a.plan.t0, state, VU_WANTS_ROOT)
+    a.vu_call_quotient(state, mut made)
 }
 
 /// Puts the quotient that was put aside into Q, and its flags into the status. Uses t0 and t2.
@@ -661,6 +676,9 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     let n = a.pool(7)
     let u = a.pool(8)
     a.mov(state, t1)
+    a.word_at(false, t2, state, VU_WANTS_ROOT)
+    a.compare_imm(t2, 0)
+    let root = a.jump_if(.Ne)
     // Numbers without a normal exponent are zero: s and d tell for now.
     a.word_at(false, s, state, VU_DIVIDE)
     a.word_at(false, d, state, VU_DIVIDE + 4)
@@ -824,11 +842,104 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) {
     let nothing = a.here()
     a.aim(small, nothing)
     a.mov(q, u)
+    let to_end = a.jump()
+    let is_root = a.here()
+    a.aim(root, is_root)
+    a.vu_root_part(state)
     let end = a.here()
-    for from in [zero, done, also] { a.aim(from, end) }
+    for from in [zero, done, also, to_end] { a.aim(from, end) }
     a.word_at(true, q, state, VU_Q_NEW)
     a.word_at(true, t2, state, VU_Q_FLAGS)
     a.mov(t1, state)
     for i in 0u32..9u32 { a.long_at(false, a.pool(i), t1, VU_SPARE + i * 8) }
     a.back()
+}
+
+/// The part of the routine for roots: `f_root`. Leaves the result where the quotient would be, and the
+/// flags in t2.
+///
+/// With 25 digits the result is the exact root cut off, or one more. An even last bit changes nothing
+/// in the 24 that are kept. With an odd one it is one more if the step before was already one too high
+/// and not more than 13/16 too far. So this goes back too, 1.6 steps on average, and always decides.
+@overflow(wrap)
+fn Asm.vu_root_part(mut a: Asm, state: u32) {
+    let t0 = a.plan.t0
+    let t2 = a.plan.t2
+    let q = a.pool(5)
+    let x = a.pool(1)
+    let e = a.pool(2)
+    let f = a.pool(3)
+    let unit = a.pool(4)
+    let limit = a.pool(6)
+    let far = a.pool(7)
+    a.imm(t2, 0)
+    a.word_at(true, t2, state, VU_WANTS_ROOT)
+    a.word_at(false, x, state, VU_DIVIDE + 4)
+    a.imm(q, 0)
+    a.shift(.Left, true, e, x, 33)
+    a.shift(.Right, true, e, e, 56)
+    a.compare_imm(e, 0)
+    let zero = a.jump_if(.Eq)
+    // The invalid flag for a negative number
+    a.shift(.Right, true, t2, x, 31)
+    a.shift(.Left, true, t2, t2, 4)
+    a.word_at(true, t2, state, VU_DIVIDE)
+    // 24 bits of the number, moved so that its root has 25: the exponent has to be even.
+    a.shift(.Left, true, x, x, 41)
+    a.shift(.Right, true, x, x, 41)
+    a.alu_imm(.Add, x, x, 0x800000)
+    a.shift(.Left, true, x, x, 26)
+    a.alu_imm(.And, t2, e, 1)
+    a.shift_by(.Right, true, x, x, t2)
+    a.f_int_to_double(0, x)
+    a.f_root(0, 0)
+    // Adding 2^52 cuts off what is behind the point.
+    a.imm(t0, 0x4330000000000000)
+    a.double_of_bits(1, t0)
+    a.f_op(.Add, true, 0, 0, 1)
+    a.bits_of_double(q, 0)
+    a.shift(.Left, true, q, q, 38)
+    a.shift(.Right, true, q, q, 38)
+    a.mov(f, q)
+    a.imm(unit, 1)
+    a.imm(limit, 0x1a00000)
+    let back = a.here()
+    a.alu_imm(.And, t2, f, 1)
+    a.compare_imm(t2, 0)
+    let up = a.jump_if(.Eq)
+    // One more in the digits up to here, and how far its square is beyond the number
+    a.alu_imm(.Add, far, unit, 0xffffffff)
+    a.alu(.Or, far, far, q)
+    a.alu_imm(.Add, far, far, 1)
+    a.multiply(false, far, far, far)
+    a.alu(.Sub, far, far, x)
+    a.compare(far, limit)
+    let down = a.jump_if(.Gt)
+    a.shift(.Left, true, limit, limit, 1)
+    a.shift(.Left, true, unit, unit, 1)
+    a.shift(.Right, true, f, f, 1)
+    a.compare_imm(unit, 0x2000000)
+    let round = a.jump_if(.Ne)
+    a.aim(round, back)
+    let first = a.jump()
+    let more = a.here()
+    a.aim(up, more)
+    a.alu_imm(.Add, q, q, 1)
+    let found = a.here()
+    a.aim(down, found)
+    a.aim(first, found)
+    a.shift(.Right, true, q, q, 1)
+    a.alu_imm(.Add, e, e, 1)
+    a.shift(.Right, true, e, e, 1)
+    a.alu_imm(.Add, e, e, 63)
+    // Rounded up to the next power of two
+    a.shift(.Right, true, t2, q, 24)
+    a.alu(.Add, e, e, t2)
+    a.shift(.Left, true, q, q, 41)
+    a.shift(.Right, true, q, q, 41)
+    a.shift(.Left, true, e, e, 23)
+    a.alu(.Or, q, q, e)
+    a.word_at(false, t2, state, VU_DIVIDE)
+    let here = a.here()
+    a.aim(zero, here)
 }

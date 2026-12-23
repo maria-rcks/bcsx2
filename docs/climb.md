@@ -29,7 +29,7 @@ Races are tested with 16 more tapes, which draw much into one place and then at 
 
 Measured is VU1 under full load: the vertex loop of ps2sdk's `vu1` sample with its own data, started again as soon as it ends, with XGKICK taken out so that nothing is drawn. The best of 5 rounds of 0.4 s on an 8-core VM. The same program differs from itself by less than 1%. The console does 294.9 million cycles per second. Every change has to leave the random programs of `docs/vu-recompiler.md` and all console tests as they are.
 
-No opponent has been measured yet. On an Apple M2 the first machine code did 160 million (54%) and its interpreter 38, exact in 64,000 random programs. The M2 is what counts in the end, at 150%.
+No opponent has been measured yet. On an Apple M2 the first machine code did 160 million (54%) and its interpreter 38. With all changes up to 456 below it did 387 million (131%), while the Mac had other work (load 4 to 5) and its interpreter did 34. Both were exact in 64,000 random programs. The M2 is what counts in the end, at 150%.
 
 | Change | Million cycles per second | Of the console |
 |---|---|---|

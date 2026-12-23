@@ -188,6 +188,11 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
                 return 4
             }
             done += 1
+            // Ten pieces are a field.
+            for (at, buttons) in o.presses { if at * 10 == done {
+                m.pad_input(0, ~buttons.to_u16(), [0x80; 4])
+                check.pad_input(0, ~buttons.to_u16(), [0x80; 4])
+            } }
         }
         std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks, ${check.vu.native.compared} times a vector unit's")
         return 0
