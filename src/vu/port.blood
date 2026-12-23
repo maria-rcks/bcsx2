@@ -375,6 +375,8 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
                 if (bits & 3) != 0 {
                     m.vu.unit[w].running = false
                     m.vu.unit[w].ending = false
+                    // A break leaves the unit as it is, and a reset clears why it stopped.
+                    if (bits & 2) != 0 { m.vu.unit[w].stopped_by = 0 }
                     if m.vu.vif[w].waits { m.vif_wake(which) }
                 }
             }

@@ -37,4 +37,4 @@ typedef volatile unsigned int reg;
 #define CTC2(x, n, i) __asm__ volatile("ctc2" i " %0, $" #n "\n sync.p" : : "r"(x))
 static inline void load(volatile u64_ *to, const u64_ *code, int pairs) { for (int i = 0; i < pairs; i++) to[i] = code[i]; __asm__ volatile("sync.l"); }
 static inline void rest(int n) { for (volatile int i = 0; i < n; i++); }
-static inline int over(void) { printf("the end\n"); SleepThread(); return 0; }
+static inline int over(void) { printf("done\n"); SleepThread(); return 0; }

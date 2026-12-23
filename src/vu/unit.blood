@@ -81,7 +81,7 @@ pub struct Vu {
     /// The main processor waits for that bit. Then the unit stops right behind it, because the program counts on the
     /// main processor's write from the next instructions on.
     pub awaited: bool = false
-    /// Stop on the D and T bits, and whether one did.
+    /// Stop on the D and T bits, and which did: 1 for D, 2 for T.
     pub on_d: bool = false
     pub on_t: bool = false
     pub stopped_by: u32 = 0
@@ -415,9 +415,14 @@ pub fn Vu.run(mut v: Vu, mem: Mem, until: u64, early: bool) -> Halt needs { std.
         if (upper & 0x20000000) != 0 { v.released = true }
         if (upper & 0x40000000) != 0 { v.ending = true }
         if ((upper & 0x10000000) != 0 && v.on_d) || ((upper & 0x08000000) != 0 && v.on_t) {
-            v.stopped_by = if (upper & 0x10000000) != 0 && v.on_d { 1 } else { 2 }
+            v.stopped_by = (if (upper & 0x10000000) != 0 && v.on_d { 1u32 } else { 0 }) | if (upper & 0x08000000) != 0 && v.on_t { 2 } else { 0 }
             v.running = false
-            return .Ended
+            // What the instruction before began still happens.
+            if v.kick_in != 0 {
+                v.kick_in = 0
+                return .Kick
+            }
+            return if v.window != 0 { .Window } else { .Ended }
         }
         if ends {
             v.running = false
