@@ -42,6 +42,8 @@ pub struct Jit {
     lost: u64 = 0
     /// The same for four floats at once, `vu_carry_routine`.
     vu_lost: u64 = 0
+    /// `vu_quotient_routine`.
+    vu_divided: u64 = 0
     first: u64 = 0
     table: u64 = 0
     faults: u64 = 0
@@ -55,9 +57,6 @@ pub struct Jit {
     pub resets: u64 = 0
     pub slow: u64 = 0
     pub interpreted: u64 = 0
-    /// The waiting loop that was seen last, and how many events there had been by then.
-    idle_at: u32 = 0
-    idle_events: u64 = 0
     pub skipped: u64 = 0
     /// Which instructions went to the interpreter how often, when somebody wants to know.
     pub count: bool = false
@@ -73,9 +72,10 @@ fn is_arm() -> bool {
 }
 
 /// Gets executable memory and catches faults. False when the system refuses: then everything is
-/// interpreted.
+/// interpreted. Only one console can have the faults, so a second one goes without `faults` and
+/// interprets the main processor.
 @overflow(wrap)
-pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
+pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
     let mac = std.os.target() is .MacOs
     let base = Host.map(0, CODE_SIZE, 7, if mac { 0x1802 } else { 0x4022 }, -1, 0)
     let table = Host.map(0, TABLE_ENTRIES * 16, 3, if mac { 0x1002 } else { 0x22 }, -1, 0)
@@ -90,18 +90,20 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     poke64(m.jit.faults, MAGIC)
     poke64(m.jit.faults + 8, base)
     poke64(m.jit.faults + 16, 0)
-    let stack: [u64; 3] = [m.jit.faults + 256, FAULT_STACK - 256, 0]
-    // The size and the flags stand the other way round on Linux.
-    if !mac {
-        stack[1] = 0
-        stack[2] = FAULT_STACK - 256
+    if faults {
+        let stack: [u64; 3] = [m.jit.faults + 256, FAULT_STACK - 256, 0]
+        // The size and the flags stand the other way round on Linux.
+        if !mac {
+            stack[1] = 0
+            stack[2] = FAULT_STACK - 256
+        }
+        if Signals.sigaltstack(stack, 0) != 0 { return false }
+        let act: [u64; 19] = [0; 19]
+        act[0] = if m.jit.arm { Signals.on_arm64().raw() } else { Signals.on_x64().raw() }
+        // SA_SIGINFO | SA_ONSTACK
+        if mac { act[1] = 0x41u64 << 32 } else { act[17] = 0x08000004 }
+        if Signals.sigaction(11, act, 0) != 0 || Signals.sigaction(if mac { 10 } else { 7 }, act, 0) != 0 { return false }
     }
-    if Signals.sigaltstack(stack, 0) != 0 { return false }
-    let act: [u64; 19] = [0; 19]
-    act[0] = if m.jit.arm { Signals.on_arm64().raw() } else { Signals.on_x64().raw() }
-    // SA_SIGINFO | SA_ONSTACK
-    if mac { act[1] = 0x41u64 << 32 } else { act[17] = 0x08000004 }
-    if Signals.sigaction(11, act, 0) != 0 || Signals.sigaction(if mac { 10 } else { 7 }, act, 0) != 0 { return false }
 
     let a = Asm.new(m.jit.arm)
     let end = a.visit()
@@ -135,15 +137,19 @@ pub fn Machine.jit_open(mut m: Machine) -> bool needs { std.Unsafe, Host, Signal
     a.lost_carry_routine()
     let vu_lost = a.here()
     a.vu_carry_routine()
+    let vu_divided = a.here()
+    a.vu_quotient_routine()
     m.write_code(base, a.out)
     m.jit.end = base + end.to_u64()
     m.jit.find = base + find.to_u64()
     m.jit.lost = base + lost.to_u64()
     m.jit.vu_lost = base + vu_lost.to_u64()
+    m.jit.vu_divided = base + vu_divided.to_u64()
     // The shared pieces come first, the blocks behind them.
     m.jit.first = (a.out.len() + 63) & ~63u64
     m.jit.used = m.jit.first
-    m.jit.on = true
+    m.jit.on = faults
+    m.vu.native.on = true
     true
 }
 
@@ -318,19 +324,9 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
             m.connect(site.at, stub)
             m.interpret_one()
         }
-        IDLE => {
-            // One whole round without an event in between shows that the next is the same.
-            // A clock that the loop reads would change by itself.
-            if m.jit.idle_at == m.cpu.pc && m.jit.idle_events == m.events && !m.unsteady {
-                if m.cpu.cycles < m.limit {
-                    m.jit.skipped += m.limit - m.cpu.cycles
-                    m.cpu.cycles = m.limit
-                }
-            } else {
-                m.jit.idle_at = m.cpu.pc
-                m.jit.idle_events = m.events
-                m.unsteady = false
-            }
+        IDLE => if m.waits_for_event() {
+            m.jit.skipped += m.limit - m.cpu.cycles
+            m.cpu.cycles = m.limit
         }
         INTERPRET => {
             m.jit.interpreted += 1

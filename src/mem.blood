@@ -14,6 +14,8 @@ pub shareable extern service Host {
     fn copy_in(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
     fn compare(a: u64, b: u64, len: u64) -> i32 = "memcmp"
     fn fill(to: u64, byte: i32, len: u64) -> u64 = "memset"
+    /// Enters translated code, like `Code.visit_state`.
+    @indirect fn visit(at: u64, state: u64, memory: u64, left: i64, code: u64) -> u64
     fn open_in(folder: i32, name: std.ffi.CStr, flags: i32) -> i32 = "openat"
     fn read_at(fd: i32, to: u64, len: u64, off: i64) -> i64 = "pread"
     fn read_into(fd: i32, @ptr mut to: [u8], len: u64, off: i64) -> i64 = "pread"

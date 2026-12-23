@@ -1,0 +1,51 @@
+/// Where the time goes. One clock runs, and it always belongs to one part of the console. A part that
+/// starts to work takes it over and gives it back at the end.
+namespace bcsx2
+
+/// The parts, in the order of `SPENT_NAMES`.
+pub const SPENT_EE: u64 = 0
+pub const SPENT_VU: u64 = 1
+pub const SPENT_GS: u64 = 2
+pub const SPENT_IOP: u64 = 3
+pub const SPENT_SOUND: u64 = 4
+pub const SPENT_NAMES: [str; 5] = ["main processor", "vector units", "graphics", "second processor", "sound"]
+
+pub struct Spent {
+    pub on: bool = false
+    part: u64 = 0
+    since: u64 = 0
+    /// Nanoseconds since the last picture.
+    pub ns: [u64; 5] = [0; 5]
+}
+
+/// The time from now on is `part`'s. Returns whose it was, to give it back.
+@inline
+pub fn Machine.spend(mut m: Machine, part: u64) -> u64 { if m.spent.on { m.spent.turn(part) } else { 0 } }
+
+@overflow(wrap)
+fn Spent.turn(mut s: Spent, part: u64) -> u64 {
+    let now = std.perf.now_ns()
+    s.ns[s.part % 5] += now - s.since
+    s.since = now
+    let was = s.part
+    s.part = part
+    was
+}
+
+/// One line for the picture that just ended, in microseconds: number, whole time, then each part.
+@overflow(wrap)
+pub fn Machine.spent_line(mut m: Machine, n: u64, mut out: std.bytes.Bytes) {
+    let _ = m.spend(m.spent.part)
+    let all: u64 = 0
+    for x in m.spent.ns { all += x }
+    out.push_u64(n)
+    out.push_str(" ${all / 1000}")
+    for x in m.spent.ns { out.push_str(" ${x / 1000}") }
+    out.push_byte('\n')
+    m.spent.ns = [0; 5]
+}
+
+/// Starts the clock.
+pub fn Machine.spent_begin(mut m: Machine) {
+    m.spent = Spent { on: true, since: std.perf.now_ns() }
+}
