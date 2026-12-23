@@ -126,7 +126,9 @@ What was tried to make its translated code faster, and what it brought. Measured
 | Write VU0's status flags in translated code instead of leaving the block for it | the dungeon game's main processor, ms per picture | 2.42 | 2.29 | yes: it does so for every triangle |
 | Give the main processor's division a routine of its own, with its numbers in registers, the host's quotient cut off to a float, and one added when the digits say so | floats | 112.0 | 101.2 | yes: the same as the interpreter in 16 million divisions |
 | | the dungeon game | 3.39, on a slower day of the machine | 3.12 | |
+| Take the first of the division's steps back without a jump, so that the processor guesses wrong less often | floats | 114.0, 566 thousand wrong guesses | 109.5, 355 thousand | yes: the same in 16 million divisions on x86-64 and 1.6 million on arm64 |
+| The same with two or three steps | floats | 114.0 | 110.4 and 112.1, 253 and 196 thousand | no: fewer wrong guesses, but more work in every division |
 
-On an Apple M2 the last two together took the dungeon game's main processor from 2.71 (3.10) to 2.36 (2.56) ms per picture, median (99%), measured in the order new, old, new. With the graphics card the whole picture went from 3.09 (3.49) to 2.71 (2.92) ms, and none was late. `bench/ee-float.elf` went from 29 to 26 ms.
+On an Apple M2 the two steps before these, the status flags and the division in registers, together took the dungeon game's main processor from 2.71 (3.10) to 2.36 (2.56) ms per picture, median (99%), measured in the order new, old, new. With the graphics card the whole picture went from 3.09 (3.49) to 2.71 (2.92) ms, and none was late. `bench/ee-float.elf` went from 29 to 26 ms.
 
 What the time goes into now: in the dungeon game the largest part is the vector unit's instructions in the main processor's code. About 36 of roughly 85 host instructions for each only make flags that the next one overwrites.
