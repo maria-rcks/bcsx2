@@ -116,7 +116,7 @@ fn Machine.file_whole(mut m: Machine, path: str) -> Option<(Vec<u8>, u64)> needs
         }
         .Card => m.card_whole(unit, rest)
         .Host => {
-            let .Some((fd, size)) = open_below(m.iop.host_folder, rest) else { return .None }
+            let .Some((fd, size)) = open_below(m.iop.host_folder, rest, false) else { return .None }
             let data: Vec<u8> = Vec.filled(if size > 0x4000000 { 0 } else { size }, 0u8)
             let _ = read_whole(fd, mut data)
             let _ = Host.close(fd)
@@ -214,7 +214,7 @@ fn Machine.driver_answered(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe,
     if f.c != 0 || f.a == D_CLOSE || f.a == D_DCLOSE { m.file_free(i) }
 }
 fn Machine.file_free(mut m: Machine, i: u64) needs { Host } {
-    if m.iop.k.files[i].kind == .Host { let _ = Host.close(m.iop.k.files[i].first.to_i32()) }
+    if m.iop.k.files[i].kind == .Host && m.iop.k.files[i].first != 0xffffffff { let _ = Host.close(m.iop.k.files[i].first.to_i32()) }
     if m.iop.k.files[i].guest != 0 { let _ = m.memory_give(m.iop.k.files[i].guest) }
     m.iop.k.files[i] = OpenFile { list: [] }
 }
@@ -279,13 +279,24 @@ fn Machine.io_own(mut m: Machine, op: u32, d: u64, unit: u32, rest: str, a: [u32
             D_OPEN | D_GETSTAT => {
                 // Only for reading: a program can't change anything on the host.
                 if op == D_OPEN && (a[1] & 0x602) != 0 { return m.iop_ret(err(30)) }
-                let .Some((fd, size)) = open_below(m.iop.host_folder, rest) else { return m.iop_ret(err(2)) }
+                let .Some((fd, size)) = open_below(m.iop.host_folder, rest, false) else {
+                    let .Some((folder, _)) = open_below(m.iop.host_folder, rest, true) else { return m.iop_ret(err(2)) }
+                    let _ = Host.close(folder)
+                    if op == D_OPEN { return m.iop_ret(err(21)) }
+                    m.stat_write(a[1], ee, true, 0, [0; 8])
+                    return m.iop_ret(0)
+                }
                 if op == D_GETSTAT {
                     let _ = Host.close(fd)
                     m.stat_write(a[1], ee, false, size.to_u32(), [0; 8])
                     return m.iop_ret(0)
                 }
                 m.iop.k.files[i] = OpenFile { kind, used: true, first: fd.to_u32(), size: size.to_u32(), mode: a[1], list: [] }
+                m.iop_ret(i.to_u32())
+            }
+            D_DOPEN => {
+                let .Some(list) = list_below(m.iop.host_folder, rest) else { return m.iop_ret(err(2)) }
+                m.iop.k.files[i] = OpenFile { kind, used: true, first: 0xffffffff, list: move list }
                 m.iop_ret(i.to_u32())
             }
             _ => m.iop_ret(err(30))

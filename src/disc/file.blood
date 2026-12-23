@@ -25,10 +25,10 @@ fn look_flags(folder: bool) -> i32 {
     0x80800 | (if arm { 0x8000 } else { 0x20000 }) | (if folder { if arm { 0x4000 } else { 0x10000 } } else { 0 })
 }
 
-/// Opens a file below `root` for reading: its number and size. Each folder on the way is opened from the one
+/// Opens a file below `root` for reading: its number and size. A folder has the size 0. Each folder on the way is opened from the one
 /// before, and none may be a link or lead up. So nothing outside is ever reached, even if somebody changes the
 /// folders meanwhile.
-pub fn open_below(root: i32, path: str) -> Option<(i32, u64)> needs { Host } {
+pub fn open_below(root: i32, path: str, folder: bool) -> Option<(i32, u64)> needs { Host } {
     if root < 0 || path.len() > 1024 { return .None }
     let names: Vec<str> = []
     for part in path.replace("\\", "/").split("/") {
@@ -36,18 +36,22 @@ pub fn open_below(root: i32, path: str) -> Option<(i32, u64)> needs { Host } {
         if part == ".." { return .None }
         names.push(part.clone())
     }
-    if names.is_empty() { return .None }
+    if names.is_empty() {
+        if !folder { return .None }
+        names.push(".")
+    }
     let at = root
     for i in 0..names.len() {
         let last = i + 1 == names.len()
         let next: i32 = provide { std.mem.Arena } {
             let name = std.ffi.CStr.from_str(names[i]) ?? c""
-            Host.open_in(at, name, look_flags(!last))
+            Host.open_in(at, name, look_flags(!last || folder))
         }
         if at != root { let _ = Host.close(at) }
         if next < 0 { return .None }
         at = next
     }
+    if folder { return .Some((at, 0)) }
     // Pipes and the like have no size, and an empty file has nothing to read either.
     let size = Host.seek(at, 0, 2)
     if size < 0 || size > 0x7fffffff {
@@ -55,6 +59,41 @@ pub fn open_below(root: i32, path: str) -> Option<(i32, u64)> needs { Host } {
         return .None
     }
     .Some((at, size.to_u64()))
+}
+
+/// The files and folders in a folder below `root`, by name. Links and anything else aren't shown, as they can't be opened.
+pub fn list_below(root: i32, path: str) -> Option<Vec<Listed>> needs { std.Unsafe, Host } {
+    let .Some((fd, _)) = open_below(root, path, true) else { return .None }
+    let folder = Host.folder_open(fd)
+    if folder == 0 {
+        let _ = Host.close(fd)
+        return .None
+    }
+    // Where an entry has its name differs by system. The byte before says what it is.
+    let name_at: u64 = if std.os.target() is .MacOs { 21 } else { 19 }
+    let all: Vec<Listed> = []
+    loop {
+        let entry = Host.folder_next(folder)
+        if entry == 0 || all.len() >= 4096 { break }
+        let kind = peek8(entry + name_at - 1)
+        let bytes: Vec<u8> = []
+        while bytes.len() < 255 && peek8(entry + name_at + bytes.len()) != 0 { bytes.push(peek8(entry + name_at + bytes.len())) }
+        let name = str.from_utf8(bytes) ?? ""
+        if (kind != 4 && kind != 8) || name.is_empty() || name == "." || name == ".." { continue }
+        let size: u64 = 0
+        if kind == 8 {
+            let file: i32 = provide { std.mem.Arena } { Host.open_in(fd, std.ffi.CStr.from_str(name) ?? c"", look_flags(false)) }
+            if file < 0 { continue }
+            let end = Host.seek(file, 0, 2)
+            let _ = Host.close(file)
+            if end < 0 || end > 0x7fffffff { continue }
+            size = end.to_u64()
+        }
+        all.push(Listed { name: name.clone(), size: size.to_u32(), folder: kind == 4 })
+    }
+    let _ = Host.folder_close(folder)
+    all.sort_by_key({ x => x.name.clone() })
+    .Some(move all)
 }
 
 /// Bytes of a memory card with 8 MB: 16384 pages of 512, each with 16 more to find errors.
