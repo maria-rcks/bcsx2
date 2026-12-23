@@ -243,6 +243,8 @@ fn GsPort.wraps_well(g: GsPort, j: Order) -> bool {
 fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } {
     let fits = fits || (g.card && g.wraps_well(j))
     if g.team == 0 || !fits {
+        // Between two rows of the console: nothing for the processor.
+        if j.first > j.last { return }
         g.catch_up()
         g.batched = fits
         g.carry_out(j)
@@ -316,6 +318,7 @@ pub fn GsPort.hand_out(mut g: GsPort) needs { std.Unsafe, Host } {
 /// Waits until everything is drawn.
 @overflow(wrap)
 pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
+    g.send_words()
     if g.team == 0 { return }
     if g.slowest != g.sent {
         g.hand_out()

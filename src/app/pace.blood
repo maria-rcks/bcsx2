@@ -1,0 +1,150 @@
+/// Decides how fine the graphics card draws: at most what was chosen, and less while the card can't keep up.
+/// It counts pictures, so it knows no clock and no window.
+///
+/// The card's own time for a picture is no sign of trouble. macOS lowers its clock while there is room, until a picture only
+/// just fits, and raises it again. On an M2 the same scene took 7.4 to 17 ms, up and down every 20 pictures, and none was
+/// late. So only missed pictures count for a step down, and what the card can do is the shortest of its last times.
+namespace bcsx2
+
+/// Down one step after so many pictures within a second that were late or left out because of the card. Fewer are enough
+/// when even the card's shortest time is too long, and more are needed while the general shader helps, since that is
+/// over soon.
+const TOO_SLOW: u32 = 6
+const TOO_SLOW_SURELY: u32 = 3
+const TOO_SLOW_GENERAL: u32 = 30
+const LONG_NS: u64 = 16500000
+/// Or after so many in ten seconds: a few in each stay below the limits above, but it stutters all the time.
+const TEN_SECONDS: u32 = 600
+const TOO_SLOW_LONG: u32 = 15
+/// In the first second the card may still be waking up, and then only pictures count that take twice the time.
+const FIRST_SECOND: u32 = 60
+const FAR_TOO_LONG_NS: u64 = 33000000
+/// How many of the card's times are looked at, and how many there have to be.
+const TIMES: u64 = 30
+const TIMES_ENOUGH: u32 = 2
+/// A shortest time with which the next step up fits surely, as it takes up to five times as long, or probably.
+const SHORT_NS: u64 = 3300000
+const FAIR_NS: u64 = 6000000
+/// Pictures without trouble before a step up: with a short time, and with a fair one.
+const ROOM: u32 = 60
+const QUIET: u32 = 1200
+/// Pictures between a step down and the next try. Each try that fails doubles it, and one that lasts resets it. After a step
+/// down in the first second a fair time is enough, and soon.
+const PATIENCE: u32 = 300
+const PATIENCE_MOST: u32 = 9600
+const LASTED: u32 = 1800
+const SOON: u32 = 90
+
+pub struct Pace {
+    /// What was chosen, and what is drawn.
+    pub chosen: u32 = 0
+    pub fine: u32 = 1
+    /// Pictures since the choice, and whether the last step down was in the first second.
+    age: u32 = 0
+    early: bool = false
+    /// Missed pictures of this second, alone and with the general shader.
+    count: u32 = 0
+    slow: u32 = 0
+    slow_general: u32 = 0
+    /// The same for ten seconds, without those of the general shader.
+    count_long: u32 = 0
+    slow_long: u32 = 0
+    /// The last times at this sharpness, and how many there were.
+    times: [u64; 30] = [0; 30]
+    known: u32 = 0
+    /// Pictures without a missed one.
+    quiet: u32 = 0
+    patience: u32 = 300
+    rest: u32 = 0
+    /// Pictures since the last step up, 0 without one.
+    tried: u32 = 0
+}
+
+/// What is known about a picture: it came late or was left out because of the card, the general shader helped, and the card's
+/// own time for a newly finished one, or 0.
+@derive(Copy) pub struct Pictured { behind: bool = false, general: bool = false, ns: u64 = 0 }
+
+pub fn Pace.choose(mut p: Pace, chosen: u32) { p = Pace { chosen, fine: chosen } }
+fn Pace.begin_again(mut p: Pace) {
+    p.count = 0
+    p.slow = 0
+    p.slow_general = 0
+    p.count_long = 0
+    p.slow_long = 0
+    p.known = 0
+    p.quiet = 0
+}
+/// The shortest of the last times, or 0 while too few are known.
+fn Pace.shortest(p: Pace) -> u64 {
+    if p.known < TIMES_ENOUGH { return 0 }
+    let n = if p.known.to_u64() < TIMES { p.known.to_u64() } else { TIMES }
+    let least = p.times[0]
+    for i in 1u64..n { if p.times[i] < least { least = p.times[i] } }
+    least
+}
+/// Counts a picture that was drawn as fine as `fine` says. True when `fine` changed.
+pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
+    if p.age < FIRST_SECOND {
+        p.age += 1
+        // What came late meanwhile isn't held against the time after.
+        if p.age == FIRST_SECOND { p.begin_again() }
+    }
+    if x.ns > 0 {
+        p.times[p.known.to_u64() % TIMES] = x.ns
+        p.known += 1
+    }
+    p.count += 1
+    p.count_long += 1
+    p.quiet += 1
+    if x.behind {
+        p.quiet = 0
+        if x.general { p.slow_general += 1 } else {
+            p.slow += 1
+            p.slow_long += 1
+        }
+    }
+    if p.tried > 0 {
+        p.tried += 1
+        if p.tried > LASTED {
+            p.tried = 0
+            p.patience = PATIENCE
+        }
+    }
+    let best = p.shortest()
+    let first = p.age < FIRST_SECOND
+    let too_slow = if first { p.slow + p.slow_general >= TOO_SLOW_SURELY && best > FAR_TOO_LONG_NS } else {
+        p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || p.slow_long >= TOO_SLOW_LONG || (p.slow >= TOO_SLOW_SURELY && best > LONG_NS)
+    }
+    if p.fine > 1 && too_slow {
+        p.fine -= 1
+        if p.tried > 0 && p.patience < PATIENCE_MOST { p.patience = p.patience * 2 }
+        p.tried = 0
+        p.early = first
+        p.rest = if first { SOON } else { p.patience }
+        p.begin_again()
+        return true
+    }
+    if p.count >= 60 {
+        p.count = 0
+        p.slow = 0
+        p.slow_general = 0
+    }
+    if p.count_long >= TEN_SECONDS {
+        p.count_long = 0
+        p.slow_long = 0
+    }
+    if p.fine >= p.chosen { return false }
+    if p.rest > 0 {
+        p.rest -= 1
+        return false
+    }
+    if best == 0 || p.quiet < ROOM { return false }
+    if best <= SHORT_NS || (best <= FAIR_NS && (p.early || p.quiet >= QUIET)) {
+        p.fine += 1
+        p.tried = 1
+        p.early = false
+        p.begin_again()
+        return true
+    }
+    false
+}

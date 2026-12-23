@@ -66,6 +66,9 @@ for g in games/*.iso; do
   [ -f "$g" ] || continue
   n=$(basename "$g" .iso); app "$n" "dev.bcsx2.$n"; cp "$g" "$n.app/Contents/Resources/start.iso"
 done
+# The linker has signed the program alone. This signs each finished app, resources too, for this Mac only: "-" is no
+# certificate, so nothing is asked and no keychain is opened.
+for a in *.app; do codesign --force --sign - "$a" 2>/dev/null && codesign --verify "$a" || { echo "$a could not be signed"; exit 1; }; done
 END
 
 cat > "$out/run.sh" <<'END'

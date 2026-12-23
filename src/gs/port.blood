@@ -50,6 +50,14 @@ pub struct GsPort {
     /// Pictures that weren't shown because the card was still busy, in all and in a row.
     pub left_out: u64 = 0
     pub behind: u32 = 0
+    /// How many pictures were ready to be shown so far. After a change of the scale: how many shown ones have to pass until
+    /// nothing from before is on its way any more, the order of the change, and the picture from which on the
+    /// card's times count.
+    pub shows: u32 = 0
+    pub old_left: u32 = 0
+    pub changed_at: u32 = 0
+    pub times_from: u32 = 0
+    pub time_seen: u32 = 0
     pub simple: bool = false
     /// How the texture is read (`Texture.way`), and whose rows are listed, up to which.
     pub how_sampled: u32 = 2
@@ -111,6 +119,9 @@ pub struct GsPort {
     pub free_at: [u64; 3] = [0; 3]
     pub coming: Vec<Saying> = []
 
+    /// Data of an upload that comes word by word through a register: how many words wait behind the graphics memory.
+    pub words: u64 = 0
+
     pub move_: Transfer = Transfer {}
     pub count: Count = Count {}
     pub tape: Tape = Tape {}
@@ -149,6 +160,7 @@ pub fn GsPort.reset(mut g: GsPort) {
     g.csr = CSR_START | (g.csr & 0x3000)
     g.imr = 0xff00
     g.coming.clear()
+    g.words = 0
     g.clock = 0
     g.begun = 0
     g.passed = [0; 16]

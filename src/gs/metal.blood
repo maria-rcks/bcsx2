@@ -57,6 +57,7 @@ pub shareable extern service Metal {
     @objc("computeCommandEncoder") fn compute(commands: Obj) -> Obj
     @objc("setComputePipelineState:") fn use_kernel(e: Obj, p: Obj)
     @objc("setBuffer:offset:atIndex:") fn compute_buffer(e: Obj, b: Obj, offset: u64, i: u64)
+    @objc("setTexture:atIndex:") fn compute_texture(e: Obj, t: Obj, i: u64)
     @objc("dispatchThreads:threadsPerThreadgroup:") fn dispatch(e: Obj, move all: Extent, move group: Extent)
     @objc_class("MTLFunctionConstantValues") fn constants_class() -> Obj
     @objc("setConstantValue:type:atIndex:") fn constant(values: Obj, at: u64, kind: u64, i: u64)
@@ -129,6 +130,11 @@ pub struct Gpu {
     pub scale: u32 = 1
     copy: Obj = NOTHING
     inside: Obj = NOTHING
+    /// Surfaces that the card keeps (`Kept` in card.blood), how often one was used, and what writes and shows them.
+    kept: Vec<Kept> = []
+    turn: u64 = 0
+    writer: Obj = NOTHING
+    screen_kept: Obj = NOTHING
     /// The pipelines that can draw anything, and triangles in any state.
     any: Obj = NOTHING
     any_triangles: Obj = NOTHING
@@ -148,6 +154,12 @@ pub struct Gpu {
     until: f64 = 0.0
     /// How many command buffers there were with the last picture.
     pictured: u64 = 0
+    /// The console's memory, while the card practices in another.
+    real: Obj = NOTHING
+    /// The number of the last shown picture, and until which one the time was told, in nanoseconds.
+    shown_number: u32 = 0
+    timed_number: u32 = 0
+    timed_ns: u64 = 0
     pub count: CardCount = CardCount {}
 }
 
@@ -198,7 +210,7 @@ fn Builder.kit_with(b: Builder, memory: u64, words: u64, scale: u32) -> bool nee
             poke64(at, p.raw)
             at += 8
         }
-        for f in [c"load_k", c"picture_k", c"spread_k", c"copy_k"] {
+        for f in [c"load_k", c"picture_k", c"spread_k", c"copy_k", c"keep_k", c"picture_t"] {
             let .Some(p) = kernel(b.device, b.library, f, key, words, memory) else { return false }
             poke64(at, p.raw)
             at += 8
@@ -228,7 +240,9 @@ fn Gpu.use_kit(mut c: Gpu, memory: u64, scale: u32) needs { std.Unsafe, Metal } 
     c.screen = Obj { raw: peek64(at + 40) }
     c.copy = Obj { raw: peek64(at + 48) }
     c.inside = Obj { raw: peek64(at + 56) }
-    c.planes = Obj { raw: peek64(at + 64) }
+    c.writer = Obj { raw: peek64(at + 64) }
+    c.screen_kept = Obj { raw: peek64(at + 72) }
+    c.planes = Obj { raw: peek64(at + 80) }
 }
 
 /// Begins with the archive at `path`, or with a new one if there is none or the path is empty.
@@ -394,14 +408,14 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Host, Metal 
 
 /// One pass: `part` of the picture into the tiles, unless it is `fresh`, the primitives in `runs`, and
 /// back. With `clear`, the tiles begin with that color and depth. The numbers are offsets in the card's memory.
-fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places: u64, w: u32, h: u32, move part: Part, fresh: bool, clear: Option<(u32, u32)>, runs: Vec<Run>) needs { std.Unsafe, Metal } {
+fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places: u64, w: u32, to: Target, move part: Part, fresh: bool, clear: Option<(u32, u32)>, runs: Vec<Run>) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         let pool = Metal.pool_push()
         defer Metal.pool_pop(pool)
         c.count.passes += 1
         if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
         let w = w * c.scale
-        let h = h * c.scale
+        let h = to.height * c.scale
         let n = c.scale.to_u64()
         let part = Part { x: part.x * n, y: part.y * n, w: part.w * n, h: part.h * n }
         if c.w != w || c.h != h {
@@ -423,13 +437,14 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         let how = Metal.pass(Metal.pass_class())
         for i in 0u64..2u64 {
             let a = Metal.at(Metal.attachments(how), i)
-            Metal.set_texture(a, if i == 0 { c.color } else { c.depth })
+            let kept = if i == 0 { to.color } else { to.depth }
+            Metal.set_texture(a, if kept != 0 { Obj { raw: kept } } else if i == 0 { c.color } else { c.depth })
             if clear is .Some(x) {
                 // The tiles hold whole numbers, and a double has room for all of them.
                 Metal.set_load(a, 2)
                 Metal.set_clear(a, Color { r: (if i == 0 { x.0 } else { x.1 }).to_f64(), g: 0.0, b: 0.0, a: 0.0 })
-            } else { Metal.set_load(a, 0) }
-            Metal.set_store(a, 0)
+            } else { Metal.set_load(a, if ((to.load >> i.to_u32()) & 1) != 0 { 1 } else { 0 }) }
+            Metal.set_store(a, if kept != 0 { 1 } else { 0 })
         }
         let n: u32 = 0
         for r in runs { n += r.n }
@@ -469,10 +484,33 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
             Metal.draw(e, 3, 0, r.n.to_u64() * if r.kind == 2 { 3 } else { 6 })
             first += r.n.to_u64()
         }
-        Metal.use_pipeline(e, c.store)
-        Metal.draw(e, 3, 0, 3)
+        // Kept surfaces are written into the planes by `write_kept`.
+        if to.color == 0 {
+            Metal.use_pipeline(e, c.store)
+            Metal.draw(e, 3, 0, 3)
+        }
         Metal.end(e)
     }
+}
+/// Draws into memory that nobody else uses, or into the console's again. False when there is none.
+fn Gpu.practice(mut c: Gpu, on: bool) -> bool needs { std.Unsafe, Host, Metal } {
+    if std.os.target() is .MacOs {
+        if !on {
+            Metal.drop(c.vram)
+            c.vram = c.real
+            // At 1x the planes are the console's memory.
+            if c.scale == 1 { c.planes = c.vram }
+            return true
+        }
+        let at = Host.map(0, 0x400000, 3, 0x1002, -1, 0)
+        if at == std.u64.MAX { return false }
+        let .Some(own) = Metal.buffer(c.device, at, 0x400000, 0, 0) else { return false }
+        c.real = c.vram
+        c.vram = own
+        if c.scale == 1 { c.planes = own }
+        return true
+    }
+    false
 }
 /// Prepares what the card writes its time into.
 fn Gpu.watch(mut c: Gpu) needs { std.Unsafe, Metal } {
@@ -541,7 +579,61 @@ fn Gpu.upload(mut c: Gpu, what: u64, data: u64, places: u64, n: u64, all: bool) 
     }
 }
 /// Turns graphics memory into the picture for the screen, `n` pixels, at place `to` of the card's memory.
-fn Gpu.picture(mut c: Gpu, what: u64, to: u64, places: u64, n: u64) needs { std.Unsafe, Metal } { c.compute(c.screen, c.vram, 0, what, to, places, n, .None) }
+/// `one` and `two` are kept surfaces that the circuits show, or 0.
+fn Gpu.picture(mut c: Gpu, what: u64, to: u64, places: u64, n: u64, one: u64, two: u64) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        if one == 0 && two == 0 {
+            c.compute(c.screen, c.vram, 0, what, to, places, n, .None)
+            return
+        }
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
+        let e = Metal.compute(c.commands)
+        Metal.use_kernel(e, c.screen_kept)
+        Metal.compute_buffer(e, c.vram, 0, 0)
+        Metal.compute_buffer(e, c.memory, what, 1)
+        Metal.compute_buffer(e, c.memory, to, 2)
+        Metal.compute_buffer(e, c.memory, places, 4)
+        Metal.compute_buffer(e, c.planes, 0, 6)
+        // The shader wants both, also where it looks at one only.
+        Metal.compute_texture(e, Obj { raw: if one != 0 { one } else { two } }, 0)
+        Metal.compute_texture(e, Obj { raw: if two != 0 { two } else { one } }, 1)
+        Metal.dispatch(e, Extent { w: n, h: 1, d: 1 }, Extent { w: 256, h: 1, d: 1 })
+        Metal.end(e)
+    }
+}
+/// A texture for a surface of `w` by `h` of the console's pixels, or 0.
+fn Gpu.new_kept(c: Gpu, w: u32, h: u32) -> u64 needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        let wanted = Metal.texture_2d(Metal.texture_class(), R32_UINT, (w * c.scale).to_u64(), (h * c.scale).to_u64(), false)
+        // Drawn into (4) and read (1), and only the card can reach it.
+        Metal.set_usage(wanted, 5)
+        Metal.set_storage(wanted, 2)
+        if Metal.texture(c.device, wanted) is .Some(t) { return t.raw }
+    }
+    0
+}
+fn Gpu.drop_kept(c: Gpu, texture: u64) needs { std.Unsafe, Metal } { if std.os.target() is .MacOs { Metal.drop(Obj { raw: texture }) } }
+/// Writes a part of a kept surface into `n` planes. `what` says which part.
+fn Gpu.write_kept(mut c: Gpu, what: u64, places: u64, texture: u64, w: u64, h: u64, n: u64) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
+        let e = Metal.compute(c.commands)
+        Metal.use_kernel(e, c.writer)
+        Metal.compute_buffer(e, c.vram, 0, 0)
+        Metal.compute_buffer(e, c.memory, what, 1)
+        Metal.compute_buffer(e, c.memory, places, 4)
+        Metal.compute_buffer(e, c.planes, 0, 6)
+        Metal.compute_texture(e, Obj { raw: texture }, 0)
+        Metal.dispatch(e, Extent { w, h, d: n }, Extent { w: 16, h: 16, d: 1 })
+        Metal.end(e)
+    }
+}
 /// Copies `n` pixels inside graphics memory: 0 in the console's plane, 1 from there into all, 2 in each.
 fn Gpu.copy_inside(mut c: Gpu, what: u64, places: u64, n: u64, how: u32) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
