@@ -99,7 +99,7 @@ No program of ps2autotests measures any of it, so all of them print the same wit
 
 ## On the graphics card
 
-`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a Mac's window the card draws unless `--hands` asks for the cores, and the menu's "Draw with the Graphics Card" changes between both while a game runs. The cores draw the first pictures, until the card is open, and all of them when no card can.
+`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a Mac's window the card draws unless `--hands` asks for the cores, and the menu's "Draw with the Graphics Card" changes between both while a game runs. The card is opened while the window comes up, and a game begins when both are ready. After a second without it, or when no card can, the cores draw.
 
 - The card reads and writes the graphics memory where it is. A pass loads the part of the picture that it touches into the card's tiles, draws, and stores it.
 - What a later rectangle covers completely isn't drawn, and then nothing has to be loaded either.

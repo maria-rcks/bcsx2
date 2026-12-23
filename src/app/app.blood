@@ -150,6 +150,26 @@ pub fn Machine.show(mut m: Machine, mut s: Show) needs { std.Unsafe, Host, Windo
     let _ = m.spend(was)
 }
 
+/// How long a game waits for the graphics card at its start, once the window is there. Then the cores begin.
+const CARD_PATIENCE: u64 = 1000000000
+
+/// Waits until the window and the card can take pictures. The card is asked for first, so that both get ready at the same
+/// time. The cores could draw meanwhile, but for a game that is too much for them the first pictures would come late.
+pub fn wait_for_window(card: u64, memory: u64) needs { std.Unsafe, Host, Window } {
+    let asked = card != 0 && memory != 0
+    if asked { let _ = card_state(card) }
+    if !window_up() || !asked { return }
+    let since = std.perf.now_ns()
+    while card_state(card) == 0 && Window.closing() == 0 && std.perf.now_ns() - since < CARD_PATIENCE { Window.sleep(1000000) }
+}
+
+/// What the picture that was just shown took, for `--first`.
+pub fn Machine.first_line(m: Machine, s: Show, memory: u64) -> str needs { std.Unsafe } {
+    let took = (std.perf.now_ns() - s.begun) / 1000
+    let who = if m.gs.card { "the card at ${m.gs.scale}x, which was waited for ${(m.gs.waited - s.waited) / 1000} us, the general shader helped ${card_general(memory)} times so far" } else { "the processor" }
+    "first ${s.pictures}: $took us, drawn by $who\n"
+}
+
 /// Changes who draws when the menu says so: the workers of `team`, or the card behind `card`. Between
 /// two pictures nothing is lost, since both draw into the same memory.
 pub fn Machine.follow_menu(mut m: Machine, team: u64, hands: u32, card: u64, memory: u64) needs { std.Unsafe, std.sys.Stdio, Host, Window } {
