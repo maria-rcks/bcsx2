@@ -24,3 +24,16 @@ Races are tested with 16 more tapes, which draw much into one place and then at 
 |---|---|
 | Test the depth first, drop blocks without visible pixels, and work out color, texture place and fog in a loop each, only for the rest | 2 to 6% fewer instructions in most tapes, but no difference in cycles beyond the noise: small sprites -5.6%, then -0.1%. Copying every block even when none was dropped cost 10 to 25% in flat pictures. Worth another try with scenes that hide much more |
 | Write orders for the workers field by field, only what the primitive needs, instead of copying the whole struct | no difference that the noise lets through: teapot +7%, small sprites -2% in time, and the preparing thread's own cycles between 71 and 114 million in both versions |
+
+# The climb of the vector units
+
+Measured is VU1 under full load: the vertex loop of ps2sdk's `vu1` sample with its own data, started again as soon as it ends, with XGKICK taken out so that nothing is drawn. The best of 5 rounds of 0.4 s on an 8-core VM. The same program differs from itself by less than 1%. The console does 294.9 million cycles per second. Every change has to leave the random programs of `docs/vu-recompiler.md` and all console tests as they are.
+
+No opponent has been measured yet.
+
+| Change | Million cycles per second | Of the console |
+|---|---|---|
+| Interpreter | 34 | 11% |
+| First machine code, registers in memory | 204 | 69% |
+
+The samples themselves hardly load the units. For 2 s of console time they take, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters.
