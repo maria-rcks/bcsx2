@@ -1,0 +1,404 @@
+/// The image processing unit: it decodes MPEG video, a macroblock of 16 by 16 pixels at a time, and turns its colours
+/// into those of the graphics chip. Data comes in through DMA channel 4 and leaves through channel 3.
+///
+/// A command works in steps. One that runs out of bits, or whose output nobody takes, stays where it is until DMA goes on.
+namespace bcsx2
+
+const CTRL_ERROR: u32 = 1 << 14
+const CTRL_START_CODE: u32 = 1 << 15
+const CTRL_ALTERNATE: u32 = 1 << 20
+const CTRL_INTRA_TABLE: u32 = 1 << 21
+const CTRL_STEPS: u32 = 1 << 22
+const CTRL_MPEG1: u32 = 1 << 23
+
+/// Quadwords that fit into the input: 8 in its FIFO and 2 behind it.
+const INPUT_ROOM: u64 = 10
+/// With so many bytes waiting to be taken away, the next macroblock has to wait.
+const OUTPUT_ROOM: u64 = 128
+/// EE cycles for one macroblock. Not measured anywhere that I know of: a film of 640 by 448 needs one every 8800.
+const MACROBLOCK_TIME: u64 = 1000
+
+/// What came of a step.
+@derive(Copy, Eq) enum Went { Done, On, Short, Full, Bad, Start }
+
+pub struct Ipu {
+    ctrl: u32 = 0
+    pub command: u32 = 0
+    /// What FDEC and VDEC found.
+    found: u32 = 0
+    pub busy: bool = false
+    /// How far the command is.
+    stage: u32 = 0
+    /// The input. `head` is the first quadword that isn't used up, and `bit` the place in there.
+    data: Vec<u8>
+    head: u64 = 0
+    bit: u64 = 0
+    short: bool = false
+    /// The output, from `sent` on.
+    out: Vec<u8>
+    sent: u64 = 0
+    codes: Vec<VideoCodes>
+    intra: [u8; 64] = [0; 64]
+    inter: [u8; 64] = [0; 64]
+    palette: [u16; 16] = [0; 16]
+    clear_below: u32 = 0
+    half_below: u32 = 0
+    /// What the last blocks began with: brightness and the two colours.
+    dc: [i32; 3] = [0; 3]
+    // The macroblock at work.
+    long: u32 = 0
+    step: u32 = 0
+    fields: bool = false
+    pattern: u32 = 0
+    at: u32 = 0
+    left_over: u32 = 0
+    block: [i32; 64] = [0; 64]
+    samples: [i32; 384] = [0; 384]
+    raw: Vec<u8>
+}
+pub fn Ipu.new() -> Ipu { Ipu { data: [], out: [], codes: [], raw: [] } }
+
+@overflow(wrap)
+fn Ipu.waiting(g: Ipu) -> u64 { (g.data.len() - g.head) / 16 }
+
+// ---- Registers
+
+@overflow(wrap)
+pub fn Machine.ipu_read(mut m: Machine, address: u32) -> u32 {
+    let inside = m.ipu.waiting()
+    let behind = if inside > 2 { 2u64 } else { inside }
+    let fifo = if inside - behind > 8 { 8u64 } else { inside - behind }
+    let busy = if m.ipu.busy { 0x80000000u32 } else { 0 }
+    match address & 0xfffc {
+        // Before the first of these commands, the next bits show here. Some games read them that way.
+        0x2000 => if m.ipu.command >> 28 == 3 || m.ipu.command >> 28 == 4 { m.ipu.found } else { m.ipu.peek(32) }
+        0x2004 => busy
+        0x2010 => {
+            let out = (m.ipu.out.len() - m.ipu.sent + 15) / 16
+            m.ipu.ctrl | busy | fifo.to_u32() | (if out > 8 { 8u32 } else { out.to_u32() } << 4)
+        }
+        0x2020 => m.ipu.bit.to_u32() | (fifo.to_u32() << 8) | (behind.to_u32() << 16)
+        0x2030 => if m.ipu.busy { 0 } else { m.ipu.peek(32) }
+        0x2034 => if m.ipu.left() < 32 { 0x80000000 } else { busy }
+        _ => 0
+    }
+}
+
+pub fn Machine.ipu_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe, Host } {
+    match address & 0xfffc {
+        0x2000 => m.ipu_start(x)
+        0x2010 => {
+            if (x & 0x40000000) != 0 {
+                let was = m.ipu.busy
+                let fresh = Ipu.new()
+                fresh.codes = std.mem.replace(mut m.ipu.codes, [])
+                fresh.intra = m.ipu.intra
+                fresh.inter = m.ipu.inter
+                fresh.palette = m.ipu.palette
+                m.ipu = move fresh
+                if was { m.raise(8) }
+                m.dma_go(4, 8)
+            }
+            m.ipu.ctrl = (m.ipu.ctrl & 0xffff) | (x & 0x3fff0000)
+        }
+        _ => {}
+    }
+}
+
+/// A word of the output, read by the program itself.
+@overflow(wrap)
+pub fn Machine.ipu_out(mut m: Machine, address: u32) -> u32 {
+    let word = (address & 12).to_u64()
+    if m.ipu.out.len() - m.ipu.sent < 16 { return 0 }
+    let at = m.ipu.sent + word
+    let x: u32 = 0
+    for i in 0u64..4u64 { x |= m.ipu.out[at + i].to_u32() << (i.to_u32() * 8) }
+    if word == 12 {
+        m.ipu.sent += 16
+        m.ipu_taken()
+    }
+    x
+}
+
+// ---- DMA
+
+/// Takes up to `n` quadwords of the stream.
+@overflow(wrap)
+pub fn Machine.ipu_feed(mut m: Machine, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let inside = m.ipu.waiting()
+    let room = if inside < INPUT_ROOM { INPUT_ROOM - inside } else if m.ipu.busy && m.ipu.short { 1 } else { 0 }
+    let took = if n.to_u64() < room { n.to_u64() } else { room }
+    if took == 0 { return 0 }
+    if m.ipu.head >= 4096 {
+        let rest: Vec<u8> = Vec.with_capacity<u8>(8192)
+        rest.push_bytes(m.ipu.data.slice(m.ipu.head, m.ipu.data.len()))
+        m.ipu.data = move rest
+        m.ipu.head = 0
+    }
+    for i in 0u64..took * 16 { m.ipu.data.push(peek8(at + i)) }
+    if m.ipu.busy && m.ipu.short {
+        m.ipu.short = false
+        m.plan(.Ipu, 8)
+    }
+    took.to_u32()
+}
+
+/// Gives up to `n` quadwords of the output.
+@overflow(wrap)
+pub fn Machine.ipu_drain(mut m: Machine, to: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let there = (m.ipu.out.len() - m.ipu.sent) / 16
+    let took = if n.to_u64() < there { n.to_u64() } else { there }
+    if took == 0 { return 0 }
+    let from = m.ipu.sent
+    let _ = Host.copy_in(to, m.ipu.out.slice(from, from + took * 16), took * 16)
+    m.ipu.sent += took * 16
+    m.ipu_taken()
+    took.to_u32()
+}
+@overflow(wrap)
+fn Machine.ipu_taken(mut m: Machine) {
+    if m.ipu.sent == m.ipu.out.len() {
+        m.ipu.out.clear()
+        m.ipu.sent = 0
+    }
+    if m.ipu.busy && !m.ipu.short && m.ipu.out.len() - m.ipu.sent < OUTPUT_ROOM && !m.planned(.Ipu) { m.plan(.Ipu, 8) }
+}
+
+// ---- Commands
+
+fn Machine.ipu_start(mut m: Machine, x: u32) needs { std.Unsafe, Host } {
+    if m.ipu.codes.is_empty() { m.ipu.codes = all_video_codes() }
+    if m.trace { m.note("ipu ${hex(x)}") }
+    m.ipu.command = x
+    m.ipu.ctrl &= ~(CTRL_ERROR | CTRL_START_CODE)
+    m.ipu.busy = true
+    m.ipu.short = false
+    m.ipu.stage = 0
+    m.ipu.raw.clear()
+    match x >> 28 {
+        // The big ones take their time. Some games only start the DMA after them, or start it again.
+        1 | 2 | 7 | 8 => m.plan(.Ipu, MACROBLOCK_TIME)
+        _ => m.ipu_due()
+    }
+}
+
+/// Goes on with the command at work.
+pub fn Machine.ipu_due(mut m: Machine) needs { std.Unsafe, Host } {
+    if !m.ipu.busy { return }
+    let went = m.ipu.go_on()
+    match went {
+        .On => m.plan(.Ipu, MACROBLOCK_TIME)
+        .Short => m.ipu.short = true
+        .Full => {}
+        _ => {
+            if went == .Bad { m.ipu.ctrl |= CTRL_ERROR }
+            if went == .Start { m.ipu.ctrl |= CTRL_START_CODE }
+            m.ipu.busy = false
+            m.raise(8)
+        }
+    }
+    m.dma_go(3, 8)
+    m.dma_go(4, 8)
+}
+
+@overflow(wrap)
+fn Ipu.go_on(mut g: Ipu) -> Went {
+    let x = g.command
+    let what = x >> 28
+    if what != 0 && g.stage == 0 && what < 6 {
+        // All that read the stream skip some bits first.
+        if g.left() < (x & 63).to_u64() { return .Short }
+        g.skip(x & 63)
+        g.stage = 1
+        g.step = (x >> 16) & 31
+        g.fields = what == 2 && (x & (1 << 25)) != 0
+        g.at = 0
+        g.pattern = 0x3f
+        if what == 1 || (x & (1 << 26)) != 0 && what == 2 { g.forget() }
+        if what == 2 { g.stage = if (x & (1 << 27)) != 0 { 5 } else { 4 } }
+    }
+    match what {
+        0 => {
+            g.data.clear()
+            g.head = 0
+            g.bit = (x & 127).to_u64()
+            .Done
+        }
+        1 => g.slice()
+        2 => g.macroblock()
+        3 => g.symbol()
+        4 => {
+            if g.left() < 32 { return .Short }
+            g.found = g.peek(32)
+            .Done
+        }
+        5 => {
+            if !g.gather(64) { return .Short }
+            for i in 0u64..64u64 { if (x & (1 << 27)) != 0 { g.inter[i] = g.raw[i] } else { g.intra[i] = g.raw[i] } }
+            .Done
+        }
+        6 => {
+            if !g.gather(32) { return .Short }
+            for i in 0u64..16u64 { g.palette[i] = g.raw[i * 2].to_u16() | (g.raw[i * 2 + 1].to_u16() << 8) }
+            .Done
+        }
+        7 | 8 => g.convert(what == 7)
+        9 => {
+            g.clear_below = x & 0x1ff
+            g.half_below = (x >> 16) & 0x1ff
+            .Done
+        }
+        _ => .Bad
+    }
+}
+
+/// Collects `n` bytes of the stream in `raw`, over several calls if need be.
+@overflow(wrap)
+fn Ipu.gather(mut g: Ipu, n: u64) -> bool {
+    while g.raw.len() < n {
+        if g.left() < 8 { return false }
+        g.raw.push(g.peek(8).to_u8())
+        g.skip(8)
+    }
+    true
+}
+
+/// The first block of a slice is compared with grey.
+@overflow(wrap)
+fn Ipu.forget(mut g: Ipu) {
+    let grey = if (g.ctrl & CTRL_MPEG1) != 0 { 128i32 } else { 128i32 << ((g.ctrl >> 16) & 3).to_i32() }
+    g.dc = [grey; 3]
+}
+
+/// VDEC: one code. The low half of the answer is its value and the high half its length.
+@overflow(wrap)
+fn Ipu.symbol(mut g: Ipu) -> Went {
+    let kind = (g.command >> 26) & 3
+    if kind == 3 {
+        // B.11, the small correction for predictions between fields.
+        if g.left() < 2 { return .Short }
+        let x = g.peek(2)
+        let long = if x < 2 { 1u32 } else { 2 }
+        g.skip(long)
+        g.found = (long << 16) | if x < 2 { 0u32 } else if x == 2 { 1 } else { 0xffff }
+        return .Done
+    }
+    let before = (g.head, g.bit)
+    let picture = (g.ctrl >> 24) & 7
+    let x = g.code(match kind { 0 => T_INCREMENT, 1 => match picture { 2 => T_TYPE_P, 3 => T_TYPE_B, _ => T_TYPE_I }, _ => T_MOTION })
+    let value = x
+    let long = g.long
+    if x > 0 && kind == 2 {
+        let sign = g.take(1)
+        if sign < 0 { value = NOT_YET } else if sign != 0 { value = -x }
+        long += 1
+    }
+    if value == NOT_YET {
+        g.head = before.0
+        g.bit = before.1
+        return .Short
+    }
+    if value == NO_SUCH {
+        g.found = 0
+        return .Bad
+    }
+    g.found = (long << 16) | (value & 0xffff).to_u32()
+    .Done
+}
+
+/// IDEC: the macroblocks of a slice in an intra picture, up to the next start code, as finished pixels.
+@overflow(wrap)
+fn Ipu.slice(mut g: Ipu) -> Went {
+    if g.stage == 1 {
+        // The type of a macroblock, the kind of its transform, and a new quantizer. All or nothing.
+        let before = (g.head, g.bit)
+        let kind = g.code(T_TYPE_I)
+        let fields = if kind > 0 && (g.command & (1 << 24)) != 0 { g.take(1) } else { 0 }
+        let step = if kind > 0 && (kind & 16) != 0 { g.take(5) } else { g.step.to_i32() }
+        if kind == NO_SUCH { return .Bad }
+        if kind < 0 || fields < 0 || step < 0 {
+            g.head = before.0
+            g.bit = before.1
+            return .Short
+        }
+        g.fields = fields != 0
+        g.step = step.to_u32()
+        g.at = 0
+        g.stage = 5
+    }
+    if g.stage == 5 {
+        let went = g.blocks(true)
+        if went != .Done { return went }
+        g.stage = 6
+    }
+    if g.stage == 6 {
+        if g.out.len() - g.sent >= OUTPUT_ROOM { return .Full }
+        for i in 0u64..384u64 {
+            let s = g.samples[i]
+            g.raw.push(if s < 0 { 0 } else if s > 255 { 255 } else { s.to_u8() })
+        }
+        g.paint((g.command & (1 << 25)) != 0)
+        g.raw.clear()
+        g.stage = 7
+    }
+    if g.stage == 7 {
+        if g.left() < 8 { return .Short }
+        if g.peek(8) != 0 {
+            let further = g.code(T_INCREMENT)
+            if further == NOT_YET { return .Short }
+            if further < 0 { return .Bad }
+            g.stage = 1
+            return .On
+        }
+        g.skip(((8 - (g.bit & 7)) & 7).to_u32())
+        g.stage = 8
+    }
+    loop {
+        // At the end of the data there is nothing more to look for.
+        if g.left() < 24 { return .Start }
+        let x = g.peek(24)
+        if x == 1 { return .Done }
+        if x > 1 { return .Bad }
+        g.skip(8)
+    }
+}
+
+/// BDEC: one macroblock, as samples of 16 bits.
+@overflow(wrap)
+fn Ipu.macroblock(mut g: Ipu) -> Went {
+    let intra = (g.command & (1 << 27)) != 0
+    if g.stage == 4 {
+        let x = g.code(T_PATTERN)
+        if x == NOT_YET { return .Short }
+        if x < 0 { return .Bad }
+        g.pattern = x.to_u32()
+        g.stage = 5
+    }
+    let went = g.blocks(intra)
+    if went != .Done { return went }
+    if g.out.len() - g.sent >= OUTPUT_ROOM { return .Full }
+    for i in 0u64..384u64 { g.out.push_u16_le((g.samples[i] & 0xffff).to_u16()) }
+    if g.left() >= 8 && g.peek(8) == 0 { .Start } else { .Done }
+}
+
+/// The blocks of the macroblock at work, from where it was left, put to their places.
+@overflow(wrap)
+fn Ipu.blocks(mut g: Ipu, intra: bool) -> Went {
+    while g.at < 6 {
+        let i = g.at
+        if (g.pattern & (32u32 >> i)) != 0 {
+            let got = g.read_block(i, intra)
+            if got == NOT_YET { return .Short }
+            if got < 0 { return .Bad }
+        } else { g.block = [0; 64] }
+        for y in 0u32..8u32 {
+            // Four blocks of brightness make 16 by 16. In a field one, two of them share the lines by turns.
+            let line = if i >= 4 { 0 } else if g.fields { y * 2 + (i >> 1) } else { y + (i >> 1) * 8 }
+            let to = if i >= 4 { 256 + (i - 4) * 64 + y * 8 } else { line * 16 + (i & 1) * 8 }
+            for k in 0u32..8u32 { g.samples[(to + k).to_u64()] = g.block[(y * 8 + k).to_u64()] }
+        }
+        g.at = i + 1
+    }
+    g.ctrl = (g.ctrl & ~0x3f00u32) | (g.pattern << 8)
+    .Done
+}

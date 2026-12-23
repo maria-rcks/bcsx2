@@ -2,17 +2,17 @@
 namespace bcsx2
 
 /// Something that will happen at a time that is already known. `Machine.happen` says what each does.
-@derive(Copy, Eq) pub enum Event { VblankOn, VblankOff, Timer, Dma, Iop, Alarm, Gs, Vu }
-const EVENTS: u64 = 8
+@derive(Copy, Eq) pub enum Event { VblankOn, VblankOff, Timer, Dma, Iop, Alarm, Gs, Vu, Ipu }
+const EVENTS: u64 = 9
 pub const NEVER: u64 = 0xffffffffffffffff
 
 /// The next time of each kind of event, in EE cycles.
-pub struct Queue { pub due: [u64; 8] = [NEVER; 8], pub first: u64 = NEVER }
+pub struct Queue { pub due: [u64; 9] = [NEVER; 9], pub first: u64 = NEVER }
 
 fn Event.slot(e: Event) -> u64 {
-    match e { .VblankOn => 0, .VblankOff => 1, .Timer => 2, .Dma => 3, .Iop => 4, .Alarm => 5, .Gs => 6, .Vu => 7 }
+    match e { .VblankOn => 0, .VblankOff => 1, .Timer => 2, .Dma => 3, .Iop => 4, .Alarm => 5, .Gs => 6, .Vu => 7, .Ipu => 8 }
 }
-const KINDS: [Event; 8] = [Event.VblankOn, Event.VblankOff, Event.Timer, Event.Dma, Event.Iop, Event.Alarm, Event.Gs, Event.Vu]
+const KINDS: [Event; 9] = [Event.VblankOn, Event.VblankOff, Event.Timer, Event.Dma, Event.Iop, Event.Alarm, Event.Gs, Event.Vu, Event.Ipu]
 
 fn Queue.settle(mut q: Queue) {
     let first = NEVER
@@ -33,6 +33,7 @@ pub struct Machine {
     pub dmac: Dmac = Dmac {}
     pub gs: GsPort = GsPort {}
     pub vu: VuPort = VuPort {}
+    pub ipu: Ipu
     pub kernel: Kernel
     pub jit: Jit
     pub sif: Sif
@@ -58,7 +59,7 @@ pub fn Machine.new(mem: Mem) -> Machine needs { std.Unsafe } {
     let io: Vec<u32> = []
     for _i in 0..16384 { io.push(0) }
     Machine {
-        gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif.new(), iop: Iop.new(),
+        gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif.new(), ipu: Ipu.new(), iop: Iop.new(),
         missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
     }
 }
@@ -110,6 +111,7 @@ fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
         .Alarm => m.alarms_due()
         .Gs => m.gs_due()
         .Vu => m.vu_due()
+        .Ipu => m.ipu_due()
     }
 }
 
