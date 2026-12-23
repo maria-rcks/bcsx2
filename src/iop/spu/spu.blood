@@ -26,9 +26,8 @@ pub struct Core {
     other: [i32; 2] = [0; 2]
     input: [i32; 2] = [0; 2]
     reverb: Reverb = Reverb {}
-    /// Which halves of the stream's buffer hold something that wasn't heard yet, and which is filled next.
+    /// Which halves of the stream's buffer hold something that wasn't heard yet.
     fresh: [bool; 2] = [false; 2]
-    fill: u64 = 0
     noise: i32 = 1
     noise_timer: i32 = 0
 }
@@ -210,7 +209,6 @@ fn Machine.spu_dma(mut m: Machine, c: u64) needs { std.Unsafe, Host } {
     let place: u64 = if c == 0 { 4 } else { 7 }
     let ch = m.iop.ch[place]
     if (m.iop.spu.cores[c].stream & (1u32 << c.to_u32())) != 0 {
-        if !m.iop.spu.cores[c].fresh[0] && !m.iop.spu.cores[c].fresh[1] { m.iop.spu.cores[c].fill = ((m.iop.spu.ring >> 8) ^ 1).to_u64() }
         m.stream_fill(c)
         return m.spu_plan()
     }
@@ -232,15 +230,15 @@ fn Machine.spu_dma(mut m: Machine, c: u64) needs { std.Unsafe, Host } {
     m.spu_plan()
 }
 
-/// Moves the next 1024 bytes of a stream into the half of the buffer that was heard: 256 samples for the left
-/// and 256 for the right.
+/// Moves the next 1024 bytes of a stream into the half of the buffer that isn't playing: 256 samples for the
+/// left and 256 for the right.
 @overflow(wrap)
 fn Machine.stream_fill(mut m: Machine, c: u64) needs { std.Unsafe, Host } {
     let i: u64 = if c == 0 { 4 } else { 7 }
     loop (going: bool = true) {
         if !going { break }
         let ch = m.iop.ch[i]
-        let half = m.iop.spu.cores[c].fill
+        let half = ((m.iop.spu.ring >> 8) ^ 1).to_u64()
         if (ch.chcr & 0x1000000) == 0 || (m.iop.spu.cores[c].stream & (1u32 << c.to_u32())) == 0 || m.iop.spu.cores[c].fresh[half] { return }
         let left = ch.bytes()
         let n = if left < 1024 { left / 2 } else { 512 }
@@ -251,7 +249,6 @@ fn Machine.stream_fill(mut m: Machine, c: u64) needs { std.Unsafe, Host } {
             m.iop.spu.ram[base + (k & 0xff).to_u64() + (k >> 8).to_u64() * 0x200] = x
         }
         m.iop.spu.cores[c].fresh[half] = true
-        m.iop.spu.cores[c].fill = half ^ 1
         m.iop.ch[i].madr = (ch.madr + n * 2) & 0xffffff
         let step = (ch.bcr & 0xffff) * 4
         let blocks = ch.bcr >> 16

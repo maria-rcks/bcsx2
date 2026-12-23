@@ -1,0 +1,394 @@
+/// Memory cards for programs that use the drivers in the console's ROM: the server `mcserv` and the
+/// devices mc0: and mc1:.
+namespace bcsx2
+
+pub struct CardLibrary {
+    on: bool = false
+    /// The later one of the two servers.
+    new: bool = false
+    /// Where the program stands on each card, and whether it knows the card that is in.
+    here: [str; 2] = ["", ""]
+    known: [bool; 2] = [false; 2]
+    open: Vec<CardFile>
+    /// Cycles that the work so far takes on a real card.
+    cost: u64 = 0
+    last: u32 = 0
+    /// A listing that the program asks for in several calls.
+    listing: Vec<CardEntry>
+}
+pub struct CardFile { used: bool, port: u64, at: u32, mode: u32, entry: CardEntry }
+pub fn CardLibrary.new() -> CardLibrary { CardLibrary { open: [], listing: [] } }
+
+fn Machine.cards_start(mut m: Machine) {
+    if m.iop.k.services.cards.on { return }
+    m.iop.k.services.cards.on = true
+    m.iop.k.devices.push(Device { name: "mc", kind: .Card })
+}
+fn Machine.cards_serve(mut m: Machine, new: bool) needs { std.Unsafe, Host } {
+    m.iop.k.services.cards.new = new
+    m.service_add(0x68, 0x1000, [(0x80000400u32, S_CARD, 0x480u32)])
+}
+
+/// 0 for the card that the program knows, or the errors: new since the last time, not formatted, none.
+fn Machine.card_state(mut m: Machine, p: u64) -> u32 needs { std.Unsafe } {
+    if m.iop.sio.cards[p].at == 0 {
+        m.iop.k.services.cards.known[p] = false
+        return err(if m.iop.k.services.cards.new { 12 } else { 10 })
+    }
+    let known = m.iop.k.services.cards.known[p]
+    m.iop.k.services.cards.known[p] = true
+    if !m.card_formatted(p) { return err(2) }
+    if known { 0 } else { err(1) }
+}
+
+/// Opens or makes a file, or makes a folder. Its number, or an error.
+@overflow(wrap)
+fn Machine.card_open(mut m: Machine, p: u64, path: str, mode: u32) -> u32 needs { std.Unsafe } {
+    if !m.card_formatted(p) { return err(2) }
+    let names = m.card_names(p, path)
+    let found = m.card_find(p, names)
+    if (mode & 0x240) != 0 {
+        if names.is_empty() { return err(4) }
+        let last = names[names.len() - 1].clone()
+        let .Some(folder) = m.card_find(p, names[..names.len() - 1]) else { return err(4) }
+        if (mode & 0x40) != 0 {
+            if found is .Some(_) { return err(4) }
+            return m.card_make(p, folder, last, 0x8427)
+        }
+        if found is .None {
+            let x = m.card_make(p, folder, last, 0x8417)
+            if x != 0 { return x }
+            found = m.card_find(p, names)
+        } else if found is .Some(old) {
+            // Making a file that is there already empties it.
+            if (old.mode & M_FILE) == 0 { return err(4) }
+            m.card_release(p, old.cluster)
+            old.cluster = LAST
+            old.length = 0
+            old.mode &= 0xffffff7f
+            let _ = m.card_put_entry(p, old, 0)
+            found = m.card_find(p, names)
+        }
+    }
+    let .Some(e) = found else { return err(4) }
+    if (e.mode & M_FILE) == 0 { return err(4) }
+    let place = m.iop.k.services.cards.open.len()
+    for i in 0..m.iop.k.services.cards.open.len() {
+        if !m.iop.k.services.cards.open[i].used {
+            place = i
+            break
+        }
+    }
+    if place >= 3 { return err(7) }
+    let f = CardFile { used: true, port: p, at: 0, mode, entry: move e }
+    if place == m.iop.k.services.cards.open.len() { m.iop.k.services.cards.open.push(move f) } else { m.iop.k.services.cards.open[place] = move f }
+    place.to_u32()
+}
+fn Machine.card_file(m: Machine, handle: u32) -> bool { handle.to_u64() < m.iop.k.services.cards.open.len() && m.iop.k.services.cards.open[handle.to_u64()].used }
+fn Machine.card_close(mut m: Machine, handle: u32) { if m.card_file(handle) { m.iop.k.services.cards.open[handle.to_u64()].used = false } }
+
+fn Machine.card_read(mut m: Machine, handle: u32, at: u32, host: u64, n: u32) -> (u32, u64) needs { std.Unsafe } {
+    if !m.card_file(handle) { return (err(5), 0) }
+    let i = handle.to_u64()
+    let e = m.iop.k.services.cards.open[i].entry.clone()
+    let got = m.card_copy_out(m.iop.k.services.cards.open[i].port, e, at, host, n)
+    (got, std.mem.replace(mut m.iop.k.services.cards.cost, 0))
+}
+fn Machine.card_write(mut m: Machine, handle: u32, at: u32, host: u64, n: u32) -> (u32, u64) needs { std.Unsafe } {
+    if !m.card_file(handle) { return (err(5), 0) }
+    let i = handle.to_u64()
+    let e = m.iop.k.services.cards.open[i].entry.clone()
+    let got = m.card_copy_in(m.iop.k.services.cards.open[i].port, mut e, at, host, n)
+    m.iop.k.services.cards.open[i].entry = move e
+    (got, std.mem.replace(mut m.iop.k.services.cards.cost, 0))
+}
+/// A whole file, for the loader.
+fn Machine.card_whole(mut m: Machine, unit: u32, path: str) -> Option<(Vec<u8>, u64)> needs { std.Unsafe } {
+    let p = (unit & 1).to_u64()
+    if !m.card_formatted(p) { return .None }
+    let .Some(e) = m.card_find(p, m.card_names(p, path)) else { return .None }
+    if (e.mode & M_FILE) == 0 || e.length > 0x800000 { return .None }
+    let out: Vec<u8> = []
+    let base = m.card_fact(p, 52)
+    let c = e.cluster
+    while out.len() < e.length.to_u64() {
+        let d = m.card_cluster(p, c.wrapping_add(base))
+        let left = e.length.to_u64() - out.len()
+        out.push_bytes(d[0..if left < 1024 { left } else { 1024 }])
+        let .Some(next) = m.card_walk(p, c, 1, false) else { break }
+        c = next
+    }
+    .Some((move out, std.mem.replace(mut m.iop.k.services.cards.cost, 0)))
+}
+
+/// Whether a name fits a pattern with * and ?.
+fn card_fits(name: [u8], pattern: [u8]) -> bool {
+    if pattern.is_empty() { return name.is_empty() }
+    if pattern[0] == '*' {
+        for i in 0..=name.len() { if card_fits(name[i..], pattern[1..]) { return true } }
+        return false
+    }
+    !name.is_empty() && (pattern[0] == '?' || pattern[0] == name[0]) && card_fits(name[1..], pattern[1..])
+}
+
+/// The entries that fit, or an error.
+@overflow(wrap)
+fn Machine.card_listing(mut m: Machine, p: u64, path: str) -> u32 needs { std.Unsafe } {
+    m.iop.k.services.cards.listing.clear()
+    if !m.card_formatted(p) { return err(2) }
+    let slash = 0u64
+    for i in 0..path.len() { if path.byte(i) == '/' { slash = i + 1 } }
+    let pattern = path[slash..].clone()
+    let .Some(folder) = m.card_find(p, m.card_names(p, path[..slash].clone())) else { return err(4) }
+    if (folder.mode & M_FOLDER) == 0 { return err(4) }
+    // The first folder doesn't show itself.
+    for i in (if folder.name.is_empty() { 2u32 } else { 0u32 })..folder.length {
+        let .Some(e) = m.card_entry(p, folder.cluster, i) else { break }
+        if (e.mode & M_EXISTS) == 0 || !card_fits(e.name, pattern) { continue }
+        if i < 2 { e.length = 0 }
+        m.iop.k.services.cards.listing.push(move e)
+    }
+    0
+}
+
+/// Answers with the result, and the versions of the two drivers. The work's time passes first.
+@overflow(wrap)
+fn Machine.card_reply(mut m: Machine, x: u32) needs { std.Unsafe } {
+    let at = m.iop.k.services.reply
+    m.iop.k.services.cards.last = x
+    m.iop_set_word(at, x)
+    m.iop_set_word(at + 4, 0x20a)
+    m.iop_set_word(at + 8, 0x20e)
+    m.iop_ret(at)
+    let time = std.mem.replace(mut m.iop.k.services.cards.cost, 0)
+    m.iop_pause(time + 1000, Frame { after: .Answer })
+}
+
+/// The server. The later one has its own numbers for the same calls.
+@overflow(wrap)
+fn Machine.serve_cards(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, Host } {
+    let w: [u32; 8] = [0; 8]
+    for i in 0u32..8u32 { w[i.to_u64()] = m.iop_word(b + i * 4) }
+    let what = number
+    if m.iop.k.services.cards.new {
+        what = match number {
+            0xfe => 0x70, 0x01 => 0x178, 0x02 => 0x71, 0x03 => 0x72, 0x04 => 0x75, 0x05 => 0x173, 0x06 => 0x74, 0x0a => 0x7a
+            0x0c => 0x7b, 0x0d => 0x76, 0x0e => 0x7c, 0x0f => 0x79, 0x10 => 0x77, 0x11 => 0x80, 0x12 => 0x112, 0x14 => 0x114, _ => number
+        }
+    }
+    // Calls with a name have the port first, the others the number of the file.
+    let named = match what { 0x71 | 0x76 | 0x79 | 0x7b | 0x7c | 0x112 => true, _ => false }
+    let p = (if named { w[0] & 1 } else { w[1] & 1 }).to_u64()
+    if m.trace { m.note("iop card ${hex(what)} (${w[0]}, ${w[1]}, ${w[2]}, ${w[3]}) ${if named { m.iop_text(b + 20, 64) } else { "" }}") }
+    let x: u32 = match what {
+        0x70 => {
+            m.iop.k.services.cards.known = [false; 2]
+            0
+        }
+        0x71 => m.card_open(p, m.iop_text(b + 20, 1023), w[2])
+        0x72 => {
+            let there = m.card_file(w[0])
+            m.card_close(w[0])
+            if there { 0 } else { err(5) }
+        }
+        0x7a => if m.card_file(w[0]) { 0 } else { err(5) }
+        0x75 => if !m.card_file(w[0]) { err(5) } else {
+            let i = w[0].to_u64()
+            let from = match w[5] { 0 => 0, 1 => m.iop.k.services.cards.open[i].at, _ => m.iop.k.services.cards.open[i].entry.length }
+            let to = from + w[4]
+            if to.to_i32() < 0 { to = 0 }
+            m.iop.k.services.cards.open[i].at = to
+            to
+        }
+        0x73 | 0x173 => m.card_serve_read(w)
+        0x74 => m.card_serve_write(w, b)
+        0x76 => m.card_serve_listing(p, w, b)
+        0x77 => if m.iop.sio.cards[p].at == 0 { err(5) } else {
+            m.card_format(p)
+            0
+        }
+        0x80 => if m.iop.sio.cards[p].at == 0 { err(5) } else {
+            for i in 0u32..m.iop.sio.cards[p].pages / 16 { let _ = m.iop.sio.cards[p].talk([0x81, 0x21, (i * 16).to_u8(), (i >> 4).to_u8(), 0, 0, 0, 0, 0])
+                let _ = m.iop.sio.cards[p].talk([0x81, 0x82, 0, 0]) }
+            0
+        }
+        // Kind 2 is a card of this console. Free space counts in clusters of 1 KB.
+        0x78 | 0x178 => {
+            let state = m.card_state(p)
+            let to = m.room(w[7], if what == 0x78 { 64 } else { 192 }, true)
+            let there = m.iop.sio.cards[p].at != 0
+            let good = there && m.card_formatted(p)
+            if to != 0 {
+                poke32(to, if there { 2 } else { 0 })
+                poke32(to + 4, if good { m.card_free(p) } else { 0 })
+                if what == 0x178 { poke32(to + 144, if good { 1 } else { 0 }) }
+            }
+            state
+        }
+        0x79 => if !m.card_formatted(p) { err(2) } else { m.card_delete(p, m.card_names(p, m.iop_text(b + 20, 1023))) }
+        0x7b => {
+            let names = m.card_names(p, m.iop_text(b + 20, 1023))
+            let was = "/${m.iop.k.services.cards.here[p]}"
+            let to = m.room(w[4], 1024, true)
+            if to != 0 { for i in 0u64..1024u64 { poke8(to + i, if i < was.len() { was.byte(i) } else { 0 }) } }
+            let found = m.card_find(p, names)
+            if found is .Some(e) {
+                if (e.mode & M_FOLDER) != 0 {
+                    m.iop.k.services.cards.here[p] = std.text.join(names, "/")
+                    0
+                } else { err(4) }
+            } else { err(4) }
+        }
+        0x7c => m.card_serve_change(p, w, b)
+        0x112 => match m.card_find(p, m.card_names(p, m.iop_text(b + 20, 1023))) {
+            .Some(e) => e.length & 1
+            .None => err(4)
+        }
+        0x114 => 0
+        0x7d | 0x7e | 0x7f => {
+            m.miss("iop.cards.pages.${hex(what)}")
+            err(5)
+        }
+        // A call that this server doesn't have changes nothing: the answer is the one before.
+        _ => m.iop.k.services.cards.last
+    }
+    m.card_reply(x)
+}
+
+@overflow(wrap)
+fn Machine.card_serve_read(mut m: Machine, w: [u32; 8]) -> u32 needs { std.Unsafe } {
+    let rest = m.room(w[7], 64, true)
+    // The data goes to its place at once, so nothing is left to be put in order.
+    if rest != 0 { for i in 0u64..4u64 { poke32(rest + i * 4, 0) } }
+    if !m.card_file(w[0]) { return err(5) }
+    let host = m.room(w[6], w[3], true)
+    if host == 0 { return err(5) }
+    let i = w[0].to_u64()
+    let (n, time) = m.card_read(w[0], m.iop.k.services.cards.open[i].at, host, w[3])
+    m.iop.k.services.cards.cost = time
+    if n.to_i32() > 0 { m.iop.k.services.cards.open[i].at += n }
+    n
+}
+/// The first bytes come with the call itself, the others lie in the main processor's memory.
+@overflow(wrap)
+fn Machine.card_serve_write(mut m: Machine, w: [u32; 8], b: u32) -> u32 needs { std.Unsafe } {
+    if !m.card_file(w[0]) { return err(5) }
+    let i = w[0].to_u64()
+    if (m.iop.k.services.cards.open[i].mode & 2) == 0 || w[5] > 16 { return err(5) }
+    let host = m.room(w[6], w[3], true)
+    if host == 0 { return err(5) }
+    let all: u32 = 0
+    let time: u64 = 0
+    for (from, n) in [(m.mem.iop + ((b + 32) & 0x1fffff).to_u64(), w[5]), (host, w[3])] {
+        if n == 0 { continue }
+        let (got, took) = m.card_write(w[0], m.iop.k.services.cards.open[i].at, from, n)
+        time += took
+        if got.to_i32() < 0 {
+            m.iop.k.services.cards.cost = time
+            return got
+        }
+        m.iop.k.services.cards.open[i].at += got
+        all += got
+    }
+    m.iop.k.services.cards.cost = time
+    all
+}
+
+/// 64 bytes for each entry: two times, size, mode and at the end the name.
+@overflow(wrap)
+fn Machine.card_serve_listing(mut m: Machine, p: u64, w: [u32; 8], b: u32) -> u32 needs { std.Unsafe } {
+    if (w[2] & 0xffff) == 0 {
+        let x = m.card_listing(p, m.iop_text(b + 20, 1023))
+        if x != 0 { return x }
+        m.iop.k.services.cards.listing.reverse()
+    }
+    let n: u32 = 0
+    while n < w[3] && m.iop.k.services.cards.listing.len() > 0 {
+        let e = m.iop.k.services.cards.listing.pop() ?? CardEntry {}
+        let to = m.room(w[4] + n * 64, 64, true)
+        if to == 0 { break }
+        for i in 0u64..8u64 {
+            poke8(to + i, e.created[i])
+            poke8(to + 8 + i, e.modified[i])
+        }
+        poke32(to + 16, e.length)
+        poke32(to + 20, e.mode)
+        poke32(to + 24, e.attr)
+        poke32(to + 28, 0)
+        for i in 0u64..32u64 { poke8(to + 32 + i, if i < e.name.len() { e.name.byte(i) } else { 0 }) }
+        n += 1
+    }
+    n
+}
+
+/// New times, a new mode or a new name for a file.
+@overflow(wrap)
+fn Machine.card_serve_change(mut m: Machine, p: u64, w: [u32; 8], b: u32) -> u32 needs { std.Unsafe } {
+    let names = m.card_names(p, m.iop_text(b + 20, 1023))
+    let .Some(e) = m.card_find(p, names) else { return err(4) }
+    let from = m.room(w[4], 64, true)
+    if from == 0 || e.name.is_empty() { return err(5) }
+    for i in 0u64..8u64 {
+        if (w[2] & 1) != 0 { e.created[i] = peek8(from + i) }
+        if (w[2] & 2) != 0 { e.modified[i] = peek8(from + 8 + i) }
+    }
+    if (w[2] & 4) != 0 { e.mode = (e.mode & 0x8030) | (peek32(from + 20) & 0x7fcf) }
+    if (w[2] & 0x10) != 0 {
+        let name = m.mem.text((w[4] & 0x1ffffff) + 32, 31)
+        let .Some(folder) = m.card_find(p, names[..names.len() - 1]) else { return err(4) }
+        if m.card_in(p, folder, name) is .Some(_) { return err(4) }
+        e.name = move name
+    }
+    let _ = m.card_put_entry(p, e, 0)
+    0
+}
+
+/// The library's errors as those of the file layer: nothing there, not allowed, full, not empty.
+@overflow(wrap)
+fn file_error(x: u32) -> u32 { if x.to_i32() >= 0 { x } else { err(match err(x) { 2 => 47, 3 => 28, 4 => 2, 5 => 13, 6 => 90, 7 => 24, _ => 5 }) } }
+
+/// Operations of the file layer on mc0: and mc1:.
+@overflow(wrap)
+fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i: u64, ee: bool) needs { std.Unsafe } {
+    let p = (unit & 1).to_u64()
+    if m.iop.sio.cards[p].at == 0 { return m.iop_ret(err(6)) }
+    match op {
+        D_OPEN => {
+            let x = m.card_open(p, path, a[1] & 0xfff)
+            if x.to_i32() < 0 { m.iop_ret(file_error(x)) } else {
+                let size = m.iop.k.services.cards.open[x.to_u64()].entry.length
+                m.iop.k.files[i] = OpenFile { kind: .Card, used: true, first: x, size, mode: a[1], list: [] }
+                m.iop_ret(i.to_u32())
+            }
+        }
+        D_DOPEN => {
+            let x = m.card_listing(p, "$path/*")
+            if x != 0 { return m.iop_ret(file_error(x)) }
+            let list: Vec<Listed> = []
+            for e in m.iop.k.services.cards.listing { list.push(Listed { name: e.name.clone(), size: e.length, folder: (e.mode & M_FOLDER) != 0, date: e.modified }) }
+            m.iop.k.files[i] = OpenFile { kind: .Card, used: true, first: LAST, list: move list }
+            m.iop_ret(i.to_u32())
+        }
+        D_REMOVE | D_RMDIR => {
+            let x = if m.card_formatted(p) { m.card_delete(p, m.card_names(p, path)) } else { err(2) }
+            m.iop_ret(file_error(x))
+        }
+        D_MKDIR => {
+            let x = m.card_open(p, path, 0x40)
+            m.iop_ret(file_error(x))
+        }
+        D_FORMAT => {
+            m.card_format(p)
+            m.iop_ret(0)
+        }
+        D_GETSTAT => {
+            let found: Option<CardEntry> = if m.card_formatted(p) { m.card_find(p, m.card_names(p, path)) } else { .None }
+            let .Some(e) = found else { return m.iop_ret(err(2)) }
+            m.stat_write(a[1], ee, (e.mode & M_FOLDER) != 0, e.length, e.modified)
+            m.iop_ret(0)
+        }
+        _ => m.iop_ret(err(22))
+    }
+    let time = std.mem.replace(mut m.iop.k.services.cards.cost, 0)
+    m.iop_pause(time, Frame { after: .Answer })
+}

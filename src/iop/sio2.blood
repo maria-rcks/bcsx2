@@ -225,7 +225,8 @@ fn Machine.sio2_write(mut m: Machine, r: u32, x: u32) needs { std.Unsafe } {
         0x260 => m.iop.sio.into.push(x.to_u8())
         0x268 => {
             m.iop.sio.ctrl = x & 0xfffffffe
-            if (x & 0xc) != 0 {
+            // The driver leaves these two set when it starts, so on their own they mean a reset.
+            if (x & 0xc) != 0 && (x & 1) == 0 {
                 m.iop.sio.into.clear()
                 m.iop.sio.out.clear()
                 m.iop.sio.step = 0
