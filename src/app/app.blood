@@ -57,6 +57,9 @@ pub struct Show {
     pub pictures: u64 = 0
     /// Pictures that weren't ready when the next one was due.
     pub late: u64 = 0
+    /// The numbers of the first ones, counted from 1 in the window, and of the last.
+    late_ones: Vec<u64> = []
+    late_last: u64 = 0
     /// When this picture's work began, and how long the card had been waited for until then.
     begun: u64 = 0
     waited: u64 = 0
@@ -75,6 +78,17 @@ pub struct Show {
 /// had to help, since that is over soon.
 const TOO_SLOW: u32 = 6
 const TOO_SLOW_ANYWAY: u32 = 30
+
+/// So many late pictures are named one by one.
+const LATE_NAMED: u64 = 12
+/// How many pictures weren't ready in time, and which: all of a few, or the first ones and the last.
+pub fn Show.late_line(s: Show) -> str {
+    if s.late == 0 { return "0 not ready in time" }
+    let which = ""
+    for n in s.late_ones { which = "$which $n" }
+    if s.late > LATE_NAMED { which = "$which ... ${s.late_last}" }
+    "${s.late} not ready in time (number$which)"
+}
 
 /// How many pictures the display didn't take, which, and why. The numbers count what the window was
 /// given, from 1 on, and only the first 64 are known.
@@ -226,6 +240,8 @@ pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory
     if now > s.due {
         if s.pictures > 0 {
             s.late += 1
+            if s.late_ones.len() < LATE_NAMED { s.late_ones.push(s.pictures) }
+            s.late_last = s.pictures
             // Without waiting for the card, would this one have been in time?
             let waited = m.gs.waited - s.waited
             if waited > 0 && now - s.begun - waited <= PICTURE_NS { if general == s.general { s.slow += 1 } else { s.slow_general += 1 } }
