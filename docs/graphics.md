@@ -78,7 +78,7 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 
 ## On the graphics card
 
-`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way.
+`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a window the menu's "Draw with the Graphics Card" changes between both while a game runs, and is off at the start. The card is opened when somebody first asks for it, and has a team of its own beside the workers'.
 
 - The card reads and writes the graphics memory where it is. A pass loads the part of the picture that it touches into the card's tiles, draws, and stores it.
 - What a later rectangle covers completely isn't drawn, and then nothing has to be loaded either.

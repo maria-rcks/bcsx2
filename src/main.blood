@@ -206,17 +206,22 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     let rows: Vec<SpentRow> = []
     let show = Show { on: o.window }
     let hands = hands_here(o.hands)
+    // In a window the menu decides, at any time. So the card has a team of its own there, which sleeps until then.
+    let can = o.metal || (o.window && std.os.target() is .MacOs)
     if o.window {
-        // The window has a thread of its own, so there is one less. Every worker has to get a thread:
-        // the drawing waits for all of them. And three more fast cores are what an M2 has.
+        // The window has a thread of its own, so there is one less, and the card's worker needs one. Every
+        // worker has to get a thread: the drawing waits for all of them. And three more fast cores are what
+        // an M2 has.
         let free = std.tasks.Tasks.width().to_u32()
-        let most = if free < 3 { 0 } else if free > 5 { 3 } else { free - 2 }
+        let own: u32 = if can { 3 } else { 2 }
+        let most = if free <= own { 0 } else if free - own > 3 { 3 } else { free - own }
         if hands > most { hands = most }
     }
-    // With the card, its worker is the only one.
-    if o.metal { hands = 0 }
-    let team = if hands == 0 && !o.metal { 0 } else { team_open() }
-    let memory = if o.metal { card_memory() } else { 0 }
+    // Without a window, the card's worker is the only one.
+    if o.metal && !o.window { hands = 0 }
+    let team = if hands == 0 { 0 } else { team_open() }
+    let desk = if can { team_open() } else { 0 }
+    let memory = if desk != 0 { card_memory() } else { 0 }
     let vram = m.mem.vram
     scope {
         let a = fork { team_work(team, vram, 0, hands) }
@@ -225,8 +230,10 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let d = fork { team_work(team, vram, 3, hands) }
         let e = fork { team_work(team, vram, 4, hands) }
         let f = fork { team_work(team, vram, 5, hands) }
-        let g = fork { card_work(if memory == 0 { 0 } else { team }, vram, memory) }
-        if !o.metal { m.gs.hire(team, hands) } else if memory != 0 && card_there(team) { m.gs.hire_card(team, memory) } else {
+        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory) }
+        if o.metal && memory != 0 && card_there(desk) { m.gs.hire_card(desk, memory) } else { m.gs.hire(team, hands) }
+        if o.metal && o.window { Window.set_card(if m.gs.card { 1 } else { -1 }) }
+        if o.metal && !m.gs.card {
             std.sys.Stdio.eprintln("bcsx2: no graphics card can draw this, so the processor does. ${reason(memory)}")
         }
         if !o.times.is_empty() || !o.parts.is_empty() { m.spent_begin() }
@@ -234,6 +241,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         while !m.stopped && (fields < o.seconds * 60 || o.window && !o.background) && !out_of_time(begun, o.within) {
             if show.on {
                 if Window.closing() != 0 { break }
+                m.follow_menu(team, hands, desk, memory)
                 m.await_picture(mut show, o.background)
             }
             m.run(4920038)
@@ -253,6 +261,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         }
         m.gs.dismiss()
         team_close(team)
+        team_close(desk)
         a.join_ok()
         b.join_ok()
         c.join_ok()

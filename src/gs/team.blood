@@ -198,6 +198,7 @@ fn write_rows(vram: u64, at: u64, me: u32, hands: u32) needs { std.Unsafe } {
 }
 
 /// Lets a team of `hands` workers draw from now on.
+@overflow(wrap)
 pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe } {
     if team == 0 || hands == 0 || std.mem.size_of<Order>() > ORDER - 16 || std.mem.size_of<Known>() > 1024 { return }
     g.team = team
@@ -205,6 +206,13 @@ pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe } {
     g.sent = peek32(team + HANDED)
     g.slowest = g.sent
     g.shown = g.sent
+    // Notes about another team's ring mean nothing on this one.
+    g.states = 0
+    g.uploads = 0
+    g.upload_small = 0
+    g.drawn_at = [0; 512]
+    // What this team drew before it was dismissed is in both counts.
+    for k in 0u32..hands { g.count.pixels -= peek64(team + DONE + k.to_u64() * 128 + 8) }
     g.stale = true
 }
 
@@ -393,6 +401,7 @@ fn GsPort.send_upload(mut g: GsPort, from: u64, size: u64) -> bool needs { std.U
     true
 }
 /// Pixels drawn by everybody.
+@overflow(wrap)
 pub fn GsPort.pixels(g: GsPort) -> u64 needs { std.Unsafe } {
     let n = g.count.pixels
     if g.team != 0 { for k in 0u32..g.staff { n += peek64(g.team + DONE + k.to_u64() * 128 + 8) } }

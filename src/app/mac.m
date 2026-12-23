@@ -29,6 +29,7 @@ static id<MTLTexture> pages[3];
 static CAMetalLayer *layer;
 static dispatch_queue_t presenter;   // waits for the display, so that the console doesn't
 static _Atomic uint32_t presenting;
+static _Atomic bool by_card, no_card, muted;   // what the menu says, and whether a card can draw at all
 static _Atomic uint64_t missed;
 
 static NSString *const shader =
@@ -102,6 +103,13 @@ static void choose(NSString *path) {
   panel.allowedContentTypes = types;
   if ([panel runModal] == NSModalResponseOK) choose(panel.URL.path); else stop();
 }
+- (void)drawByCard:(id)sender { atomic_store(&by_card, !atomic_load(&by_card)); }
+- (void)mute:(id)sender { atomic_store(&muted, !atomic_load(&muted)); }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+  if (item.action == @selector(drawByCard:)) { item.state = atomic_load(&by_card) ? NSControlStateValueOn : NSControlStateValueOff; return !atomic_load(&no_card); }
+  if (item.action == @selector(mute:)) item.state = atomic_load(&muted) ? NSControlStateValueOn : NSControlStateValueOff;
+  return YES;
+}
 - (BOOL)application:(NSApplication *)a openFile:(NSString *)path { choose(path); return YES; }
 - (BOOL)windowShouldClose:(NSWindow *)w { stop(); return NO; }
 - (void)windowDidResignKey:(NSNotification *)n { atomic_store(&keys, 0); }
@@ -115,6 +123,8 @@ static OSStatus fill(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
   UInt32 take = have < n ? (UInt32)have : n;
   for (UInt32 i = 0; i < take; i++) memcpy(to + i * 2, ring + ((at + i) % RING) * 2, 4);
   if (take < n) { memset(to + take * 2, 0, (n - take) * 4); atomic_fetch_add(&silent, n - take); }
+  // The samples are used up all the same: they are what the pictures are timed by.
+  if (atomic_load(&muted)) memset(to, 0, n * 4);
   atomic_store(&played, at + take);
   return noErr;
 }
@@ -144,13 +154,16 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
 
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:quiet ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+    Host *host = [Host new];
     NSMenu *bar = [NSMenu new], *menu = [NSMenu new];
     NSMenuItem *item = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
     [menu addItemWithTitle:@"Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    [menu addItemWithTitle:@"Draw with the Graphics Card" action:@selector(drawByCard:) keyEquivalent:@"g"].target = host;
+    [menu addItemWithTitle:@"Mute" action:@selector(mute:) keyEquivalent:@"M"].target = host;
+    [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit bcsx2" action:@selector(terminate:) keyEquivalent:@"q"];
     item.submenu = menu;
     NSApp.mainMenu = bar;
-    Host *host = [Host new];
     NSApp.delegate = host;
 
     AudioComponentDescription want = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0 };
@@ -178,6 +191,10 @@ uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) {
   memcpy(to, disc, n);
   return n;
 }
+// Whether the graphics card should draw, as the menu says now.
+int32_t bcsx2_app_by_card(void) { return atomic_load(&by_card); }
+// Sets that: 1 or 0, or -1 when no card can draw. The menu doesn't offer it then.
+void bcsx2_app_set_card(int32_t on) { if (on < 0) atomic_store(&no_card, true); atomic_store(&by_card, on > 0); }
 // The console has ended by itself.
 void bcsx2_app_end(void) { dispatch_async(dispatch_get_main_queue(), ^{ stop(); }); }
 
