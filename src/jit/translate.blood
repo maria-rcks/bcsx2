@@ -23,6 +23,7 @@ pub const AT_TABLE: u32 = 1624
 const AT_SIDE: u32 = 1808
 const AT_COND0: u32 = 1848
 const AT_PLACES: u32 = 1856
+const AT_DIVIDER: u32 = 1872
 
 /// Which of the console's registers are in which of ours. A copy of it is a point to go back to.
 @derive(Copy) struct Held {

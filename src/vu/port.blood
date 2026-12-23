@@ -4,6 +4,9 @@ namespace bcsx2
 
 pub struct VuPort {
     pub unit: [Vu; 2] = [Vu.new(0), Vu.new(1)]
+    /// Not a unit: room of the same shape for the main processor's own divisions, because the routine
+    /// for quotients leaves its result in such a state, and VU0's own may still be waiting there.
+    pub divider: Vu = Vu.new(0)
     pub vif: [Vif; 2] = [Vif {}, Vif {}]
     /// Where the next VCALLMSR starts.
     pub start_at: u32 = 0

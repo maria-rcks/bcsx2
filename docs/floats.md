@@ -44,7 +44,7 @@ There is a shorter way to the same result. The digits come to the exact quotient
 
 This also shows why the three are hard: 1 / 0x4096cbe4 and 1 / 0x5f1677e2 have nearly the same divisor (0.589 and 0.588) and nearly the same rest in their last step, but the console gives one more for the first and cuts off the second. So the console's choice hangs on something further back than these rules look.
 
-The main processor's `f_div` and `f_sqrt` still round to the nearest, as its translated code does. All its recorded results agree with that, but one quotient that was measured on a console doesn't (0x3ecccccd / 0x40400000 = 0x3e088888), so they should change together.
+The main processor divides the same way (`f_quotient`), in the interpreter and in translated code. All 360 recorded lines of its division test agree with that, and so does a quotient measured on a console that rounding to the nearest missed (0x3ecccccd / 0x40400000 = 0x3e088888). Its `f_sqrt` still rounds to the nearest. All its recorded roots agree with that.
 
 ## The elementary functions
 

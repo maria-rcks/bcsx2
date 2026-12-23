@@ -134,6 +134,7 @@ fn Machine.resume(mut m: Machine, move saved: Cpu) {
     saved.tlb = m.cpu.tlb
     saved.table = m.cpu.table
     saved.vu0 = m.cpu.vu0
+    saved.divider = m.cpu.divider
     saved.cond0 = m.cpu.cond0
     m.cpu = move saved
 }

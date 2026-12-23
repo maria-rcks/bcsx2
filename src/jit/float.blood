@@ -168,8 +168,8 @@ fn Work.f_ordinary(mut w: Work, v: u32) -> u32 {
 /// d = d - x, 32 bits.
 fn Asm.word_less(mut a: Asm, d: u32, x: u32) {
     if a.arm {
-        // sub w, w, #x, for x a multiple of 4096
-        return a.i(0x51400000 | ((x >> 12) << 10) | (d << 5) | d)
+        a.imm(17, x.to_u64())
+        return a.rrr(0x4b000000, d, d, 17)
     }
     a.xi(false, 5, d, x)
 }
@@ -394,7 +394,8 @@ fn Work.float(mut w: Work, op: u32) {
         0x03 | 0x04 => {
             let nothing: u32 = 0
             let is_zero = false
-            // In double precision, then half of the last place added and cut off: to the nearest.
+            // A root is taken in double precision, then half of the last place is added and the rest cut
+            // off: to the nearest. A quotient is the console's own kind of rounding, in a routine.
             let m = w.f_read(ft)
             w.f_check_operand(m)
             w.a.f_to_bits(x, m)
@@ -424,15 +425,24 @@ fn Work.float(mut w: Work, op: u32) {
                 is_zero = true
                 let here = w.a.here()
                 w.a.aim(some, here)
-                w.a.f_widen(0, n)
-                w.a.f_widen(1, m)
-                w.a.f_op(.Div, true, 2, 0, 1)
+                w.a.get64(y, AT_DIVIDER)
+                w.a.f_to_bits(x, n)
+                w.a.word_at(true, x, y, VU_DIVIDE)
+                w.a.f_to_bits(x, m)
+                w.a.word_at(true, x, y, VU_DIVIDE + 4)
+                w.vu_divided.push(w.a.here())
+                let _ = w.a.subroutine()
+                w.a.get64(y, AT_DIVIDER)
+                w.a.word_at(false, x, y, VU_Q_NEW)
+                w.a.f_from_bits(2, x)
             }
-            w.a.bits_of_double(x, 2)
-            w.a.imm(y, 0x10000000)
-            w.a.alu(.Add, x, x, y)
-            w.a.double_of_bits(2, x)
-            w.a.f_narrow(2, 2)
+            if f == 4 {
+                w.a.bits_of_double(x, 2)
+                w.a.imm(y, 0x10000000)
+                w.a.alu(.Add, x, x, y)
+                w.a.double_of_bits(2, x)
+                w.a.f_narrow(2, 2)
+            }
             w.f_check_big(2)
             w.a.f_to_bits(x, 2)
             w.a.word_and(x, 0x7f800000)
