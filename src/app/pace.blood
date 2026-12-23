@@ -13,6 +13,9 @@ const TOO_SLOW: u32 = 6
 const TOO_SLOW_SURELY: u32 = 3
 const TOO_SLOW_GENERAL: u32 = 30
 const LONG_NS: u64 = 16500000
+/// Or after so many in ten seconds: a few in each stay below the limits above, but it stutters all the time.
+const TEN_SECONDS: u32 = 600
+const TOO_SLOW_LONG: u32 = 15
 /// In the first second the card may still be waking up, and then only pictures count that take twice the time.
 const FIRST_SECOND: u32 = 60
 const FAR_TOO_LONG_NS: u64 = 33000000
@@ -43,6 +46,9 @@ pub struct Pace {
     count: u32 = 0
     slow: u32 = 0
     slow_general: u32 = 0
+    /// The same for ten seconds, without those of the general shader.
+    count_long: u32 = 0
+    slow_long: u32 = 0
     /// The last times at this sharpness, and how many there were.
     times: [u64; 30] = [0; 30]
     known: u32 = 0
@@ -63,6 +69,8 @@ fn Pace.begin_again(mut p: Pace) {
     p.count = 0
     p.slow = 0
     p.slow_general = 0
+    p.count_long = 0
+    p.slow_long = 0
     p.known = 0
     p.quiet = 0
 }
@@ -86,10 +94,14 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         p.known += 1
     }
     p.count += 1
+    p.count_long += 1
     p.quiet += 1
     if x.behind {
         p.quiet = 0
-        if x.general { p.slow_general += 1 } else { p.slow += 1 }
+        if x.general { p.slow_general += 1 } else {
+            p.slow += 1
+            p.slow_long += 1
+        }
     }
     if p.tried > 0 {
         p.tried += 1
@@ -101,7 +113,7 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
     let best = p.shortest()
     let first = p.age < FIRST_SECOND
     let too_slow = if first { p.slow + p.slow_general >= TOO_SLOW_SURELY && best > FAR_TOO_LONG_NS } else {
-        p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || (p.slow >= TOO_SLOW_SURELY && best > LONG_NS)
+        p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || p.slow_long >= TOO_SLOW_LONG || (p.slow >= TOO_SLOW_SURELY && best > LONG_NS)
     }
     if p.fine > 1 && too_slow {
         p.fine -= 1
@@ -116,6 +128,10 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         p.count = 0
         p.slow = 0
         p.slow_general = 0
+    }
+    if p.count_long >= TEN_SECONDS {
+        p.count_long = 0
+        p.slow_long = 0
     }
     if p.fine >= p.chosen { return false }
     if p.rest > 0 {
