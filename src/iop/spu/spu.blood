@@ -154,9 +154,18 @@ fn Core.noise_step(mut c: Core) {
 }
 
 /// Plays up to now.
-@overflow(wrap)
 pub fn Machine.spu_catch_up(mut m: Machine) needs { std.Unsafe, Host } {
-    if m.iop.spu.at == 0 { m.iop.spu.at = m.iop.now }
+    let was = m.spend(SPENT_SOUND)
+    let _ = m.spu_catch_up_work()
+    let _ = m.spend(was)
+}
+@overflow(wrap)
+fn Machine.spu_catch_up_work(mut m: Machine) needs { std.Unsafe, Host } {
+    if m.iop.spu.at == 0 {
+        // Nobody has used the chip so far, so all of that was silence.
+        m.iop.spu.at = m.iop.now / SAMPLE * SAMPLE
+        if m.iop.spu.keep { for _i in 0..m.iop.now / SAMPLE { m.iop.spu.out.push_u32_le(0) } }
+    }
     while m.iop.spu.at + SAMPLE <= m.iop.now {
         m.iop.spu.at = m.iop.spu.at + SAMPLE
         m.iop.spu.tick()

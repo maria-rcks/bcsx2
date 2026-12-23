@@ -5,6 +5,8 @@ namespace bcsx2
 @derive(Copy, Eq) pub enum DeviceKind { Terminal, Rom, Disc, Card, Host, Module }
 pub struct Device { name: str, kind: DeviceKind, at: u32 = 0 }
 pub struct Listed { pub name: str, pub size: u32, pub folder: bool, pub date: [u8; 8] = [0; 8] }
+/// What programs read to tell consoles apart: version 2.00, sold in America, a customer's console, and a date.
+const ROM_VERSION: str = "0200AC20040101\n"
 pub struct OpenFile {
     kind: DeviceKind = DeviceKind.Terminal
     used: bool = false
@@ -227,6 +229,10 @@ fn Machine.io_by_name(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { st
             m.iop.k.files[i] = OpenFile { kind, used: true, list: [] }
             m.iop_ret(i.to_u32())
         }
+        _ if rest == "ROMVER" && op == D_OPEN => {
+            m.iop.k.files[i] = OpenFile { kind, used: true, size: ROM_VERSION.len().to_u32(), list: [] }
+            m.iop_ret(i.to_u32())
+        }
         _ => {
             if op == D_OPEN || op == D_DOPEN { m.miss("iop.rom.$rest") }
             m.iop_ret(err(2))
@@ -312,6 +318,16 @@ fn Machine.io_by_number(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { 
             m.disc_copy(host, first, at, n)
             let time = m.disc_cost(first + at / 2048, (at % 2048 + n + 2047) / 2048)
             m.iop_pause(time, Frame { after: .Answer })
+        }
+        .Rom => {
+            if op == D_WRITE { return m.iop_ret(err(30)) }
+            let n: u32 = 0
+            while n < a[2] && m.iop.k.files[i].at < m.iop.k.files[i].size {
+                poke8(host + n.to_u64(), ROM_VERSION.byte(m.iop.k.files[i].at.to_u64()))
+                m.iop.k.files[i].at += 1
+                n += 1
+            }
+            m.iop_ret(n)
         }
         .Host => {
             if op == D_WRITE { return m.iop_ret(err(30)) }

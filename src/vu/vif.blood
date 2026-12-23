@@ -160,8 +160,14 @@ fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
 fn vif_room(which: u32) -> u32 { if which == 0 { 32 } else { 64 } }
 
 /// `n` times 16 bytes for vector interface `which`. Says how many were taken.
-@overflow(wrap)
 pub fn Machine.vif_feed(mut m: Machine, which: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let was = m.spend(SPENT_VU)
+    let out = m.vif_feed_work(which, at, n)
+    let _ = m.spend(was)
+    out
+}
+@overflow(wrap)
+fn Machine.vif_feed_work(mut m: Machine, which: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
     let took: u32 = 0
     if m.vu.vif[w].waits { m.vif_run(which) }
@@ -333,7 +339,7 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
             }
             let code_at = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
             let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
-            if m.vu.checks { m.vu.seen[w] = [0; 1024] }
+            m.vu.native.changed[w] = true
             while m.vu.vif[w].num > 0 {
                 if m.vu.vif[w].count < 2 { return false }
                 let to = code_at + (m.vu.vif[w].to & pairs).to_u64() * 8

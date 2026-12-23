@@ -1,6 +1,6 @@
 /// The carry that the console's multiplier loses, in machine code: `lost_carry` in
 /// `src/ee/float.blood` says what it is. A shared routine works it out, and a block only calls it
-/// when the carry can change the result. Where it does, the interpreter does the product.
+/// when the carry can change the result.
 namespace bcsx2
 
 /// Room in `Cpu` for the registers that the routine borrows.
@@ -120,9 +120,9 @@ fn Asm.ones(mut a: Asm, x: u32, y: u32) {
     }
 }
 
-/// Leaves the block when the product of `n` and `m` loses a carry that shows.
+/// Takes the last place off the product `v` of `n` and `m` when the console loses a carry there.
 @overflow(wrap)
-fn Work.f_check_carry(mut w: Work, n: u32, m: u32) {
+fn Work.f_lose_carry(mut w: Work, v: u32, n: u32, m: u32) {
     let x = w.a.plan.t0
     let z = w.a.plan.t2
     // Sign, exponent and hidden bit only add from bit 23 on, so the raw numbers will do.
@@ -140,13 +140,31 @@ fn Work.f_check_carry(mut w: Work, n: u32, m: u32) {
     let round = w.a.jump_if(.Eq)
     w.a.mantissa(z, m)
     w.a.mantissa(x, n)
+    w.a.multiply(false, x, x, z)
+    w.a.put64(x, AT_SPARE + 160)
+    w.a.mantissa(x, n)
     w.losts.push(w.a.here())
     let _ = w.a.subroutine()
     w.a.compare_imm(x, 0)
-    w.f_unless(.Ne)
+    let none = w.a.jump_if(.Eq)
+    // From 2^47 on the product is cut one place higher, and bit 23 may take the loss.
+    w.a.get64(x, AT_SPARE + 160)
+    w.a.shift(.Right, true, z, x, 47)
+    w.a.compare_imm(z, 0)
+    let low = w.a.jump_if(.Eq)
+    w.a.word_and(x, 0x800000)
+    w.a.compare_word(x, 0)
+    let taken = w.a.jump_if(.Ne)
+    let there = w.a.here()
+    w.a.aim(low, there)
+    w.a.f_to_bits(x, v)
+    w.a.alu_imm(.Add, x, x, 0xffffffff)
+    w.a.f_from_bits(v, x)
     let here = w.a.here()
     w.a.aim(most, here)
     w.a.aim(round, here)
+    w.a.aim(none, here)
+    w.a.aim(taken, here)
 }
 fn Asm.mantissa(mut a: Asm, d: u32, v: u32) {
     a.f_to_bits(d, v)

@@ -129,7 +129,7 @@ fn Vu.load_i(mut v: Vu, mem: Mem, r: u32, dest: u32, a: u32) needs { std.Unsafe 
         return
     }
     for f in 0u32..4u32 { if (dest & one(f)) != 0 { v.set_vi(r, peek32(at + (f * 4).to_u64())) } }
-    v.ready_i[(r & 15).to_u64()] = v.time + LATENCY
+    if (r & 15) != 0 { v.ready_i[(r & 15).to_u64()] = v.time + LATENCY }
 }
 @overflow(wrap)
 fn Vu.store_i(mut v: Vu, mem: Mem, r: u32, dest: u32, a: u32) needs { std.Unsafe } {

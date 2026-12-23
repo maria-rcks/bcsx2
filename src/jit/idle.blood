@@ -21,16 +21,25 @@ fn harmless(op: u32) -> Option<(u32, u32)> {
     }
 }
 
-/// Whether the branch `op` at `pc` closes a loop that only waits: nothing is stored, no other
-/// branch is in it, and no register carries a value from one round into the next.
+/// The registers that a branch looks at, as bits. `.None` for one that does more than decide.
+@overflow(wrap)
+fn decides(op: u32) -> Option<u32> {
+    match op >> 26 {
+        0x04 | 0x05 => .Some((1u32 << ((op >> 21) & 31)) | (1u32 << ((op >> 16) & 31)))
+        0x06 | 0x07 => .Some(1u32 << ((op >> 21) & 31))
+        0x01 => if ((op >> 16) & 31) < 2 { .Some(1u32 << ((op >> 21) & 31)) } else { .None }
+        // BC0: its condition only changes in events and with the DMA controller's registers.
+        0x10 => if ((op >> 21) & 31) == 8 && ((op >> 16) & 31) < 2 { .Some(0) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether the branch `op` at `pc` closes a loop that only waits: nothing is stored, other branches
+/// only lead out of it, and no register carries a value from one round into the next. Whether it is
+/// waiting at the moment, `waits_for_event` finds out.
 @overflow(wrap)
 pub fn Machine.only_waits(m: Machine, op: u32, pc: u32) -> bool needs { std.Unsafe } {
-    let reads: u32 = match op >> 26 {
-        0x04 | 0x05 => (1u32 << ((op >> 21) & 31)) | (1u32 << ((op >> 16) & 31))
-        0x06 | 0x07 => 1u32 << ((op >> 21) & 31)
-        0x01 => if ((op >> 16) & 31) < 2 { 1u32 << ((op >> 21) & 31) } else { return false }
-        _ => return false
-    }
+    let .Some(reads) = decides(op) else { return false }
     let top = pc + 4 + (sx16(op.to_u16()) << 2)
     if top > pc || pc - top > 64 { return false }
     let written: u32 = 0
@@ -38,12 +47,36 @@ pub fn Machine.only_waits(m: Machine, op: u32, pc: u32) -> bool needs { std.Unsa
     let carried: u32 = 0
     let at = top
     while at <= pc + 4 {
-        if at == pc { carried |= reads & ~written } else {
-            let .Some((uses, sets)) = harmless(m.mem.word(at)) else { return false }
+        let here = m.mem.word(at)
+        if at == pc { carried |= reads & ~written } else if at < pc && decides(here) is .Some(more) {
+            let out = at + 4 + (sx16(here.to_u16()) << 2)
+            if out >= top && out <= pc + 4 { return false }
+            carried |= more & ~written
+        } else {
+            let .Some((uses, sets)) = harmless(here) else { return false }
             carried |= uses & ~written
             written |= 1u32 << sets
         }
         at += 4
     }
     (carried & written & 0xfffffffe) == 0
+}
+
+/// Whether the program, at the top of a loop that `only_waits` found, really does nothing until the
+/// next event. The proof is one round in the interpreter: back at the top, every register is as
+/// before. Then every later round is the same too, because the loop stores nothing. False when it
+/// leaves the loop, when a clock was read, or when time ran out. The round has been run then, and
+/// the program just goes on.
+@overflow(wrap)
+fn Machine.waits_for_event(mut m: Machine) -> bool needs { std.Unsafe, Host } {
+    let top = m.cpu.pc
+    let before = m.cpu.gpr
+    m.unsteady = false
+    for _i in 0..24 {
+        if m.cpu.cycles >= m.limit { return false }
+        m.interpret_one()
+        if m.cpu.pc < top || m.cpu.pc > top + 72 { return false }
+        if m.cpu.pc == top && m.cpu.next == top + 4 { return !m.unsteady && m.cpu.gpr == before && m.cpu.cycles < m.limit }
+    }
+    false
 }

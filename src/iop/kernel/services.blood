@@ -41,6 +41,7 @@ const S_CD_READY: u32 = 12
 const S_PAD: u32 = 13
 const S_PAD_2: u32 = 14
 const S_CARD: u32 = 15
+const S_LINE: u32 = 16
 
 fn Machine.services_start(mut m: Machine) needs { std.Unsafe, Host } {
     m.classes_write()
@@ -107,6 +108,7 @@ fn Machine.service(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         S_PAD => m.serve_pads(buffer)
         S_PAD_2 => m.iop_ret(buffer)
         S_CARD => m.serve_cards(number, buffer)
+        S_LINE => m.iop_ret(1)
         _ => m.iop_unknown(28, n)
     }
 }

@@ -326,8 +326,7 @@ fn Machine.cop0(mut m: Machine, op: u32, pc: u32) {
             if rd == 12 { m.look() }
         }
         0x08 => {
-            // CPCOND0: every DMA channel that PCR asks about has finished.
-            let yes = ((~m.dmac.pcr | m.dmac.stat) & 0x3ff) == 0x3ff
+            let yes = m.cpu.cond0 != 0
             m.cpu.branch(op, pc, yes == ((rt & 1) != 0), (rt & 2) != 0)
         }
         _ => match op & 63 {
