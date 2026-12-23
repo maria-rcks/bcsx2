@@ -59,6 +59,8 @@ Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 | `BCSX2 --compare --single FILE.elf` | names the block that is wrong |
 | `bench/game.sh BCSX2` | plays a free game from its disc into its first level, and shows how long each part took per picture. `--times-to FILE` writes the same numbers for any program |
 | `tools/build-arm64.sh OUT` | the arm64 build for qemu, for the same two tests |
+| `tests/vu/run.sh` | random programs for the vector units, in machine code and in the interpreter. About 20 s on 8 cores, for every change to them, `emit.blood` or the shared assembler. `long` is by hand |
+| `tools/build-mac-vu.sh DIR vu1.elf...` | the same for a Mac, with VU1's speed under full load |
 | `tools/build-mac.sh DIR FILE.elf...` | a folder for a Mac with a script that links it and runs both |
 
 What passes today has to go on passing. Write down in ORIGINS.md whatever you read. The source of GPL emulators stays closed.

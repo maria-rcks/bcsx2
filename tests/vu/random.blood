@@ -1,0 +1,286 @@
+/// Random programs, instructions and divisions for the vector units, in machine code and in the
+/// interpreter. `tests/vu/run.sh` builds this together with bcsx2 and adds a line to the copy
+/// of its `main` that calls `by_chance`. The same seed always gives the same programs, so the generator has its own list of
+/// instructions and doesn't ask the translator what it can do.
+namespace bcsx2
+
+/// Random numbers that only depend on the seed.
+struct Dice { z: u64 }
+
+@overflow(wrap)
+fn Dice.of(seed: u64) -> Dice { Dice { z: (seed * 0x9e3779b97f4a7c15) | 1 } }
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> u64 {
+    d.z ^= d.z << 13
+    d.z ^= d.z >> 7
+    d.z ^= d.z << 17
+    d.z
+}
+/// A number below `n`.
+fn Dice.below(mut d: Dice, n: u64) -> u32 { ((d.next() >> 11) % n).to_u32() }
+
+/// Mostly ordinary numbers, but also zeros, ones, round ones, tiny ones and those near the limits.
+fn Dice.float(mut d: Dice, wild: bool) -> u32 {
+    let bits = (d.next() >> 8).to_u32()
+    match d.below(16) {
+        0 => 0
+        1 => 0x3f800000 | (bits & 0x80000000)
+        2 => bits
+        3 => (bits & 0x807fffff) | 0x00800000
+        4 => (bits & 0x807fffff) | 0x5f000000
+        5 => (bits & 0x80ff0000) | 0x3f000000
+        6 => if wild { 0x7f800000 | bits } else { (bits & 0x807fff80) | 0x3f800000 }
+        7 => if wild { bits & 0x807fffff } else { (bits & 0x807fffff) | 0x4e800000 }
+        8 => (bits & 0x807fffff) | if wild { 0x1f800000 } else { 0x3f800000 }
+        _ => (bits & 0x81ffffff) | 0x3f000000
+    }
+}
+/// A register, mostly one of a few, so that instructions depend on each other.
+fn Dice.register(mut d: Dice) -> u32 { if d.below(16) == 0 { d.below(32) } else { d.below(8) } }
+
+/// The low 11 bits of all upper instructions that exist, without those with fields of their own there.
+fn Dice.upper(mut d: Dice) -> u32 {
+    let fields = (d.below(16) << 21) | (d.register() << 16) | (d.register() << 11)
+    let kind = d.below(16)
+    if kind < 9 { return fields | (d.register() << 6) | d.below(0x30) }
+    if kind == 9 { return 0x2ff }
+    if kind < 12 { return (fields & 0xfe1fffff) | (14u32 << 21) | 0x1ff }
+    // The ones with two parts to their number: accumulator, conversions, size, outer product.
+    let id = d.below(0x30)
+    if (id >= 0x14 && id < 0x18) || id < 0x14 || (id >= 0x18 && id < 0x1f) || (id >= 0x20 && id < 0x2b) || (id >= 0x2c && id < 0x2f) { return fields | ((id & 0x7c) << 4) | 0x3c | (id & 3) }
+    0x2ff
+}
+
+/// The numbers of the lower instructions: those with an address or immediate, and the others.
+const LOWER_PLAIN: [u32; 22] = [0, 1, 4, 5, 8, 9, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x1a, 0x1b, 0x1c, 0, 1, 4, 8]
+const LOWER_JUMPS: [u32; 10] = [0x20, 0x21, 0x24, 0x25, 0x28, 0x29, 0x2c, 0x2d, 0x2e, 0x2f]
+const LOWER_WHOLE: [u32; 5] = [0x30, 0x31, 0x32, 0x34, 0x35]
+const LOWER_TWO: [u32; 20] = [0x30, 0x31, 0x34, 0x35, 0x36, 0x37, 0x38, 0x38, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43]
+const LOWER_VU1: [u32; 12] = [0x64, 0x64, 0x68, 0x69, 0x6c, 0x7b, 0x70, 0x72, 0x76, 0x78, 0x7a, 0x7c]
+
+@overflow(wrap)
+fn Dice.lower(mut d: Dice, which: u32, at: u32, size: u32) -> u32 {
+    let fields = (d.below(16) << 21) | (d.register() << 16) | (d.register() << 11)
+    let kind = d.below(32)
+    if kind < 12 { return (LOWER_PLAIN[d.below(22).to_u64()] << 25) | fields | d.below(0x800) }
+    if kind == 12 && d.below(3) == 0 {
+        // Branches stay inside the program.
+        return (LOWER_JUMPS[d.below(10).to_u64()] << 25) | fields | ((d.below(size.to_u64()) - at - 1) & 0x7ff)
+    }
+    if kind < 20 { return 0x80000000 | fields | (d.register() << 6) | LOWER_WHOLE[d.below(5).to_u64()] }
+    let id = if kind == 20 && which == 1 { LOWER_VU1[d.below(12).to_u64()] } else { LOWER_TWO[d.below(20).to_u64()] }
+    0x80000000 | fields | ((id & 0x7c) << 4) | 0x3c | (id & 3)
+}
+
+fn say(x: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(x) }
+
+/// Runs `count` random programs from `seed`. Each block runs in machine code and in the interpreter.
+@overflow(wrap)
+fn Machine.random_programs(mut m: Machine, seed: u64, count: u64, seconds: u64) -> bool needs { std.Unsafe, Host, CacheLinux, CacheMac, std.sys.Stdio } {
+    let d = Dice.of(seed)
+    m.vu.native.twice = true
+    let vu = m.mem.vu
+    let done: u64 = 0
+    let begun = std.perf.now_ns()
+    while done < count && m.vu.native.wrong.is_empty() && std.perf.now_ns() - begun < seconds * 1000000000 {
+        let which = d.below(2)
+        let w = which.to_u64()
+        let size: u32 = 48
+        let code = vu + w * 0x8000
+        let data = code + 0x4000
+        for i in 0u32..size {
+            let up = d.upper()
+            let lo = d.lower(which, i, size)
+            if d.below(32) == 0 {
+                up |= 0x80000000
+                lo = d.float(false)
+            }
+            // The end, and an instruction behind it.
+            if i + 2 == size { up = 0x400002ff }
+            if i + 2 >= size { lo = 0x8000033c }
+            poke32(code + i.to_u64() * 8, lo)
+            poke32(code + i.to_u64() * 8 + 4, up)
+        }
+        m.vu.native.changed[w] = true
+        for _round in 0..6 {
+            for i in 4u64..128u64 { m.vu.unit[w].vf[i] = d.float(false) }
+            for i in 1u64..16u64 { m.vu.unit[w].vi[i] = d.below(0x10000) & if which == 0 { 0xfbff } else { 0xffff } }
+            for i in 0u64..4u64 { m.vu.unit[w].acc[i] = d.float(false) }
+            m.vu.unit[w].q = d.float(false)
+            m.vu.unit[w].i = d.float(false)
+            m.vu.unit[w].r = d.below(0x800000)
+            for i in 0u64..1024u64 { poke32(data + i * 4, d.float(false)) }
+            m.vu_start(which, 0)
+            // At first the blocks are only noted. Then they are translated and run.
+            for _turn in 0..8 {
+                m.cpu.cycles += 200
+                m.vu_catch_up(which)
+                m.vu_translate_all()
+                if !m.vu.unit[w].running { break }
+            }
+            // Some never end.
+            m.vu.unit[w].running = false
+            m.vu.unit[w].flush()
+            m.vu.unit[w].ending = false
+            m.vu.unit[w].kick_in = 0
+            m.vu.kick_left = 0
+            m.vu.kick_held = false
+        }
+        done += 1
+    }
+    say("programs, seed $seed: $done, ${m.vu.native.compared} blocks run twice")
+    if m.vu.native.wrong.is_empty() { return true }
+    say("WRONG in program $done of seed $seed: ${m.vu.native.wrong}")
+    let w: u64 = if m.vu.native.wrong.starts_with("vu0") { 0 } else { 1 }
+    for i in 0u64..48u64 { say("  ${hex(i.to_u32())} upper ${hex(peek32(vu + w * 0x8000 + i * 8 + 4))} lower ${hex(peek32(vu + w * 0x8000 + i * 8))}") }
+    false
+}
+
+/// Writes one COP2 instruction as a piece of machine code that returns 7, or 9 for "leave it to the
+/// interpreter".
+@overflow(wrap)
+fn Machine.lone_instruction(mut m: Machine, op: u32, state: u64, at: u64) needs { Host, CacheLinux, CacheMac } {
+    let a = Asm.new(m.jit.arm)
+    let s = a.pool(1)
+    a.imm(s, state)
+    let made = VuMade { outs: [], calls: [], divides: [] }
+    if (op & 63) >= 0x3c && special(op) == 0x38 { a.vu_divide(op, s, mut made) } else { a.vu_macro(op, s, mut made) }
+    a.imm(a.plan.t0, 7)
+    let done = a.jump()
+    let out = a.here()
+    for from in made.outs { a.aim(from, out) }
+    a.imm(a.plan.t0, 9)
+    let end = a.here()
+    a.aim(done, end)
+    let t = a.pool(0)
+    a.imm(t, m.jit.end)
+    a.jump_to_register(t)
+    let code = std.mem.take(mut a.out)
+    for (list, to) in [(made.calls.clone(), m.jit.vu_lost), (made.divides.clone(), m.jit.vu_divided)] {
+        for c in list {
+            let here = at + c.to_u64()
+            if m.jit.arm { code.put_u32_le(c.to_u64(), aimed(0x94000000, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(c.to_u64() + 1, (to - here - 5).to_u32()) }
+        }
+    }
+    m.write_code(at, code)
+}
+
+/// `count` random COP2 instructions, each on 300 random states, and then ten times as many divisions
+/// as states.
+@overflow(wrap)
+fn Machine.random_instructions(mut m: Machine, seed: u64, count: u64, seconds: u64) -> bool needs { std.Unsafe, Host, CacheLinux, CacheMac, std.sys.Stdio } {
+    let d = Dice.of(seed)
+    let state = m.vu_address(0)
+    let at = m.jit.base + 0x100000
+    let begun = std.perf.now_ns()
+    let ran: u64 = 0
+    let left: u64 = 0
+    let done: u64 = 0
+    while done < count && std.perf.now_ns() - begun < seconds * 700000000 {
+        let op = 0x4a000000 | (d.upper() & 0x1ffffff)
+        done += 1
+        if !vu_can(op) { continue }
+        m.lone_instruction(op, state, at)
+        for _k in 0..300 {
+            for i in 4u64..128u64 { m.vu.unit[0].vf[i] = d.float(true) }
+            for i in 0u64..4u64 { m.vu.unit[0].acc[i] = d.float(true) }
+            m.vu.unit[0].q = d.float(true)
+            m.vu.unit[0].i = d.float(true)
+            m.vu.unit[0].status = d.below(0x1000)
+            m.vu.unit[0].mac = d.below(0x10000)
+            m.vu.unit[0].clip = d.below(0x1000000)
+            let old = m.vu.unit[0]
+            let answer = Host.visit(m.jit.base, state, m.mem.base, 1000, at)
+            let new = m.vu.unit[0]
+            ran += 1
+            m.vu.unit[0] = old
+            // On the way out nothing may be written yet.
+            if answer == 9 { left += 1 } else { let _ = m.cop2(op, 0) }
+            let want = m.vu.unit[0]
+            if new.vf != want.vf || new.acc != want.acc || new.status != want.status || new.mac != want.mac || new.clip != want.clip {
+                let s = ((op >> 11) & 31).to_u64() * 4
+                let t = ((op >> 16) & 31).to_u64() * 4
+                say("WRONG in instruction $done of seed $seed: ${hex(op)} came back with $answer, flags ${hex(new.mac)} and should be ${hex(want.mac)}, status ${hex(new.status)} and ${hex(want.status)}, clip ${hex(new.clip)} and ${hex(want.clip)}")
+                for f in 0u64..4u64 { say("  ${hex(old.vf[s + f])} with ${hex(old.vf[t + f])}, accumulator ${hex(old.acc[f])}") }
+                for i in 0u64..128u64 { if new.vf[i] != want.vf[i] { say("  VF${i / 4} field ${i & 3} is ${hex(new.vf[i])} and should be ${hex(want.vf[i])}") } }
+                return false
+            }
+        }
+    }
+    // VF01x / VF02y
+    m.lone_instruction(0x4a000000 | (4u32 << 21) | (2u32 << 16) | (1u32 << 11) | 0x3bc, state, at)
+    let divided: u64 = 0
+    while divided < ran * 10 && std.perf.now_ns() - begun < seconds * 1000000000 {
+        for _k in 0..1000 {
+            let x = d.float(true)
+            let y = d.float(true)
+            m.vu.unit[0].vf[4] = x
+            m.vu.unit[0].vf[9] = y
+            let _ = Host.visit(m.jit.base, state, m.mem.base, 1000, at)
+            let want = f_quotient(x, y)
+            let flags = (if (want.flags & INVALID) != 0 { 0x10u32 } else { 0 }) | (if (want.flags & BY_ZERO) != 0 { 0x20u32 } else { 0 })
+            if m.vu.unit[0].q_new != want.bits || m.vu.unit[0].q_flags != flags {
+                say("WRONG: ${hex(x)} / ${hex(y)} is ${hex(m.vu.unit[0].q_new)} and should be ${hex(want.bits)}")
+                return false
+            }
+        }
+        divided += 1000
+    }
+    say("instructions, seed $seed: $ran runs, $left of them left to the interpreter, $divided divisions")
+    true
+}
+
+/// Takes VU1's program and data as `file` leaves them after a second, and runs the program over and
+/// over without sending its packets. Prints millions of cycles per second.
+@overflow(wrap)
+fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs { std.Unsafe, Host, Code, CacheLinux, CacheMac, std.sys.Stdio } {
+    m.iop_boot()
+    let .Some(entry) = m.load_elf(file) else { return false }
+    m.start(entry)
+    m.run(294912000)
+    while m.vu.unit[1].running { m.run(1000) }
+    let top = m.vu.unit[1].top
+    let code = m.mem.vu + 0x8000
+    let data = m.mem.vu + 0xc000
+    let keep = m.mem.vram + 0x40c000
+    for i in 0u64..2048u64 { if (peek32(code + i * 8) & 0x800007ff) == 0x800006fc { poke32(code + i * 8, 0x8000033c) } }
+    let _ = Host.copy(keep, data, 0x4000)
+    for native in [true, false] {
+        m.vu.native.on = native
+        m.vu.native.changed[1] = true
+        let best: u64 = 0
+        for _round in 0..rounds {
+            let from = m.vu.unit[1].time
+            let begun = std.perf.now_ns()
+            while std.perf.now_ns() - begun < 400000000 {
+                let _ = Host.copy(data, keep, 0x4000)
+                m.cpu.cycles = m.vu.unit[1].time
+                m.vu.unit[1].top = top
+                m.vu_start(1, 0)
+                while m.vu.unit[1].running {
+                    m.cpu.cycles += 100000
+                    m.vu_catch_up(1)
+                    m.vu_translate_all()
+                }
+            }
+            let speed = (m.vu.unit[1].time - from) * 1000 / (std.perf.now_ns() - begun)
+            if speed > best { best = speed }
+        }
+        say("VU1 under full load in ${if native { "machine code" } else { "the interpreter" }}: $best million cycles per second, ${best * 100000 / 294912}% of the console")
+    }
+    true
+}
+
+/// What the added line in `main` calls: a seed and how many, or a file and how many rounds, and then
+/// the seconds that it may take.
+fn by_chance(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac } {
+    let first = std.num.parse_u64(args[1]) ?? 1
+    let count = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 5 }
+    let seconds = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 60 } else { 100000 }
+    let .Some(mem) = Mem.open() else { return 1 }
+    let m = Machine.new(mem)
+    m.pad_input(0, 0xffff, [0x80; 4])
+    if !m.jit_open(true) { return 1 }
+    let good = if args[0] == "programs" { m.random_programs(first, count, seconds) } else if args[0] == "instructions" { m.random_instructions(first, count, seconds) } else { m.full_load(std.sys.Fs.read(args[1]) ?? [], count) }
+    if good { 0 } else { 1 }
+}

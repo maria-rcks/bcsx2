@@ -17,7 +17,7 @@ Still interpreted: SQRT, RSQRT, the elementary functions, random numbers, and th
 ## How it is checked
 
 - `--compare` runs every block of the units a second time in the interpreter, from the state before it, and compares registers, flags, pipelines, time and data memory.
-- Few programs at hand use the units, so random ones were made: 125,000 programs with 1.8 million blocks on x86-64 and arm64, 119 million divisions and 45 million single instructions, without a difference at the end. On the way they found what no sample had: mixed-up clip bits, a quotient that arrives exactly behind a block, and in the interpreter a wait for VI00.
+- Few programs at hand use the units, so `tests/vu/run.sh` makes random ones: 120,000 programs with 29 million blocks, 6 million single instructions and 60 million divisions in 20 s. They found four mistakes that no sample had shown: the largest number less a lost carry, mixed-up clip bits, a quotient that arrives exactly behind a block, and in the interpreter a wait for VI00. `tests/vu/seeds` has the seeds that find them again.
 
 **Not proven by any program from a console:** that a branch sees the old value of a whole-number register calculated right before it. Both the interpreter and the translator do it that way, after Play!.
 
