@@ -1,0 +1,38 @@
+// The same calls as mac.m on a system without a window yet: pictures and sound go nowhere, at the
+// right speed. For testing everything around them.
+#define _GNU_SOURCE
+#include <stdatomic.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static _Atomic int closing;
+static _Atomic uint64_t shown;
+static uint64_t written, played, silent, since;
+static char disc[4096];
+
+static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+
+void bcsx2_app_run(const char *path, int32_t without_focus) {
+  (void)without_focus;
+  strncpy(disc, path, sizeof disc - 1);
+  while (!atomic_load(&closing)) usleep(1000);
+}
+int32_t bcsx2_app_closing(void) { return atomic_load(&closing); }
+uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) { uint64_t n = strlen(disc); if (n > most) n = most; memcpy(to, disc, n); return n; }
+void bcsx2_app_end(void) { atomic_store(&closing, 1); }
+void bcsx2_app_show(const uint8_t *rgba, uint32_t w, uint32_t h) { (void)rgba; if (w && h) atomic_fetch_add(&shown, 1); }
+uint64_t bcsx2_app_sound(const uint8_t *samples, uint64_t frames) {
+  (void)samples;
+  written += frames;
+  if (!since) { if (written < 2400) return written; since = now(); }
+  uint64_t due = (now() - since) * 48 / 1000000;
+  if (due > played + silent) { uint64_t want = due - played - silent, have = written - played; if (want > have) { silent += want - have; want = have; } played += want; }
+  return written - played;
+}
+uint64_t bcsx2_app_silent(void) { return silent; }
+uint64_t bcsx2_app_missed(void) { return 0; }
+uint64_t bcsx2_app_buttons(void) { return (uint64_t)0x80808080 << 32; }
+int32_t bcsx2_app_punctual(uint64_t period_ns) { (void)period_ns; return 0; }
+void bcsx2_app_sleep(uint64_t ns) { struct timespec t = { (time_t)(ns / 1000000000u), (long)(ns % 1000000000u) }; nanosleep(&t, 0); }

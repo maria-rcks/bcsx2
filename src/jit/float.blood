@@ -139,7 +139,7 @@ fn Work.f_unless(mut w: Work, c: Cond) {
 @overflow(wrap)
 fn Work.f_side(mut w: Work, from: u32) {
     // Its operands may be loaded by now, but nothing of its result is written.
-    w.sides.push(Side { from, held: w.h, pc: w.pc, next: w.pc + 4, done: w.done, reason: INTERPRET, check: w.check, faults: false })
+    w.sides.push(Side { from, held: w.h, pc: w.pc, next: w.pc + 4, done: w.done, q_due: w.q_due, reason: INTERPRET, check: w.check, faults: false })
 }
 
 /// The flags for overflow and underflow go out with each result that has neither. Once is enough
