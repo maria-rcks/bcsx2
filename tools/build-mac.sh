@@ -28,11 +28,13 @@ mkdir "$out/games"
 for ((i = 0; i < ${#games[@]}; i += 2)); do cp "${games[i + 1]}" "$out/games/${games[i]}.iso"; done
 [ ${#games[@]} = 0 ] || ln -s "games/${games[0]}.iso" "$out/game.iso"
 
+cp logo/bcsx2.icns "$out/"
 cat > "$out/Info.plist" <<'END'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>bcsx2</string>
+<key>CFBundleIconFile</key><string>bcsx2</string>
 <key>CFBundleIdentifier</key><string>@ID@</string>
 <key>CFBundleName</key><string>@NAME@</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -58,7 +60,7 @@ clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,
   -framework Foundation -framework AppKit -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers
 app() {
   rm -rf "$1.app"; mkdir -p "$1.app/Contents/MacOS" "$1.app/Contents/Resources"
-  cp bcsx2 "$1.app/Contents/MacOS/"
+  cp bcsx2 "$1.app/Contents/MacOS/"; cp bcsx2.icns "$1.app/Contents/Resources/"
   sed "s/@NAME@/$1/; s/@ID@/$2/" Info.plist > "$1.app/Contents/Info.plist"
 }
 app bcsx2 dev.bcsx2.app

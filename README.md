@@ -1,4 +1,7 @@
-# bcsx2
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
+  <img src="logo/wordmark-light.svg" alt="bcsx2" height="56">
+</picture>
 
 A PlayStation 2 emulator written in [Blood](https://blood-lang.org), for Macs with Apple silicon and for Linux.
 
