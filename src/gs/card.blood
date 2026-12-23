@@ -254,6 +254,7 @@ pub fn card_work(team: u64, vram: u64, memory: u64, folder: str) needs { std.Uns
     }
     let known = builds_begin(memory, folder)
     let builder = card.builder()
+    card.warm_up(memory)
     show(team + CARD, 1)
     scope {
         let b = fork { build_work(memory, builder, folder, known) }
@@ -261,6 +262,55 @@ pub fn card_work(team: u64, vram: u64, memory: u64, folder: str) needs { std.Uns
         builds_end(memory)
         b.join_ok()
     }
+}
+/// How often the card draws something that nobody sees before the first picture, and for how long at most.
+const WARM_ROUNDS: u32 = 8
+const WARM_NS: u64 = 150000000
+/// The first picture of real size takes an M2 50 to 60 ms, whatever is in it, and the next ones find the card at a low clock.
+/// So it draws a few before it says that it is there: two pictures with depths, textured and blended, and what
+/// makes them ready for the window. All of it goes into memory of its own, as the processor may be drawing in the
+/// console's right now.
+@overflow(wrap)
+fn Gpu.warm_up(mut card: Gpu, memory: u64) needs { std.Unsafe, Host, Metal } {
+    if !card.practice(true) { return }
+    let begun = std.perf.now_ns()
+    let l = layout(0)
+    let d = Draw {
+        mode: TEXTURED | STRAIGHT | BLENDED, fb: l, bw: 10, zb: layout(0x30), z_base: 280 * 32, z_write: true, z_test: 2, right: 639, bottom: 447, reach: 447, b: 1, d: 1
+        tex: Texture { l, base: [420 * 32; 7], bw: [1; 7], tw: 6, th: 6, alpha: true, near: true, far: 1 }
+    }
+    let shape = Shape { z: even(1), r: even(128), g: even(128), b: even(128), a: even(64), u: Plane { at: 0, dx: 1 << 27, dy: 0 }, v: Plane { at: 0, dx: 0, dy: 1 << 27 }, q: Slope { at: 1.0 } }
+    let c = Collected {}
+    let round: u32 = 0
+    while round < WARM_ROUNDS && std.perf.now_ns() - begun < WARM_NS {
+        d.fb_base = (round & 1) * 140 * 32
+        let known = Known { draw: d, how_sampled: 1, indexed: false }
+        c.begin_state(mut card, memory, known, 0)
+        // The general shader draws it, so no pipeline is asked for.
+        c.key = (card.scale - 1).to_u64() << 60
+        c.add(mut card, memory, known, 0, Order { kind: 2, first: 0, last: 447, p: (0, 639), shape }, 0, 0)
+        c.add(mut card, memory, known, 0, Order { kind: 1, first: 0, last: 447, p: (0, 0), q: (10240, 0), r: (0, 7168), shape }, 0, 0)
+        c.end_pass(mut card, memory)
+        let what = c.arena.to_u64() * ARENA + PASSES_AT + c.passes.to_u64() * PASS
+        let _ = Host.fill(memory + what, 0, PASS)
+        // `w`, `h` and `row` of `Screen` in shader.blood. Both circuits are off.
+        for (at, x) in [(172u64, 640u32), (176u64, 448u32), (200u64, row_of(640 * card.scale))] { poke32(memory + what + at, x) }
+        card.picture(what, PAGES_AT + (round % 3).to_u64() * PAGE, WHERE_AT, 640 * 448 * (card.scale * card.scale).to_u64(), 0, 0)
+        c.passes += 1
+        card.commit(c.arena)
+        card.wait(c.arena)
+        round += 1
+    }
+    for k in 0u32..ARENAS { card.wait(k) }
+    // The surfaces keep their memory, but nothing in them is worth anything, nor in the planes.
+    for i in 0..card.kept.len() {
+        card.kept[i].held = Box {}
+        card.kept[i].dirty = false
+    }
+    mark_blocks(memory, (0, 16384), ONE_ONLY)
+    card.count = CardCount {}
+    card.pictured = 0
+    let _ = card.practice(false)
 }
 /// Takes primitives from the ring until it is closed.
 @overflow(wrap)

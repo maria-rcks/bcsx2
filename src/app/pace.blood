@@ -1,32 +1,36 @@
 /// Decides how fine the graphics card draws: at most what was chosen, and less while the card can't keep up.
 /// It counts pictures, so it knows no clock and no window.
+///
+/// The card's own time for a picture is no sign of trouble. macOS lowers its clock while there is room, until a picture only
+/// just fits, and raises it again. On an M2 the same scene took 7.4 to 17 ms, up and down every 20 pictures, and none was
+/// late. So only missed pictures count for a step down, and what the card can do is the shortest of its last times.
 namespace bcsx2
 
-/// Down one step after so many pictures of a second that were late or left out because of the card. Fewer are enough
-/// when the card itself says that its pictures take too long, and more are needed while the general
-/// shader helps, since that is over soon.
+/// Down one step after so many pictures within a second that were late or left out because of the card. Fewer are enough
+/// when even the card's shortest time is too long, and more are needed while the general shader helps, since that is
+/// over soon.
 const TOO_SLOW: u32 = 6
 const TOO_SLOW_SURELY: u32 = 3
 const TOO_SLOW_GENERAL: u32 = 30
-/// The card's own time for a picture: too long, and so short that the next step up fits surely (it takes up to four times
-/// as long on an M2), or probably.
-const LONG_NS: u64 = 15500000
-const SHORT_NS: u64 = 3500000
-const FAIR_NS: u64 = 7000000
-/// So many pictures with room before a step up. The card saves power when it has little to do, and is slow then, so after
-/// a long time without trouble a fair chance is enough.
+const LONG_NS: u64 = 16500000
+/// In the first second the card may still be waking up, and then only pictures count that take twice the time.
+const FIRST_SECOND: u32 = 60
+const FAR_TOO_LONG_NS: u64 = 33000000
+/// How many of the card's times are looked at, and how many there have to be.
+const TIMES: u64 = 30
+const TIMES_ENOUGH: u32 = 2
+/// A shortest time with which the next step up fits surely, as it takes up to five times as long, or probably.
+const SHORT_NS: u64 = 3300000
+const FAIR_NS: u64 = 6000000
+/// Pictures without trouble before a step up: with a short time, and with a fair one.
 const ROOM: u32 = 60
 const QUIET: u32 = 1200
-/// Pictures between a step down and the next try. Each try that fails doubles it, and one that lasts resets it.
+/// Pictures between a step down and the next try. Each try that fails doubles it, and one that lasts resets it. After a step
+/// down in the first second a fair time is enough, and soon.
 const PATIENCE: u32 = 300
 const PATIENCE_MOST: u32 = 9600
 const LASTED: u32 = 1800
-/// In the first second the card may still be waking up. Only pictures that take more than twice the time count then. A step
-/// down so early is soon tried again, when so many pictures in a row had a fair chance.
-const FIRST_SECOND: u32 = 60
-const FAR_TOO_LONG_NS: u64 = 33000000
 const SOON: u32 = 90
-const FAIR_ENOUGH: u32 = 30
 
 pub struct Pace {
     /// What was chosen, and what is drawn.
@@ -35,13 +39,14 @@ pub struct Pace {
     /// Pictures since the choice, and whether the last step down was in the first second.
     age: u32 = 0
     early: bool = false
-    far: u32 = 0
-    fair: u32 = 0
+    /// Missed pictures of this second, alone and with the general shader.
     count: u32 = 0
     slow: u32 = 0
     slow_general: u32 = 0
-    long: u32 = 0
-    room: u32 = 0
+    /// The last times at this sharpness, and how many there were.
+    times: [u64; 30] = [0; 30]
+    known: u32 = 0
+    /// Pictures without a missed one.
     quiet: u32 = 0
     patience: u32 = 300
     rest: u32 = 0
@@ -58,11 +63,16 @@ fn Pace.begin_again(mut p: Pace) {
     p.count = 0
     p.slow = 0
     p.slow_general = 0
-    p.long = 0
-    p.room = 0
+    p.known = 0
     p.quiet = 0
-    p.far = 0
-    p.fair = 0
+}
+/// The shortest of the last times, or 0 while too few are known.
+fn Pace.shortest(p: Pace) -> u64 {
+    if p.known < TIMES_ENOUGH { return 0 }
+    let n = if p.known.to_u64() < TIMES { p.known.to_u64() } else { TIMES }
+    let least = p.times[0]
+    for i in 1u64..n { if p.times[i] < least { least = p.times[i] } }
+    least
 }
 /// Counts a picture that was drawn as fine as `fine` says. True when `fine` changed.
 pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
@@ -71,17 +81,16 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         // What came late meanwhile isn't held against the time after.
         if p.age == FIRST_SECOND { p.begin_again() }
     }
+    if x.ns > 0 {
+        p.times[p.known.to_u64() % TIMES] = x.ns
+        p.known += 1
+    }
     p.count += 1
     p.quiet += 1
     if x.behind {
         p.quiet = 0
-        p.room = 0
         if x.general { p.slow_general += 1 } else { p.slow += 1 }
     }
-    if x.ns > LONG_NS { p.long += 1 } else if x.ns > 0 { p.long = 0 }
-    if x.ns > FAR_TOO_LONG_NS { p.far += 1 } else if x.ns > 0 { p.far = 0 }
-    if x.ns > FAIR_NS { p.fair = 0 } else if x.ns > 0 { p.fair += 1 }
-    if x.ns > SHORT_NS { p.room = 0 } else if x.ns > 0 { p.room += 1 }
     if p.tried > 0 {
         p.tried += 1
         if p.tried > LASTED {
@@ -89,9 +98,11 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
             p.patience = PATIENCE
         }
     }
-    let surely = p.slow >= TOO_SLOW_SURELY && p.long >= 2 && !x.general
+    let best = p.shortest()
     let first = p.age < FIRST_SECOND
-    let too_slow = if first { p.slow + p.slow_general >= TOO_SLOW_SURELY && p.far >= 2 } else { p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || surely }
+    let too_slow = if first { p.slow + p.slow_general >= TOO_SLOW_SURELY && best > FAR_TOO_LONG_NS } else {
+        p.slow >= TOO_SLOW || p.slow_general >= TOO_SLOW_GENERAL || (p.slow >= TOO_SLOW_SURELY && best > LONG_NS)
+    }
     if p.fine > 1 && too_slow {
         p.fine -= 1
         if p.tried > 0 && p.patience < PATIENCE_MOST { p.patience = p.patience * 2 }
@@ -111,7 +122,8 @@ pub fn Pace.next(mut p: Pace, x: Pictured) -> bool {
         p.rest -= 1
         return false
     }
-    if p.room >= ROOM || (p.early && p.fair >= FAIR_ENOUGH) || (p.quiet >= QUIET && x.ns > 0 && x.ns <= FAIR_NS) {
+    if best == 0 || p.quiet < ROOM { return false }
+    if best <= SHORT_NS || (best <= FAIR_NS && (p.early || p.quiet >= QUIET)) {
         p.fine += 1
         p.tried = 1
         p.early = false

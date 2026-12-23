@@ -154,6 +154,8 @@ pub struct Gpu {
     until: f64 = 0.0
     /// How many command buffers there were with the last picture.
     pictured: u64 = 0
+    /// The console's memory, while the card practices in another.
+    real: Obj = NOTHING
     /// The number of the last shown picture, and until which one the time was told, in nanoseconds.
     shown_number: u32 = 0
     timed_number: u32 = 0
@@ -489,6 +491,26 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         }
         Metal.end(e)
     }
+}
+/// Draws into memory that nobody else uses, or into the console's again. False when there is none.
+fn Gpu.practice(mut c: Gpu, on: bool) -> bool needs { std.Unsafe, Host, Metal } {
+    if std.os.target() is .MacOs {
+        if !on {
+            Metal.drop(c.vram)
+            c.vram = c.real
+            // At 1x the planes are the console's memory.
+            if c.scale == 1 { c.planes = c.vram }
+            return true
+        }
+        let at = Host.map(0, 0x400000, 3, 0x1002, -1, 0)
+        if at == std.u64.MAX { return false }
+        let .Some(own) = Metal.buffer(c.device, at, 0x400000, 0, 0) else { return false }
+        c.real = c.vram
+        c.vram = own
+        if c.scale == 1 { c.planes = own }
+        return true
+    }
+    false
 }
 /// Prepares what the card writes its time into.
 fn Gpu.watch(mut c: Gpu) needs { std.Unsafe, Metal } {
