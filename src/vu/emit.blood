@@ -741,6 +741,28 @@ fn Asm.vu_quotient(mut a: Asm, over: u32, under: u32, state: u32, mut made: VuMa
     a.vu_call_quotient(state, mut made)
 }
 fn Asm.vu_call_quotient(mut a: Asm, state: u32, mut made: VuMade) {
+    if a.arm {
+        a.q_get_all(0, state, VU_DIVIDE)
+        a.q_get_all(1, state, VU_DIVIDE + 4)
+    }
+    a.vu_call_divider(state, false, mut made)
+}
+/// The quotient of field `f` of vector register `n` by field `g` of `m`.
+@overflow(wrap)
+fn Asm.vu_call_quotient_of(mut a: Asm, n: u32, f: u32, m: u32, g: u32, state: u32, mut made: VuMade) {
+    if a.arm {
+        a.q_words(0, n, [f, f, f, f])
+        a.q_words(1, m, [g, g, g, g])
+    } else {
+        for (from, field, to) in [(n, f, VU_DIVIDE), (m, g, VU_DIVIDE + 4)] {
+            a.vu_field(a.plan.t0, from, field)
+            a.word_at(true, a.plan.t0, state, to)
+        }
+    }
+    a.vu_call_divider(state, false, mut made)
+}
+fn Asm.vu_call_divider(mut a: Asm, state: u32, root: bool, mut made: VuMade) {
+    if a.arm { a.imm(a.plan.t2, if root { 1 } else { 0 }) }
     a.mov(a.plan.t1, state)
     made.divides.push(a.here())
     let _ = a.subroutine()
@@ -756,7 +778,7 @@ fn Asm.vu_root(mut a: Asm, under: u32, state: u32, mut made: VuMade) {
 fn Asm.vu_call_root(mut a: Asm, state: u32, mut made: VuMade) {
     a.imm(a.plan.t0, 1)
     a.word_at(true, a.plan.t0, state, VU_WANTS_ROOT)
-    a.vu_call_quotient(state, mut made)
+    a.vu_call_divider(state, true, mut made)
 }
 
 /// Puts the quotient that was put aside into Q, and its flags into the status. Uses t0 and t2.
@@ -796,67 +818,67 @@ fn Asm.long_at(mut a: Asm, store: bool, r: u32, base: u32, off: u32) {
 /// A whole number in register `x` as a double.
 fn Asm.f_int_to_double(mut a: Asm, d: u32, x: u32) { if a.arm { a.i(0x9e620000 | (x << 5) | d) } else { a.sse(0xf2, 0x2a, true, d, x) } }
 
-/// `f_quotient` for arm64 without a jump that nobody can foresee: the same way back over the digits as below, eight
-/// steps at once. Before step s, the rest is a * 2^(24 - s) - (q >> s) * d, and as it is smaller than d, the low 32
-/// bits are enough. So one vector has the rests of four steps. Each lane says whether its step decides, whether that
-/// is sure, and whether the result is one more. The first lane that decides has the largest number.
+/// `f_quotient` for arm64 without a jump that nobody can foresee: the way back over the digits that
+/// `vu_quotient_routine` goes one by one, eight steps at once. Before step s, the rest is
+/// a * 2^(24 - s) - (q >> s) * d, and as it is smaller than d, its low 32 bits are enough. So one vector has the
+/// rests of four steps.
 ///
-/// Comes with the numbers at `VU_DIVIDE` of the state in t1. For what it can't do it goes to the jumps that it
-/// returns, with nothing changed but t0, t2 and vector registers 0 to 5: a number or result that isn't ordinary, or
-/// 1 in 30 divisions so close to a limit that all digits count.
-fn Asm.vu_quotient_at_once(mut a: Asm) -> Vec<u32> {
-    let rare: Vec<u32> = []
-    // s0 and w16 = the first number, s1 and w15 = the second. Neither is zero, and the result is in between.
-    for x in [0xbd439220u32, 0xbd439621u32, 0xb9439230u32, 0xb943962fu32, 0x53177a10u32, 0x531779efu32] { a.i(x) }
-    for x in [0x7100021fu32, 0x7a4019e4u32] { a.i(x) }
-    rare.push(a.jump_if(.Eq))
+/// Takes the numbers in all lanes of v0 and v1, and also leaves them at `VU_DIVIDE`. The state is in t1. The result is
+/// in all lanes of v2 and in its place in the state. Returns the jumps for what it can't do, with nothing changed but
+/// t0, t2 and vector registers 0 to 5: numbers or results that aren't ordinary, and those 1 in 30 so close to a limit
+/// that all digits count.
+fn Asm.vu_quotient_at_once(mut a: Asm) -> (Vec<u32>, Vec<u32>) {
+    let odd: Vec<u32> = []
+    let unsure: Vec<u32> = []
+    for x in [
+        0x1e260010u32, 0x1e26002fu32, 0xbd039220u32, 0xbd039621u32, 0x53177a10u32, 0x531779efu32,
+        0x7100021fu32, 0x7a4019e4u32
+    ] { a.i(x) }
+    odd.push(a.jump_if(.Eq))
     for x in [0x4b0f0210u32, 0x1101f610u32, 0x7103f61fu32] { a.i(x) }
     // b.hi
-    rare.push(a.here())
+    odd.push(a.here())
     a.i(0x54000008)
-    // v3 = the exact quotient of the mantissas with 24 bits behind the point, v5 = the exponents' difference and the
-    // sign, v0 and v1 = the mantissas in all lanes, v2 = the quotient there
+    let tables: Vec<(u32, u64)> = []
+    // v3 = the quotient of the mantissas with 24 bits behind the point, cut to a float, with the exponent and the
+    // sign. v2 = its 25 bits, v0 and v1 = the mantissas, all in every lane.
     for x in [
         0xadbf1fe6u32, 0x4f03d7e2u32, 0x4f03f603u32, 0x4f03f604u32, 0x6ea21c03u32, 0x6ea21c24u32,
         0x1e22c063u32, 0x1e22c084u32, 0x1e641863u32, 0x7f68fc63u32, 0x4e621c04u32, 0x4e621c25u32,
-        0x6ea58485u32, 0x4f045400u32, 0x4f045401u32, 0x6f0777e0u32, 0x6f0777e1u32, 0x4e040400u32,
-        0x4e040421u32, 0x4e040462u32
+        0x6ea58485u32, 0x4f045400u32, 0x4f045401u32, 0x6f0777e0u32, 0x6f0777e1u32, 0x4e040462u32,
+        0x6f28e443u32, 0x4ea58463u32
     ] { a.i(x) }
-    let tables: Vec<(u32, u64)> = []
-    // The first number and the quotient moved for steps 0 to 3 and 4 to 7
     tables.push((a.here(), 0))
     a.i(0x9c000004)
     tables.push((a.here(), 1))
     a.i(0x9c000006)
     tables.push((a.here(), 2))
     a.i(0x9c000007)
+    // Both numbers moved for steps 0 to 3 and 4 to 7
     for x in [0x6ea44404u32, 0x6ea64446u32, 0x6ea74400u32] { a.i(x) }
     tables.push((a.here(), 3))
     a.i(0x9c000007)
-    // v4 and v0 = the rests, or how far they are from the divisor where the digit is 1, moved so that both have the same
-    // limits: from 0x600000 on it decides, from 0x680000 on surely.
+    // v4 and v0 = the rests, or how far they are from the divisor where the digit is 1, moved so that both have the
+    // same limits. v5 = 1 where the last bit is cut off anyway.
     for x in [
-        0x6ea74442u32, 0x6ea194c4u32, 0x6ea19440u32, 0x4f01d4e7u32, 0x4ea78421u32, 0x6ea48427u32,
-        0x6ea08421u32, 0x4f3f54c6u32, 0x4f3f5442u32, 0x4f2104c6u32, 0x4f210442u32, 0x6ea61ce4u32,
-        0x6ea21c20u32, 0x4ea684c6u32, 0x4ea28442u32, 0x4f034507u32, 0x4ea73c81u32, 0x4ea73c07u32,
-        0x6ea184c6u32, 0x6ea78442u32, 0x4f034407u32, 0x4ea73c84u32, 0x4ea73c00u32
+        0x6ea194c4u32, 0x6ea74447u32, 0x6ea194e0u32, 0x6f280445u32, 0x4e621ca5u32, 0x4f3f54c6u32,
+        0x4f3f54e7u32, 0x4f2104c6u32, 0x4f2104e7u32, 0x4f01d4e2u32, 0x4ea28421u32, 0x6ea48422u32,
+        0x6ea08421u32, 0x6ea61c44u32, 0x6ea71c20u32
     ] { a.i(x) }
     tables.push((a.here(), 4))
     a.i(0x9c000001)
     tables.push((a.here(), 5))
-    a.i(0x9c000007)
-    // The largest of all lanes: bit 0 says sure, bit 1 one more. A last bit that is cut off anyway is always sure.
+    a.i(0x9c000002)
+    // From 0x600000 on a step decides, from 0x680000 on surely. The largest of all lanes says it for the first that
+    // decides: bit 0 sure, bit 1 one more. Then that one is added, unless it is cut off anyway.
     for x in [
-        0x4ea184c6u32, 0x4ea78442u32, 0x4e241cc6u32, 0x4e201c42u32, 0x6ea66442u32, 0x6eb0a842u32,
-        0x6f280461u32, 0x4e631c21u32, 0x4ea11c42u32, 0x1e260050u32, 0xacc11fe6u32
+        0x4ea684c6u32, 0x4ea784e7u32, 0x4ea184c6u32, 0x4ea284e7u32, 0x4f034502u32, 0x4ea23c81u32,
+        0x4ea23c02u32, 0x6ea184c6u32, 0x6ea284e7u32, 0x4f034402u32, 0x4ea23c84u32, 0x4ea23c00u32,
+        0x4e241cc6u32, 0x4e201ce7u32, 0x6ea7a4c2u32, 0x4f000444u32, 0x6ea2a442u32, 0x4ea584a0u32,
+        0x6ea2a442u32, 0x4e601c84u32, 0x4ea51c41u32, 0x4ea48c42u32, 0xacc11fe6u32, 0x6ea28462u32,
+        0x1e260030u32, 0x7200021fu32
     ] { a.i(x) }
-    // tst w16, #1
-    a.i(0x7200021f)
-    rare.push(a.jump_if(.Eq))
-    // One more, cut to a float, with the exponent and the sign
-    for x in [
-        0x4f3e5442u32, 0x6f210442u32, 0x4ea28463u32, 0x7f28e462u32, 0x4ea58442u32
-    ] { a.i(x) }
+    unsure.push(a.jump_if(.Eq))
     // To Q's waiting place, without flags
     for x in [0xbd027222u32, 0xb902823fu32] { a.i(x) }
     a.back()
@@ -866,12 +888,28 @@ fn Asm.vu_quotient_at_once(mut a: Asm) -> Vec<u32> {
         a.aim(from, here)
         for x in numbers[which] { a.i(x) }
     }
-    rare
+    (odd, unsure)
+}
+
+/// Keeps the exponent if the quotient is below 1, from both exponents in u and t0, and the sign in q until the end,
+/// where the two numbers were. s and d become their mantissas.
+@overflow(wrap)
+fn Asm.vu_quotient_apart(mut a: Asm, state: u32, s: u32, d: u32, q: u32, u: u32) {
+    a.alu(.Sub, u, u, a.plan.t0)
+    a.alu_imm(.Add, u, u, 126)
+    a.word_at(true, u, state, VU_DIVIDE)
+    a.word_at(true, q, state, VU_DIVIDE + 4)
+    for v in [d, s] {
+        a.shift(.Left, true, v, v, 41)
+        a.shift(.Right, true, v, v, 41)
+        a.alu_imm(.Add, v, v, 0x800000)
+    }
 }
 
 /// The routine for quotients: `f_quotient` for the numbers at `VU_DIVIDE`. The result goes to
 /// `VU_Q_NEW` and `VU_Q_FLAGS`. The state is in t1. Keeps all registers but t0 to t2 and vector
-/// registers 0 to 5. Returns where the part begins that does every division and leaves 2 to 5 alone.
+/// registers 0 to 5. On arm64 it takes the numbers from v0 and v1, or a root of the second one at `VU_DIVIDE` if t2
+/// isn't 0, and leaves the result in v2 too. Returns where the part begins that does every division and leaves 2 to 5 alone.
 ///
 /// The 25 digits always come to the exact quotient, cut off, or one more. It is one more when the rest
 /// behind the last digit is negative, and that is only decided by the last step that could go either
@@ -896,16 +934,36 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) -> u32 {
     // What most divisions need. Roots and those with all digits save three more.
     let usual = [0u32, 1, 3, 4, 5, 8]
     let rare = [2u32, 6, 7]
+    let every_call: u32 = 0
+    let digits_only: u32 = 0
     if a.arm {
-        a.word_at(false, t2, t1, VU_WANTS_ROOT)
+        // t2 says whether a root is wanted. Everything that needs the way below is called from here, because the way
+        // back is in a register, and the result has to go to v2 as well.
         a.compare_imm(t2, 0)
         let wanted = a.jump_if(.Ne)
-        let slow = a.vu_quotient_at_once()
+        let (odd, unsure) = a.vu_quotient_at_once()
         let here = a.here()
         a.aim(wanted, here)
-        for from in slow { a.aim(from, here) }
+        for from in odd { a.aim(from, here) }
+        // str x30, [sp, #-16]!, and back
+        a.i(0xf81f0ffe)
+        let call = a.subroutine()
+        let go_on = a.here()
+        a.i(0xf84107fe)
+        for x in [0xbd427222u32, 0x4e040442u32] { a.i(x) }
+        a.back()
+        // The unsure ones go straight to the digits.
+        let there = a.here()
+        for from in unsure { a.aim(from, there) }
+        a.i(0xf81f0ffe)
+        let digits_call = a.subroutine()
+        let same = a.jump()
+        a.aim(same, go_on)
+        every_call = call
+        digits_only = digits_call
     }
     let begins = a.here()
+    if a.arm { a.aim(every_call, begins) }
     for i in usual { a.long_at(true, a.pool(i), t1, VU_SPARE + i * 8) }
     a.mov(state, t1)
     a.word_at(false, t2, state, VU_WANTS_ROOT)
@@ -927,16 +985,7 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) -> u32 {
     a.shift(.Right, true, u, u, 56)
     a.compare_imm(u, 0)
     let zero = a.jump_if(.Eq)
-    // The exponent if the quotient is below 1, and the sign, are kept until the end.
-    a.alu(.Sub, u, u, t0)
-    a.alu_imm(.Add, u, u, 126)
-    a.word_at(true, u, state, VU_DIVIDE)
-    a.word_at(true, q, state, VU_DIVIDE + 4)
-    for v in [d, s] {
-        a.shift(.Left, true, v, v, 41)
-        a.shift(.Right, true, v, v, 41)
-        a.alu_imm(.Add, v, v, 0x800000)
-    }
+    a.vu_quotient_apart(state, s, d, q, u)
     // The exact quotient with 24 bits behind the point: adding 2^28 cuts off all others.
     a.f_int_to_double(0, s)
     a.f_int_to_double(1, d)
@@ -1080,6 +1129,25 @@ pub fn Asm.vu_quotient_routine(mut a: Asm) -> u32 {
     for i in rare { a.long_at(false, a.pool(i), state, VU_SPARE + i * 8) }
     let worked_out = a.jump()
     a.aim(worked_out, found)
+    if a.arm {
+        // Two ordinary numbers that need all digits
+        let here = a.here()
+        a.aim(digits_only, here)
+        for i in usual { a.long_at(true, a.pool(i), t1, VU_SPARE + i * 8) }
+        a.mov(state, t1)
+        a.word_at(false, s, state, VU_DIVIDE)
+        a.word_at(false, d, state, VU_DIVIDE + 4)
+        a.alu(.Xor, q, s, d)
+        a.shift(.Right, true, q, q, 31)
+        a.shift(.Left, true, q, q, 31)
+        for (to, from) in [(t0, d), (u, s)] {
+            a.shift(.Left, true, to, from, 33)
+            a.shift(.Right, true, to, to, 56)
+        }
+        a.vu_quotient_apart(state, s, d, q, u)
+        let work = a.jump()
+        a.aim(work, digits)
+    }
     let is_root = a.here()
     a.aim(root, is_root)
     for i in rare { a.long_at(true, a.pool(i), state, VU_SPARE + i * 8) }

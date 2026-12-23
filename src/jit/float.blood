@@ -433,6 +433,8 @@ fn Work.float(mut w: Work, op: u32) {
                 let _ = w.a.subroutine()
             }
             if f == 4 {
+                // On arm64 this says that a root is wanted.
+                if w.a.arm { w.a.imm(w.a.plan.t2, 1) }
                 w.vu_divided.push(w.a.here())
                 let _ = w.a.subroutine()
                 w.a.get64(y, AT_DIVIDER)
