@@ -1,6 +1,6 @@
 # A higher resolution on the graphics card
 
-The menu gets a choice of 1x, 2x and 3x, and 1x stays the default. 1x stays exactly what the console draws, and the reference.
+The card can draw 2 or 3 times as fine in each direction. 1x stays the default, exactly what the console draws, and the reference.
 
 In a window the menu has it as "Sharpness: Original, 2x, 3x", at any time while a game runs. `--scale 2` or `3` begins with it, in the emulator and in `bcsx2 play --card`.
 
