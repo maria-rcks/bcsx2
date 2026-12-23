@@ -586,12 +586,7 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             m.stopped = true
             m.look()
         }
-        0x07 => {
-            m.cpu.set(4, sx(a2))
-            m.cpu.set(5, sx(a3))
-            m.cpu.set(28, sx(a1))
-            m.cpu.jump(a0)
-        }
+        0x07 => m.start_loaded(a0, a1, a2, a3)
         0x10 => m.add_handler(false, a0, a1, a2, a3)
         0x11 => m.remove_handler(false, a0, a1)
         0x12 => m.add_handler(true, a0, a1, a2, a3)

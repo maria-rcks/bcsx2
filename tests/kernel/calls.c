@@ -1,5 +1,5 @@
 // Kernel functions that commercial programs use and ps2sdk's own don't: alarms after the library's repair, the address
-// translation, the settings, video modes and a reset. Every line says ok or WRONG. No console has printed them yet: what is right comes from
+// translation, the settings, video modes, a reset and handing over to another program. Every line says ok or WRONG. No console has printed them yet: what is right comes from
 // ps2sdk's headers and ps2tek.
 #include <kernel.h>
 #include <stdio.h>
@@ -14,6 +14,7 @@ static int call(int n, int a, int b, int c, int d, int e) {
 	return v0;
 }
 static volatile int rang, theirs;
+static void wake(int id, unsigned short time, void *arg) { (void)id; (void)time; iSignalSema((int)arg); }
 static void ring(int id, unsigned short time, void *arg) { (void)id; (void)time; rang = (int)arg; }
 // Stands for the repaired functions of a library. They count on timer 3, so none of them may ever run here.
 static int never(void) { theirs++; return 0; }
@@ -84,7 +85,35 @@ static void videos(void) {
 	SetGsCrt(1, 2, 0); field(); field();
 }
 
-int main(void) {
+// The program hands over to itself, as a game's starter does to the game. These keep their values: the start only clears what
+// has none. `old` counts what the first program's thread and handler still do.
+static volatile int old = 1, first = -1;
+static int late(int cause) { (void)cause; old++; return 0; }
+static void forever(void *arg) { (void)arg; for (;;) old++; }
+static int sema(void) { ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; return CreateSema(&s); }
+static void hand_over(void) {
+	static unsigned char stack[4096] __attribute__((aligned(16)));
+	extern void __start(void);
+	ee_thread_t t; memset(&t, 0, sizeof t); t.func = forever; t.stack = stack; t.stack_size = sizeof stack; t.gp_reg = &_gp; t.initial_priority = 0x40;
+	StartThread(CreateThread(&t), 0); AddIntcHandler(2, late, 0); EnableIntc(2);
+	field(); field(); SAY("a handler of its own runs", old > 1);
+	static char *args[] = { "starter", "again", "and more" }; old = 1; FlushCache(0);
+	call(7, (int)__start, (int)&_gp, 3, (int)args, 0);
+}
+static int second(int count, char **args) {
+	int same = sema() == first; // before anything is printed, because the library makes some for that
+	SAY("a program that another one started gets what it was given", count == 3 && !strcmp(args[0], "starter") && !strcmp(args[2], "and more"));
+	SAY("it has the first thread, and semaphores count from the beginning", GetThreadId() == 1 && same);
+	rang = 0; call(0xfc, 200, (int)ring, 82, 0, 0); field(); field();
+	ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; int id = CreateSema(&s); call(0xfc, 100, (int)wake, id, 0, 0); WaitSema(id);
+	SAY("the threads and handlers of the one before are gone", rang == 82 && old == 1);
+	printf("done\n");
+	return 0;
+}
+
+int main(int count, char **args) {
+	if (count == 3 && !strcmp(args[1], "again")) return second(count, args);
+	first = sema(); DeleteSema(first);
 	for (int n = 0xfc; n <= 0xff; n++) call(0x74, n, (int)never, 0, 0, 0);
 	call(0x74, 0x12c, (int)never, 0, 0, 0);
 	rang = 0; int id = call(0xfc, 20, (int)ring, 77, 0, 0); wait(400);
@@ -129,6 +158,6 @@ int main(void) {
 	SAY("a reset empties the channel to the graphics chip", *(volatile unsigned *)0x1000a020 == 0);
 	rang = 0; call(0xfc, 20, (int)ring, 79, 0, 0); wait(400);
 	SAY("and alarms go on after it", rang == 79);
-	printf("done\n");
+	hand_over();
 	return 0;
 }
