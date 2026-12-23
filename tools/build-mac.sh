@@ -82,6 +82,8 @@ if [ -f game.iso ]; then
   echo "== the same at its own speed, in a window without focus or sound, for 5 s"
   # Without sound. The first five seconds are as somebody sees them who starts it, with the graphics card.
   ./bcsx2 --background --mute --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^(ms,|start )|pictures in|^bcsx2:" || echo "FAIL the window didn't run"
+  echo "== and at twice the resolution"
+  ./bcsx2 --background --mute --scale 2 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" || echo "FAIL the window didn't run"
   echo "== and with the processor's cores"
   ./bcsx2 --background --mute --hands 3 --seconds 5 --part start:120:300 --disc game.iso 2>&1 | grep -E "^start |pictures in|^bcsx2:" || echo "FAIL the window didn't run"
 fi
