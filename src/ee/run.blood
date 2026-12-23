@@ -4,43 +4,43 @@ namespace bcsx2
 @inline pub fn Machine.read8(mut m: Machine, a: u32) -> u8 needs { std.Unsafe } {
     let at = m.mem.at(a)
     if at != 0 { return peek8(at) }
-    (m.io_read(a & 0xfffffffc) >> ((a & 3) * 8)).to_u8()
+    (m.io_read(m.mem.device_at(a & 0xfffffffc)) >> ((a & 3) * 8)).to_u8()
 }
 @inline pub fn Machine.read16(mut m: Machine, a: u32) -> u16 needs { std.Unsafe } {
     let at = m.mem.at(a & 0xfffffffe)
     if at != 0 { return peek16(at) }
-    (m.io_read(a & 0xfffffffc) >> ((a & 2) * 8)).to_u16()
+    (m.io_read(m.mem.device_at(a & 0xfffffffc)) >> ((a & 2) * 8)).to_u16()
 }
 @inline pub fn Machine.read32(mut m: Machine, a: u32) -> u32 needs { std.Unsafe } {
     let at = m.mem.at(a & 0xfffffffc)
     if at != 0 { return peek32(at) }
-    m.io_read(a & 0xfffffffc)
+    m.io_read(m.mem.device_at(a & 0xfffffffc))
 }
 @inline pub fn Machine.read64(mut m: Machine, a: u32) -> u64 needs { std.Unsafe } {
     let at = m.mem.at(a & 0xfffffff8)
     if at != 0 { return peek64(at) }
-    dw(m.io_read(a & 0xfffffff8), m.io_read((a & 0xfffffff8) + 4))
+    dw(m.io_read(m.mem.device_at(a & 0xfffffff8)), m.io_read(m.mem.device_at((a & 0xfffffff8) + 4)))
 }
 pub fn Machine.read128(mut m: Machine, a: u32) -> Q needs { std.Unsafe } {
     Q { lo: m.read64(a & 0xfffffff0), hi: m.read64((a & 0xfffffff0) + 8) }
 }
 @inline pub fn Machine.write8(mut m: Machine, a: u32, x: u8) needs { std.Unsafe, Host } {
     let at = m.mem.at(a)
-    if at != 0 { poke8(at, x) } else { m.io_write(a & 0xfffffffc, x.to_u32() << ((a & 3) * 8)) }
+    if at != 0 { poke8(at, x) } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x.to_u32() << ((a & 3) * 8)) }
 }
 @inline pub fn Machine.write16(mut m: Machine, a: u32, x: u16) needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffffe)
-    if at != 0 { poke16(at, x) } else { m.io_write(a & 0xfffffffc, x.to_u32() << ((a & 2) * 8)) }
+    if at != 0 { poke16(at, x) } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x.to_u32() << ((a & 2) * 8)) }
 }
 @inline pub fn Machine.write32(mut m: Machine, a: u32, x: u32) needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffffc)
-    if at != 0 { poke32(at, x) } else { m.io_write(a & 0xfffffffc, x) }
+    if at != 0 { poke32(at, x) } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x) }
 }
 @inline pub fn Machine.write64(mut m: Machine, a: u32, x: u64) needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffff8)
     if at != 0 { poke64(at, x) } else if ((a & 0x1fffffff) >> 16) == 0x1200 { m.gs_write(a & 0x1ffffff8, x) } else {
-        m.io_write(a & 0xfffffff8, x.to_u32())
-        m.io_write((a & 0xfffffff8) + 4, (x >> 32).to_u32())
+        m.io_write(m.mem.device_at(a & 0xfffffff8), x.to_u32())
+        m.io_write(m.mem.device_at(a & 0xfffffff8) + 4, (x >> 32).to_u32())
     }
 }
 pub fn Machine.write128(mut m: Machine, a: u32, x: Q) needs { std.Unsafe, Host } {
@@ -48,7 +48,7 @@ pub fn Machine.write128(mut m: Machine, a: u32, x: Q) needs { std.Unsafe, Host }
     if at != 0 {
         poke64(at, x.lo)
         poke64(at + 8, x.hi)
-    } else { m.io_write_quad(a & 0xfffffff0, x) }
+    } else { m.io_write_quad(m.mem.device_at(a & 0xfffffff0), x) }
 }
 
 /// Runs instructions until `limit`.
@@ -142,6 +142,8 @@ fn Machine.memory(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
         0x37 | 0x3f => a & 7
         _ => 0
     }
+    // Where nothing is, a program may have a function that makes a place for it.
+    if (m.kernel.exceptions[2] | m.kernel.exceptions[3]) != 0 && !m.mem.anything_at(a) && m.except(if (op >> 29) == 5 || (op >> 26) >= 0x38 || (op >> 26) == 0x1f { 3 } else { 2 }, pc, a) { return }
     if odd != 0 && m.except(if (op >> 29) == 5 || (op >> 26) == 0x39 || (op >> 26) == 0x3f { 5 } else { 4 }, pc, a) { return }
     if odd != 0 {
         // The console raises an address error, and its kernel stops the program. Translated code
@@ -303,7 +305,7 @@ fn Machine.regimm(mut m: Machine, op: u32, pc: u32) {
 }
 
 @overflow(wrap)
-fn Machine.cop0(mut m: Machine, op: u32, pc: u32) {
+fn Machine.cop0(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
     let rt = (op >> 16) & 31
     let rd = ((op >> 11) & 31).to_u64()
     match (op >> 21) & 31 {
@@ -350,7 +352,7 @@ fn Machine.cop0(mut m: Machine, op: u32, pc: u32) {
                 }
                 m.look()
             }
-            0x01 | 0x02 | 0x06 | 0x08 => if m.cpu.tlb_step(op & 63) { m.miss("ee.tlb.map ${hex(m.cpu.cop0[10])} to ${hex(m.cpu.cop0[2])}") }
+            0x01 | 0x02 | 0x06 | 0x08 => if m.cpu.tlb_step(op & 63) { m.follow_maps() }
             _ => m.unknown(op, pc)
         }
     }

@@ -10,6 +10,7 @@
 | Something to happen later | `m.plan(.Gs, cycles)`. One time per kind of event, and `gs_due`, `vu_due` or `sif_due` is called then. For more than one, keep your own list and plan the first |
 | An interrupt of the EE | `m.raise(cause)`: 0 GS, 1 SBUS, 4 VIF0, 5 VIF1, 6 VU0, 7 VU1, 8 IPU |
 | Memory | `m.mem.ram`, `.pad`, `.iop`, `.vu` and `.vram` are addresses in the host. Read and write them with `peek32`, `poke32` and so on. **Mask every offset first:** nothing else keeps a program out of the host's memory |
+| A console address | `m.mem.at(address)`, which also knows the places that a program made for itself with the address translation (`src/maps.blood`), or `m.mem.device_at(address)` for a device's usual one. Programs without such places pay nothing |
 | Something that isn't there yet | `m.miss("gs.psm 1b")`. Names of libraries, modules and devices and numbers only. **Never the program's data, its text or the names of its files:** players see this on a page (`src/wants.blood`, "What's Missing" in the menu, `--page FILE`, `--log`) and may pass it on. Kernel functions are `ee.kernel.HEX` and `iop.LIBRARY.NUMBER`, which the page turns into names |
 | A program that stops by a mistake | set `m.fault` to the reason in plain words, beside `m.stopped = true` |
 | A register that changes with time alone, such as a counter | Set `m.unsteady = true` when it is read. Loops that only wait are skipped to the next event, unless they read such a register. Everything else that a program can wait for has to change in an event |

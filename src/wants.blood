@@ -89,7 +89,7 @@ fn in_words(what: str) -> (u64, str) {
         return (1, "${iop_name(p[1], n) ?? "a function without a known name"}, number $n of the library ${p[1]}")
     }
     if what.starts_with("video.mode ") { return (3, "the video mode ${video_name((std.num.parse_u64(what.split(" ")[1]) ?? 0).to_u32())}") }
-    if what.starts_with("ee.tlb.map") { return (0, "an unusual mapping of memory (${what.split("map ")[1]})") }
+    if what.starts_with("ee.tlb.map") { return (0, "a mapping of memory that we don't follow (${what.split("map ")[1]})") }
     if what.starts_with("ee.trap") { return (0, "a trap, with which a program stops when it finds a mistake") }
     if what.starts_with("ee.break") { return (0, "a break, with which a program stops when it finds a mistake") }
     if what.starts_with("ee.address") { return (0, "an access to an address that can't be") }

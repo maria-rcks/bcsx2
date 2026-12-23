@@ -118,11 +118,17 @@ pub fn Cpu.settle_perf(mut c: Cpu) {
     }
 }
 
-/// TLBR, TLBWI, TLBWR and TLBP. Entries are kept so that a program can read them back. They don't
-/// change where an address leads: true when one asks for something else than the usual map.
+/// TLBR, TLBWI, TLBWR and TLBP. True when an entry was written.
 @overflow(wrap)
 pub fn Cpu.tlb_step(mut c: Cpu, what: u32) -> bool {
-    let i = if what == 6 { 47u32 } else { c.cop0[0] & 63 }
+    let i = c.cop0[0] & 63
+    if what == 6 {
+        // Any entry behind the wired ones. The console counts down with every instruction. Here each write takes the next.
+        let wired = c.cop0[6] & 63
+        i = c.cop0[1] & 63
+        if i > 47 || i < wired { i = 47 }
+        c.cop0[1] = if i <= wired { 47 } else { i - 1 }
+    }
     if what == 8 {
         c.cop0[0] = 0x80000000
         for k in 0u32..48u32 {
@@ -143,19 +149,10 @@ pub fn Cpu.tlb_step(mut c: Cpu, what: u32) -> bool {
     }
     c.tlb_put(i, [c.cop0[5], c.cop0[10], c.cop0[2], c.cop0[3]])
 }
-/// Writes entry `i`: page mask, address, and the pages of its even and odd half. True when it asks for something else than
-/// the usual map.
-@overflow(wrap)
+/// Writes entry `i`: page mask, address, and the pages of its even and odd half. Behind it goes `Machine.follow_maps`.
 pub fn Cpu.tlb_put(mut c: Cpu, i: u32, x: [u32; 4]) -> bool {
     for k in 0u64..4u64 { c.tlb[(i % 48).to_u64() * 4 + k] = x[k] }
-    // Usual: the page of the same physical number, in RAM, a mirror of it, or the devices.
-    let even = x[2]
-    if (even & 2) == 0 || (even >> 31) != 0 { return false }
-    let physical = ((even >> 6) & 0xfffff) << 12
-    let virtual = x[1] & 0xffffe000
-    if virtual == 0xffff8000 && physical == 0x78000 { return false }
-    let same = virtual & if (virtual >> 28) == 2 || (virtual >> 28) == 3 { 0x0fffffff } else { 0x1fffffff }
-    physical != same
+    true
 }
 /// The entry whose address is that of `high`, or 48.
 @overflow(wrap)

@@ -1,0 +1,97 @@
+/// The program's own places in the address space. The main processor finds memory through 48 entries, and the usual ones show RAM,
+/// the scratchpad and the devices where `Mem.usual_at` and `io.blood` look for them. A program can write others.
+///
+/// **Nobody pays for that but such a program.** The console's addresses are a map of the host's memory anyway, so another place for RAM
+/// is one more view of the same memory in it, and translated code reads it like any other. What doesn't fit the host's pages, and devices
+/// at other places, are looked up here. Translated code gets there by a fault, as for every device. An entry that would put
+/// something else where usually memory or a device is isn't followed, only noted.
+namespace bcsx2
+
+// At `Mem.views`: how many there are, the file that holds the memory, and then for each its first address, its size, where it leads on
+// the console, whether the host has a view of it, and its address in the host, or 0 for a device.
+const VIEW: u64 = 24
+const VIEWS_MOST: u32 = 96
+const VIEWS_AT: u64 = 16
+
+/// The host address of `address` in a place that the program made, or 0.
+@overflow(wrap)
+fn Mem.view_at(m: Mem, address: u32) -> u64 needs { std.Unsafe } {
+    for i in 0u32..peek32(m.views) {
+        let v = m.views + VIEWS_AT + i.to_u64() * VIEW
+        let from = address - peek32(v)
+        if from < peek32(v + 4) { return if peek64(v + 16) == 0 { 0 } else { peek64(v + 16) + from.to_u64() } }
+    }
+    0
+}
+/// The usual address of the device at `address`.
+@overflow(wrap)
+pub fn Mem.device_at(m: Mem, address: u32) -> u32 needs { std.Unsafe } {
+    for i in 0u32..peek32(m.views) {
+        let v = m.views + VIEWS_AT + i.to_u64() * VIEW
+        let from = address - peek32(v)
+        if from < peek32(v + 4) { return peek32(v + 8) + from }
+    }
+    address
+}
+/// Whether anything is at `address`: memory, a device, or a place that the program made.
+pub fn Mem.anything_at(m: Mem, address: u32) -> bool needs { std.Unsafe } {
+    let top = address >> 29
+    m.at(address) != 0 || top == 0 || top == 4 || top == 5 || m.device_at(address) != address
+}
+
+/// Goes through all entries after one was written, and makes the places that aren't usual.
+@overflow(wrap)
+pub fn Machine.follow_maps(mut m: Machine) needs { std.Unsafe, Host } {
+    let mac = std.os.target() is .MacOs
+    let page: u32 = if mac { 0x4000 } else { 0x1000 }
+    let table = m.mem.views
+    let fd = peek32(table + 4).to_i32()
+    let before = peek32(table)
+    for i in 0u32..before {
+        let v = table + VIEWS_AT + i.to_u64() * VIEW
+        if peek32(v + 12) != 0 { let _ = Host.map(m.mem.base + peek32(v).to_u64(), peek32(v + 4).to_u64(), 0, if mac { 0x1012 } else { 0x4032 }, -1, 0) }
+    }
+    let n: u32 = 0
+    for i in 0u64..48u64 {
+        // Two pages of the same size lie behind each other.
+        let size = ((m.cpu.tlb[i * 4] | 0x1fff) + 1) >> 1
+        let high = m.cpu.tlb[i * 4 + 1] & ~(size * 2 - 1)
+        for half in 0u32..2u32 {
+            let low = m.cpu.tlb[i * 4 + 2 + half.to_u64()]
+            // The scratchpad is one piece of 16 KiB, and the first half says so for both.
+            let pad = (m.cpu.tlb[i * 4 + 2] >> 31) != 0
+            if (low & 2) == 0 || (pad && half == 1) { continue }
+            let at = high + half * size
+            let long = if pad { PAD_SIZE.to_u32() } else { size }
+            let to = if pad { 0x70000000u32 } else { (((low >> 6) & 0xfffff) << 12) & ~(size - 1) }
+            if is_usual(at, to) { continue }
+            let host = m.mem.usual_at(to)
+            let taken = at >> 29
+            if m.mem.usual_at(at) != 0 || taken == 0 || taken == 4 || taken == 5 || n == VIEWS_MOST || (host == 0 && to >= 0x20000000) {
+                m.miss("ee.tlb.map ${hex(at)} to ${hex(to)}")
+                continue
+            }
+            let v = table + VIEWS_AT + n.to_u64() * VIEW
+            poke32(v, at)
+            poke32(v + 4, long)
+            poke32(v + 8, to)
+            poke64(v + 16, host)
+            // Where it lies in the file, when the host's pages allow a view of it.
+            let file: u64 = if pad { RAM_SIZE } else if to < RAM_SIZE.to_u32() { to.to_u64() } else { RAM_SIZE + PAD_SIZE + (to & 0x1fffff).to_u64() }
+            let fits = host != 0 && ((at | long) & (page - 1)) == 0 && (file & (page - 1).to_u64()) == 0 && (pad || to >= RAM_SIZE.to_u32() || to.to_u64() + long.to_u64() <= RAM_SIZE)
+            let shown = fits && Host.map(m.mem.base + at.to_u64(), long.to_u64(), 3, 0x11, fd, file.to_i64()) == m.mem.base + at.to_u64()
+            poke32(v + 12, if shown { 1 } else { 0 })
+            n += 1
+        }
+    }
+    poke32(table, n)
+    // Code that was read through a place that is gone may be other code now.
+    if n + before > 0 { m.code_changed() }
+}
+
+/// Whether the usual map shows `to` at `at` too: the same number, in one of its mirrors.
+fn is_usual(at: u32, to: u32) -> bool {
+    if at >= 0xffff8000 { return to == 0x78000 + (at & 0x7fff) }
+    if (at >> 28) == 7 { return to == at }
+    to == at & if (at >> 28) == 2 || (at >> 28) == 3 { 0x0fffffff } else { 0x1fffffff }
+}
