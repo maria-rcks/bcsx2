@@ -51,7 +51,7 @@ pub fn Machine.new(mem: Mem) -> Machine {
     let io: Vec<u32> = []
     for _i in 0..16384 { io.push(0) }
     Machine {
-        mem, io: move io, kernel: Kernel.new(), sif: Sif { waiting: [], open: [] },
+        gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), sif: Sif { waiting: [], open: [] },
         missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
     }
 }
