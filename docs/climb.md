@@ -1,43 +1,11 @@
-# The climb of the software renderer
+# Climbing: the main processor
 
-Every change has to leave all recordings and 40 tapes of random commands bit for bit the same as `bcsx2 play --simple`, which draws one pixel at a time. Measured are user cycles (`perf stat -e cycles:u`) on a 4-core AMD EPYC VM, old and new in turn. The first change was still measured in time, which drifts by 60% there. The same program differs from itself by up to 9% in the lowest of 3 rounds, and by 2 to 7% in the mean of the fastest quarter of 16 to 20 short runs, because every process gets other memory pages. A win has to be larger than that. One tape is 61 fields.
+What was tried to make its translated code faster, and what it brought. The graphics and vector parts keep their own lists. Measured on a cloud machine with 4 cores of an AMD EPYC 9555P, middle of 9 runs, whole program with its start. Two runs of the same program differ by about 3%.
 
-No opponent has been measured yet.
+| Tried | Row | Before | After | Kept |
+|---|---|---|---|---|
+| Starting point (`bench/ee-float.elf`) | floats | | 85.8 million cycles | |
+| Cut the operands of a sum without a branch, both alike, instead of finding the smaller one first | floats | 85.8 | 78.5 | yes |
+| Test a result for "too large" and "too small" with one comparison | floats | 78.5, 279.8 million instructions | 78.6, 262.1 million instructions | yes: no faster, but less code |
 
-On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217 ms, the cube in 219 and the textured cube in 239, every field the same as on Linux.
-
-## Kept
-
-| Change | Before and after |
-|---|---|
-| Collect a primitive's pixels and run each step over all of them, with 8 at a time in vectors | teapot 415 to 223 ms, textured cube 501 to 143, gsKit `basic` 693 to 178, `fb` 1298 to 401. 1,000 small plain sprites per field got slower: 281 to 412 |
-| Draw in blocks of 4 by 2 pixels, which are eight words in a row, for 32 and 24 bits. Use batches for primitives that end at the buffer's edge | million cycles: teapot 1323 to 1024, cube 1113 to 381, textured cube 1190 to 375, `basic` 1128 to 367, small plain sprites 2709 to 311. `font` +2%, `textures` +6% |
-| The same blocks for 16-bit pictures and depth, whose words hold two blocks each, so the row path is gone. Mipmaps with a single level count as none | `clut` 3771 to 764, `textures` 1479 to 544, `font` 393 to 172, `fb` 1283 to 803, others 1 to 10% less |
-| More cores draw, each its own strips of 16 rows (`src/gs/team.blood`) | Time for a tape in ms with 0, 1, 2 and 3 workers, best of 6 on 4 shared virtual cores: teapot 109, 85, 53, 58. Cube 33, 35, 22, 19. `clut` 135, 177, 122, 96. `fb` 108, 131, 98, 78. `textures` 64, 78, 86, 61. Small plain sprites 46, 59, 40, 25. The first worker only replaces the thread that prepares |
-| Upload a row at a time, with the format chosen once per row | cycles without workers: `clut` -14%, `fb` -12% |
-| Uploads over memory in use go onto the ring, with their data, and the workers write them together. Meetings on the ring instead of waiting when a new picture becomes a texture | a game that uploads its whole picture as a texture (SuperTux, `bench/game.sh`): 1 wait of the main thread in 90 seconds instead of 2,119 |
-| Rectangles that take nothing but writing are written block by block | with the row above, the drawing of that game's 90 seconds takes 3.0 s instead of 11.2 with 3 workers. Main thread's time for graphics in 99 of 100 pictures, lowest of 3 runs: title 1.02 to 0.70 ms, map 0.58 to 0.17, level 1.61 to 0.76 |
-
-On an Apple M2, 3 workers are the best number: a fourth gets a slow core, and everybody waits for it. Teapot 99.5 ms alone and 38 with 3 workers, cube 46 and 17, `clut` 150 and 61, `fb` 124 and 50, small plain sprites 55 and 23.
-
-`tests/graphics/random_tape.py` makes the random tapes. With `--races` they draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits that the first version had, all of them came out wrong. The other tapes had not noticed that.
-
-## Tried and undone
-
-| Change | What happened |
-|---|---|
-| Test the depth first, drop blocks without visible pixels, and work out color, texture place and fog in a loop each, only for the rest | 2 to 6% fewer instructions in most tapes, but no difference in cycles beyond the noise: small sprites -5.6%, then -0.1%. Copying every block even when none was dropped cost 10 to 25% in flat pictures. Worth another try with scenes that hide much more |
-| Write orders for the workers field by field, only what the primitive needs, instead of copying the whole struct | no difference that the noise lets through: teapot +7%, small sprites -2% in time, and the preparing thread's own cycles between 71 and 114 million in both versions |
-
-# The climb of the vector units
-
-Measured is VU1 under full load: the vertex loop of ps2sdk's `vu1` sample with its own data, started again as soon as it ends, with XGKICK taken out so that nothing is drawn. The best of 5 rounds of 0.4 s on an 8-core VM. The same program differs from itself by less than 1%. The console does 294.9 million cycles per second. Every change has to leave the random programs of `docs/vu-recompiler.md` and all console tests as they are.
-
-No opponent has been measured yet.
-
-| Change | Million cycles per second | Of the console |
-|---|---|---|
-| Interpreter | 34 | 11% |
-| First machine code, registers in memory | 204 | 69% |
-
-The samples themselves hardly load the units. For 2 s of console time they take, on the same VM: `vu1` 0.16 s and `teapot` 0.91 s, after 5.0 and 6.1 s in the interpreters.
+What the time goes into now: it is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.
