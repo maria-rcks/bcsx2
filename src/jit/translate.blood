@@ -44,6 +44,8 @@ const AT_DIVIDER: u32 = 1872
     q_owner: [u8; 8] = [0; 8]
     q_used: [u32; 8] = [0; 8]
     q_dirty: u32 = 0
+    /// The same places can hold registers of VU0, and these are newer than its state: see cop2.blood.
+    v_dirty: u64 = 0
 }
 
 /// Code that is only reached when something unusual happens, written behind the block.

@@ -20,6 +20,61 @@ fn can_cop2(op: u32) -> bool {
 fn divides(op: u32) -> bool { (op & 0x7ff) == 0x3bc }
 fn waits_for_q(op: u32) -> bool { (op & 0x7ff) == 0x3bf }
 
+// ---- VU0's registers in ours
+//
+// They share the places for whole 128-bit registers in quad.blood.
+
+/// Added to the number of a register of VU0 where a place says whom it holds. 32 is the accumulator,
+/// which also lies behind the others in the state.
+const VU0_OWNER: u8 = 64
+const VU0_ACC: u32 = 32
+
+@overflow(wrap)
+fn Work.v_find(w: Work, r: u32) -> u64 {
+    for k in 0..Q_MOST { if w.h.q_owner[k].to_u32() == VU0_OWNER.to_u32() + r { return k } }
+    Q_MOST
+}
+/// Writes what place `k` holds of VU0 back if it is newer, and forgets it unless `keep`.
+@overflow(wrap)
+fn Work.v_release(mut w: Work, k: u64, keep: bool) {
+    let r = (w.h.q_owner[k] - VU0_OWNER).to_u32()
+    if (w.h.v_dirty >> r.to_u64()) & 1 != 0 {
+        let state = w.vu0()
+        w.a.q_put_at(w.q_host(k), state, r * 16)
+        w.h.v_dirty &= ~(1u64 << r.to_u64())
+    }
+    if !keep { w.h.q_owner[k] = 0 }
+}
+/// Our register with register `r` of VU0.
+@overflow(wrap)
+fn Work.v_read(mut w: Work, r: u32) -> u32 {
+    let state = w.vu0()
+    w.clock += 1
+    let k = w.v_find(r)
+    if k == Q_MOST {
+        k = w.q_place_for((VU0_OWNER.to_u32() + r).to_u8())
+        w.a.q_get_at(w.q_host(k), state, r * 16)
+    }
+    w.h.q_used[k] = w.clock
+    w.q_host(k)
+}
+/// Writes the fields `dest` of our register `from` into register `r` of VU0.
+@overflow(wrap)
+fn Work.v_write(mut w: Work, r: u32, dest: u32, from: u32) {
+    if r == 0 || dest == 0 { return }
+    if dest == 15 {
+        w.clock += 1
+        let k = w.v_find(r)
+        if k == Q_MOST { k = w.q_place_for((VU0_OWNER.to_u32() + r).to_u8()) }
+        w.h.q_used[k] = w.clock
+        w.a.q_mov(w.q_host(k), from)
+    } else {
+        let d = w.v_read(r)
+        w.a.q_blend_words(d, from, lanes(dest))
+    }
+    w.h.v_dirty |= 1u64 << r.to_u64()
+}
+
 // ---- Quotients
 //
 // A division is worked out at once, and its result waits beside Q for 7 cycles. How far the program
@@ -119,32 +174,46 @@ fn Work.cop2(mut w: Work, op: u32) {
         if divides(op) {
             // The divider does one at a time.
             w.q_wait()
+            let dest = (op >> 21) & 15
+            for (r, f, to) in [(rd, dest & 3, VU_DIVIDE), (rt, dest >> 2, VU_DIVIDE + 4)] {
+                let n = w.v_read(r)
+                let state = w.vu0()
+                w.a.vu_field(w.a.plan.t0, n, f)
+                w.a.word_at(true, w.a.plan.t0, state, to)
+            }
             let state = w.vu0()
             let made = VuMade { outs: [], calls: [], divides: [] }
-            w.a.vu_divide(op, state, mut made)
+            w.a.vu_call_quotient(state, mut made)
             for from in made.divides { w.vu_divided.push(from) }
             w.q_due = w.done + QUOTIENT
             return
         }
+        let u = use_of_upper(op)
+        let n = w.v_read(rd)
+        let m = if u.b_dest != 0 || u.clip { w.v_read(rt) } else { 1 }
+        let math = upper_plan(op).math
+        let held = if math == .Madd || math == .Msub || (op & 63) == 0x2e { w.v_read(VU0_ACC) } else { 0 }
         let state = w.vu0()
         let made = VuMade { outs: [], calls: [], divides: [] }
-        w.a.vu_macro(op, state, !w.vu0_flags, mut made)
-        if use_of_upper(op).mac { w.vu0_flags = true }
+        let (to, dest) = w.a.vu_calculate(op, state, n, m, held, !w.vu0_flags, mut made)
+        // Whoever leaves finds everything as it was before.
         for from in made.outs { w.f_side(from) }
         for from in made.calls { w.vu_losts.push(from) }
+        if u.mac { w.vu0_flags = true }
+        w.v_write(to, dest, 2)
         return
     }
     match rs {
         1 => {
-            let state = w.vu0()
+            let n = w.v_read(rd)
             if rt == 0 { return }
             let d = w.q_write(rt)
-            w.a.q_get_at(d, state, rd * 16)
+            w.a.q_mov(d, n)
         }
         5 => {
             let s = w.q_read(rt, 0)
-            let state = w.vu0()
-            if rd != 0 { w.a.q_put_at(s, state, rd * 16) }
+            let _ = w.vu0()
+            w.v_write(rd, 15, s)
         }
         2 => {
             // Two of the status flags are the divider's.
@@ -196,21 +265,18 @@ fn Work.gather_flags(mut w: Work, state: u32) {
 @overflow(wrap)
 fn Work.cop2_memory(mut w: Work, op: u32, rs: u32, rt: u32) {
     let imm = sx16(op.to_u16())
-    let state = w.vu0()
+    let _ = w.vu0()
     let loads = (op >> 26) == 0x36
-    if !loads { w.a.q_get_at(0, state, rt * 16) }
+    let x = if loads { 0 } else { w.v_read(rt) }
     if w.is_known(rs) { w.a.address_known((w.value(rs).to_u32() + imm) & 0xfffffff0) } else {
         let s = w.read(rs)
         w.a.address(s, imm, 1)
     }
     if !loads {
-        let at = w.a.q_store(0)
+        let at = w.a.q_store(x)
         return w.may_fault(at)
     }
     let at = w.a.q_load(0)
     w.may_fault(at)
-    if rt == 0 { return }
-    // Reading the base may have taken the place of the address.
-    let again = w.vu0()
-    w.a.q_put_at(0, again, rt * 16)
+    w.v_write(rt, 15, 0)
 }
