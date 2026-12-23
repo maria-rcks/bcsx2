@@ -24,6 +24,7 @@ namespace bcsx2
 const BATCH: u64 = 0x402000
 const MOST: u32 = 256
 const LIST: u64 = 0x440
+/// Where each block begins in memory, at the place of its first pixel.
 const FB_AT: u64 = 0
 const Z_AT: u64 = 0x440
 const RED: u64 = 0x880
@@ -110,7 +111,6 @@ fn GsPort.settle_fast(mut g: GsPort) needs { std.Unsafe } {
         g.how_sampled = d.tex.way()
     }
     g.fast = true
-    g.paired = d.fb.units == 20 && (d.zb.units == 20 || !(d.z_write || d.z_test != 1))
 }
 /// Whether a primitive that reaches up to `right`, in sixteenths, can go into batches. Behind the
 /// buffer's width, pixels are the same as others further down.
@@ -140,15 +140,18 @@ fn GsPort.texture_apart(g: GsPort, p: (u32, u32)) -> bool {
     if g.how_sampled < 2 || s.q.dx != 0.0 || s.q.dy != 0.0 { return g.how_sampled }
     let t = g.draw.tex
     if t.lod(s.q.at) <= 0 { return if t.near { 1 } else { 0 } }
-    if t.far < 2 { t.far } else { 2 }
+    t.only()
 }
 /// 0 when every pixel takes the nearest texel of the largest size, 1 when all take four, else 2.
 fn Texture.way(t: Texture) -> u32 {
     let near: u32 = if t.near { 1 } else { 0 }
     if t.fixed && t.lod_add <= 0 { return near }
-    if t.far >= 2 { return 2 }
-    if t.fixed || t.far == near { return t.far }
-    2
+    let far = t.only()
+    if t.fixed || far == near { far } else { 2 }
+}
+/// What smaller texels are drawn with, 0 or 1, or 2 if there is more than one size.
+@inline fn Texture.only(t: Texture) -> u32 {
+    if t.far < 2 { t.far } else if t.levels > 0 { 2 } else if t.far >= 4 { 1 } else { 0 }
 }
 
 /// Lists where the texture's rows begin, if it isn't the same as before.
@@ -164,8 +167,8 @@ fn GsPort.settle_rows(mut g: GsPort) needs { std.Unsafe } {
     for y in 0u32..rows { poke32(to + y.to_u64() * 4, t.l.line(t.base[0], t.bw[0], y)) }
 }
 
-/// In pictures and depth buffers of 32 and 24 bits, eight words in a row are a block of 4 by 2
-/// pixels. These are their places in the block.
+/// Eight words in a row are a block of 4 by 2 pixels, or two such blocks with 16 bits each. These
+/// are the pixels' places in the block.
 @inline fn block_x() -> simd<i32, 8> { std.simd.i32x8.from_array([0, 1, 0, 1, 2, 3, 2, 3]) }
 @inline fn block_y() -> simd<i32, 8> { std.simd.i32x8.from_array([0, 0, 1, 1, 0, 0, 1, 1]) }
 
@@ -185,7 +188,7 @@ fn GsPort.settle_rows(mut g: GsPort) needs { std.Unsafe } {
 /// For values up to 255 the lower 32 bits are enough.
 @inline @overflow(wrap) fn Plane.short_ramp(p: Plane) -> simd<i32, 8> { vs(p.dx.to_i32()) * block_x() + vs(p.dy.to_i32()) * block_y() }
 
-/// What `collect_pair` needs of a primitive, worked out once.
+/// What `collect` needs of a primitive, worked out once.
 @derive(Copy) struct Ramps {
     r: simd<i32, 8>, g: simd<i32, 8>, b: simd<i32, 8>, a: simd<i32, 8>, f: simd<i32, 8>
     z: Ramp, u: Ramp, v: Ramp
@@ -203,7 +206,7 @@ const NO_PIXELS: (i32, i32) = (4096, -1)
 /// Adds what lies between `a.0` and `a.1` in row `y`, which is even, and between `b.0` and `b.1` in
 /// the next.
 @overflow(wrap)
-fn GsPort.collect_pair(mut g: GsPort, s: Shape, ramps: Ramps, y: i32, a: (i32, i32), b: (i32, i32)) needs { std.Unsafe } {
+fn GsPort.collect(mut g: GsPort, s: Shape, ramps: Ramps, y: i32, a: (i32, i32), b: (i32, i32)) needs { std.Unsafe } {
     let from = (if a.0 < b.0 { a.0 } else { b.0 }) & ~3
     let to = if a.1 > b.1 { a.1 } else { b.1 }
     if to < from { return }
@@ -221,6 +224,12 @@ fn GsPort.collect_pair(mut g: GsPort, s: Shape, ramps: Ramps, y: i32, a: (i32, i
     let first = std.simd.i32x8.from_array([a.0, a.0, b.0, b.0, a.0, a.0, b.0, b.0])
     let last = std.simd.i32x8.from_array([a.1, a.1, b.1, b.1, a.1, a.1, b.1, b.1])
     let down = fs(y.to_f32()) + std.simd.f32x8.from_array([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]) - fs(s.y0)
+    // A block is as wide as the pattern, which has 4 rows.
+    let more = if g.draw.dither {
+        let by = g.draw.dither_by
+        let k = ((y & 2) * 4).to_u64()
+        std.simd.i32x8.from_array([by[k], by[k + 1], by[k + 4], by[k + 5], by[k + 2], by[k + 3], by[k + 6], by[k + 7]])
+    } else { vs(0) }
     let red = s.r.of(from, y)
     let green = s.g.of(from, y)
     let blue = s.b.of(from, y)
@@ -237,6 +246,7 @@ fn GsPort.collect_pair(mut g: GsPort, s: Shape, ramps: Ramps, y: i32, a: (i32, i
         let place = vs(x) + block_x()
         vput(at + DRAWN, pick(place >= first, pick(place <= last, vs(0 - 1), vs(0)), vs(0)))
         poke32(at + FB_AT, fb_row + peek32(fb_x + xs))
+        if g.draw.dither { vput(at + MORE, more) }
         if deep {
             poke32(at + Z_AT, z_row + peek32(z_x + xs))
             vput(at + DEPTH, ramps.z.from(z, 24))
@@ -276,77 +286,6 @@ fn GsPort.collect_pair(mut g: GsPort, s: Shape, ramps: Ramps, y: i32, a: (i32, i
     }
 }
 
-/// How a value goes from pixel to pixel: its whole and its broken part, with `bits` behind the point.
-@inline @overflow(wrap) fn spread_out(p: Plane, x: i32, y: i32, bits: i64) -> simd<i32, 8> {
-    let at = p.of(x, y)
-    let mask = (1i64 << bits) - 1
-    let broken = vs((at & mask).to_i32()) + vs((p.dx & mask).to_i32()) * steps()
-    vs((at >> bits).to_i32()) + vs((p.dx >> bits).to_i32()) * steps() + (broken >> vs(bits.to_i32()))
-}
-/// The same for values up to 255, where the upper 8 of 32 bits are enough.
-@inline @overflow(wrap) fn spread_small(p: Plane, x: i32, y: i32) -> simd<u32, 8> {
-    (us(p.of(x, y).to_u32()) + us(p.dx.to_u32()) * std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])) >> us(24)
-}
-
-/// Adds pixels `from` to `to` of row `y` to the batch.
-@overflow(wrap)
-fn GsPort.collect(mut g: GsPort, s: Shape, y: i32, from: i32, to: i32) needs { std.Unsafe } {
-    let skip = g.draw.skip
-    if skip >= 2 && ((y & 1) == 1) == (skip == 3) { return }
-    let mode = g.draw.mode
-    let tables = g.vram + X_TABLES
-    let fb_x = tables + g.draw.fb.kind() * 8192
-    let z_x = tables + g.draw.zb.kind() * 8192
-    let fb_row = vs(g.draw.fb.line(g.draw.fb_base, g.draw.bw, y.to_u32()).to_i32())
-    let z_row = vs(g.draw.zb.line(g.draw.z_base, g.draw.bw, y.to_u32()).to_i32())
-    let deep = g.draw.z_test != 1 || g.draw.z_write
-    let smooth = (mode & SMOOTH) != 0
-    let textured = (mode & TEXTURED) != 0
-    let fogged = (mode & FOGGED) != 0
-    let dither = g.draw.dither
-    let down = y.to_f32() - s.y0
-    g.count.pixels += (to - from + 1).to_u64()
-    let x = from
-    while x <= to {
-        if g.held == MOST { g.finish_batch(s) }
-        let n = to - x + 1
-        if n > 8 { n = 8 }
-        // The lists have room for a whole vector behind the last pixel.
-        if n > (MOST - g.held).to_i32() { n = (MOST - g.held).to_i32() }
-        let at = g.vram + BATCH + g.held.to_u64() * 4
-        let xs = (x.to_u32() & 2047).to_u64() * 4
-        vput(at + FB_AT, fb_row + vget(fb_x + xs))
-        if deep {
-            vput(at + Z_AT, z_row + vget(z_x + xs))
-            vput(at + DEPTH, spread_out(s.z, x, y, 24))
-        }
-        if smooth {
-            uput(at + RED, spread_small(s.r, x, y))
-            uput(at + GREEN, spread_small(s.g, x, y))
-            uput(at + BLUE, spread_small(s.b, x, y))
-            uput(at + ALPHA, spread_small(s.a, x, y))
-        }
-        if fogged { uput(at + FOG, spread_small(s.f, x, y)) }
-        if textured {
-            if (mode & STRAIGHT) != 0 {
-                vput(at + TEX_U, spread_out(s.u, x, y, 12))
-                vput(at + TEX_V, spread_out(s.v, x, y, 12))
-            } else {
-                let across = fs(x.to_f32()) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) - fs(s.x0)
-                fput(at + TEX_S, fs(s.s.at + s.s.dy * down) + fs(s.s.dx) * across)
-                fput(at + TEX_T, fs(s.t.at + s.t.dy * down) + fs(s.t.dx) * across)
-            }
-            let across = fs(x.to_f32()) + std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]) - fs(s.x0)
-            fput(at + TEX_Q, fs(s.q.at + s.q.dy * down) + fs(s.q.dx) * across)
-        }
-        if dither {
-            for i in 0i32..8i32 { poke32(at + MORE + i.to_u64() * 4, g.draw.dither_by[(((y & 3) * 4) + ((x + i) & 3)).to_u64()].to_u32()) }
-        }
-        g.held += n.to_u32()
-        x += n
-    }
-}
-
 /// Draws what was collected. `s` is the primitive that it belongs to.
 @overflow(wrap)
 fn GsPort.finish_batch(mut g: GsPort, s: Shape) needs { std.Unsafe } {
@@ -356,7 +295,7 @@ fn GsPort.finish_batch(mut g: GsPort, s: Shape) needs { std.Unsafe } {
     let at = g.vram + BATCH
     let end = at + ((n + 7) & 0x1f8) * 4
     let mode = g.draw.mode
-    if g.draw.z_test == 1 { if !g.paired { fill(at + DRAWN, end - at, 0xffffffff) } } else if !g.test_depth(at, end) { return }
+    if g.draw.z_test != 1 && !g.test_depth(at, end) { return }
     if (mode & SMOOTH) == 0 {
         fill(at + RED, end - at, ((s.r.at >> 24) & 255).to_u32())
         fill(at + GREEN, end - at, ((s.g.at >> 24) & 255).to_u32())
@@ -396,13 +335,7 @@ fn GsPort.finish_batch(mut g: GsPort, s: Shape) needs { std.Unsafe } {
     // From here on the depth has its own mask, because a failed alpha test may write only one.
     let split = g.draw.alpha_test != 1
     if split { g.draw.test_alpha(at, end) }
-    if g.paired {
-        let p = at
-        while p < end {
-            vput(p + OLD, vget(g.vram + (peek32(p + FB_AT) & 0xffff8).to_u64() * 4))
-            p += 32
-        }
-    } else { g.draw.load(g.vram, at, n) }
+    g.draw.load(g.vram, at, end)
     if g.draw.there != 0 && g.draw.fb.bits != 24 {
         let want = vs(g.draw.there.to_i32() - 1)
         let p = at
@@ -414,18 +347,8 @@ fn GsPort.finish_batch(mut g: GsPort, s: Shape) needs { std.Unsafe } {
         }
     }
     g.draw.blend_all(at, end)
-    let mask = if split { DEEP } else { DRAWN }
-    if g.paired {
-        let p = at
-        while p < end {
-            vput(g.vram + (peek32(p + FB_AT) & 0xffff8).to_u64() * 4, vget(p + OLD))
-            p += 32
-        }
-        if g.draw.z_write { g.draw.store_blocks(g.vram, at, end, mask) }
-        return
-    }
-    g.draw.store(g.vram, at, n)
-    if g.draw.z_write { g.draw.store_depth(g.vram, at, n, mask) }
+    g.draw.store(g.vram, at, end)
+    if g.draw.z_write { g.draw.store_depth(g.vram, at, end, if split { DEEP } else { DRAWN }) }
 }
 
 @inline fn fill(at: u64, size: u64, x: u32) needs { std.Unsafe } {
@@ -448,30 +371,19 @@ fn GsPort.test_depth(g: GsPort, at: u64, end: u64) -> bool needs { std.Unsafe } 
     let any = false
     let p = at
     while p < end {
-        let old = if g.paired { uget(vram + (peek32(p + Z_AT) & 0xffff8).to_u64() * 4) } else if l.bits == 16 { gather16(vram, p + Z_AT) } else { gather32(vram, p + Z_AT) }
+        let i = peek32(p + Z_AT)
+        let old = if l.bits == 16 { halves(vram, i) } else { uget(vram + (i & 0xffff8).to_u64() * 4) }
         if l.bits == 24 { old = old & us(0xffffff) }
         let z = uget(p + DEPTH)
         z = std.simd.u32x8.select(z > most, most, z)
         let m = if test_ == 2 { z >= old } else { z > old }
-        let drawn = pick(m, vs(0 - 1), vs(0))
-        if g.paired { drawn = drawn & vget(p + DRAWN) }
+        let drawn = pick(m, vget(p + DRAWN), vs(0))
         vput(p + DRAWN, drawn)
         if (drawn != vs(0)).bitmask() != 0 { any = true }
         p += 32
     }
     any
 }
-@inline @overflow(wrap) fn gather32(vram: u64, list: u64) -> simd<u32, 8> needs { std.Unsafe } {
-    std.simd.u32x8.from_array([word(vram, list), word(vram, list + 4), word(vram, list + 8), word(vram, list + 12),
-        word(vram, list + 16), word(vram, list + 20), word(vram, list + 24), word(vram, list + 28)])
-}
-@inline fn word(vram: u64, i: u64) -> u32 needs { std.Unsafe } { peek32(vram + (peek32(i) & 0xfffff).to_u64() * 4) }
-@inline @overflow(wrap) fn gather16(vram: u64, list: u64) -> simd<u32, 8> needs { std.Unsafe } {
-    std.simd.u32x8.from_array([half(vram, list), half(vram, list + 4), half(vram, list + 8), half(vram, list + 12),
-        half(vram, list + 16), half(vram, list + 20), half(vram, list + 24), half(vram, list + 28)])
-}
-@inline fn half(vram: u64, i: u64) -> u32 needs { std.Unsafe } { peek16(vram + (peek32(i) & 0x1fffff).to_u64() * 2).to_u32() }
-
 /// S and T become U and V.
 @overflow(wrap)
 fn GsPort.divide(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
@@ -499,7 +411,7 @@ fn GsPort.divide(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
 }
 
 /// The texel at `x` in the row that begins at `row`, for each kind of format.
-@inline @overflow(wrap) fn texel_at(vram: u64, x_table: u64, kind: u32, row: u32, x: u32, pal: [u32; 256]) -> u32 needs { std.Unsafe } {
+@inline(always) @overflow(wrap) fn texel_at(vram: u64, x_table: u64, kind: u32, row: u32, x: u32, pal: [u32; 256]) -> u32 needs { std.Unsafe } {
     let i = (row & 0x7fffffff) + peek32(x_table + (row >> 31).to_u64() * 8192 + x.to_u64() * 4)
     match kind {
         0 => peek32(vram + (i & 0xfffff).to_u64() * 4)
@@ -555,7 +467,7 @@ fn GsPort.nearest(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
     }
     t.widen(at + TEXEL, end + TEXEL)
 }
-@inline @overflow(wrap)
+@inline(always) @overflow(wrap)
 fn GsPort.fetch(g: GsPort, at: u64, end: u64, kind: u32, xs: u64, ys: u64, to: u64) needs { std.Unsafe } {
     let vram = g.vram
     let table = vram + X_TABLES + g.draw.tex.l.kind() * 8192
@@ -620,7 +532,7 @@ fn GsPort.four(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
         p += 32
     }
 }
-@inline @overflow(wrap)
+@inline(always) @overflow(wrap)
 fn GsPort.fetch_four(g: GsPort, at: u64, end: u64, kind: u32) needs { std.Unsafe } {
     let vram = g.vram
     let table = vram + X_TABLES + g.draw.tex.l.kind() * 8192
@@ -695,25 +607,6 @@ fn Draw.test_alpha(d: Draw, at: u64, end: u64) needs { std.Unsafe } {
     }
 }
 
-/// The colors that are there now, as 32 bits.
-@overflow(wrap)
-fn Draw.load(d: Draw, vram: u64, at: u64, n: u64) needs { std.Unsafe } {
-    let end = at + n * 4
-    let p = at
-    if d.fb.bits == 16 {
-        while p < end {
-            let x = gather16(vram, p + FB_AT)
-            uput(p + OLD, ((x & us(0x1f)) << us(3)) | ((x & us(0x3e0)) << us(6)) | ((x & us(0x7c00)) << us(9)) | ((x & us(0x8000)) << us(16)))
-            p += 32
-        }
-        return
-    }
-    while p < end {
-        uput(p + OLD, gather32(vram, p + FB_AT))
-        p += 32
-    }
-}
-
 /// Blending, dithering, FBA and the masks: OLD becomes what will be there.
 @overflow(wrap)
 fn Draw.blend_all(d: Draw, at: u64, end: u64) needs { std.Unsafe } {
@@ -753,59 +646,67 @@ fn Draw.blend_all(d: Draw, at: u64, end: u64) needs { std.Unsafe } {
     }
 }
 
-/// Writes OLD back.
+/// The colors that are there now, as 32 bits.
 @overflow(wrap)
-fn Draw.store(d: Draw, vram: u64, at: u64, n: u64) needs { std.Unsafe } {
-    let end = at + n * 4
+fn Draw.load(d: Draw, vram: u64, at: u64, end: u64) needs { std.Unsafe } {
     let p = at
-    if d.fb.bits == 16 {
+    if d.fb.bits != 16 {
         while p < end {
-            let x = peek32(p + OLD)
-            poke16(vram + (peek32(p + FB_AT) & 0x1fffff).to_u64() * 2, (((x >> 3) & 0x1f) | ((x >> 6) & 0x3e0) | ((x >> 9) & 0x7c00) | ((x >> 16) & 0x8000)).to_u16())
-            p += 4
+            uput(p + OLD, uget(vram + (peek32(p + FB_AT) & 0xffff8).to_u64() * 4))
+            p += 32
         }
-    } else if d.fb.bits == 24 {
-        while p < end {
-            let to = vram + (peek32(p + FB_AT) & 0xfffff).to_u64() * 4
-            poke32(to, (peek32(p + OLD) & 0xffffff) | (peek32(to) & 0xff000000))
-            p += 4
-        }
-    } else {
-        while p < end {
-            poke32(vram + (peek32(p + FB_AT) & 0xfffff).to_u64() * 4, peek32(p + OLD))
-            p += 4
-        }
+        return
+    }
+    while p < end {
+        let x = halves(vram, peek32(p + FB_AT))
+        uput(p + OLD, ((x & us(0x1f)) << us(3)) | ((x & us(0x3e0)) << us(6)) | ((x & us(0x7c00)) << us(9)) | ((x & us(0x8000)) << us(16)))
+        p += 32
     }
 }
-/// Writes the depth of whole blocks where `mask` says so.
+/// Writes OLD back.
 @overflow(wrap)
-fn Draw.store_blocks(d: Draw, vram: u64, at: u64, end: u64, mask: u64) needs { std.Unsafe } {
+fn Draw.store(d: Draw, vram: u64, at: u64, end: u64) needs { std.Unsafe } {
+    let p = at
+    if d.fb.bits != 16 {
+        while p < end {
+            uput(vram + (peek32(p + FB_AT) & 0xffff8).to_u64() * 4, uget(p + OLD))
+            p += 32
+        }
+        return
+    }
+    while p < end {
+        let x = uget(p + OLD)
+        put_halves(vram, peek32(p + FB_AT), ((x >> us(3)) & us(0x1f)) | ((x >> us(6)) & us(0x3e0)) | ((x >> us(9)) & us(0x7c00)) | ((x >> us(16)) & us(0x8000)))
+        p += 32
+    }
+}
+/// Writes the depth where the list `mask` says so.
+@overflow(wrap)
+fn Draw.store_depth(d: Draw, vram: u64, at: u64, end: u64, mask: u64) needs { std.Unsafe } {
     let most = us(d.z_max)
     let kept = us(~d.z_max)
     let p = at
     while p < end {
-        let to = vram + (peek32(p + Z_AT) & 0xffff8).to_u64() * 4
         let z = uget(p + DEPTH)
-        let old = uget(to)
-        let new = std.simd.u32x8.select(z > most, most, z) | (old & kept)
-        uput(to, std.simd.u32x8.select(vget(p + mask) != vs(0), new, old))
+        let new = std.simd.u32x8.select(z > most, most, z)
+        let here = vget(p + mask) != vs(0)
+        let i = peek32(p + Z_AT)
+        if d.zb.bits == 16 { put_halves(vram, i, std.simd.u32x8.select(here, new, halves(vram, i))) } else {
+            let to = vram + (i & 0xffff8).to_u64() * 4
+            let old = uget(to)
+            uput(to, std.simd.u32x8.select(here, new | (old & kept), old))
+        }
         p += 32
     }
 }
-@overflow(wrap)
-fn Draw.store_depth(d: Draw, vram: u64, at: u64, n: u64, mask: u64) needs { std.Unsafe } {
-    let end = at + n * 4
-    let p = at
-    while p < end {
-        if peek32(p + mask) != 0 {
-            let z = peek32(p + DEPTH)
-            if z > d.z_max { z = d.z_max }
-            let i = peek32(p + Z_AT)
-            if d.zb.bits == 16 { poke16(vram + (i & 0x1fffff).to_u64() * 2, z.to_u16()) } else {
-                let to = vram + (i & 0xfffff).to_u64() * 4
-                poke32(to, if d.zb.bits == 24 { z | (peek32(to) & 0xff000000) } else { z })
-            }
-        }
-        p += 4
-    }
+
+/// A block of 16-bit pixels. Each of its eight words also has the pixel 8 further right, in the
+/// upper half. `i` counts halves and says by its lowest bit which one is meant.
+@inline @overflow(wrap) fn halves(vram: u64, i: u32) -> simd<u32, 8> needs { std.Unsafe } {
+    (uget(vram + (i & 0x1ffff0).to_u64() * 2) >> us((i & 1) * 16)) & us(0xffff)
+}
+@inline @overflow(wrap) fn put_halves(vram: u64, i: u32, x: simd<u32, 8>) needs { std.Unsafe } {
+    let to = vram + (i & 0x1ffff0).to_u64() * 2
+    let shift = us((i & 1) * 16)
+    uput(to, (uget(to) & ~(us(0xffff) << shift)) | (x << shift))
 }

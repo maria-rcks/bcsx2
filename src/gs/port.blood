@@ -36,8 +36,6 @@ pub struct GsPort {
     /// Pixels in the batch, whether the next primitive may use it, and never when `simple`.
     pub held: u32 = 0
     pub fast: bool = false
-    /// The batch holds blocks of 4 by 2 pixels, which lie together in memory.
-    pub paired: bool = false
     pub simple: bool = false
     /// How the texture is read (`Texture.way`), and whose rows are listed, up to which.
     pub how_sampled: u32 = 2

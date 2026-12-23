@@ -302,22 +302,22 @@ fn GsPort.triangle(mut g: GsPort, a: Vertex, b: Vertex, c: Vertex) needs { std.U
     // The long edge is left when the middle vertex is right of it.
     let long_left = (q.0 - p.0).to_i64() * (r.1 - p.1).to_i64() > (r.0 - p.0).to_i64() * (q.1 - p.1).to_i64()
     let fast = g.fits(if p.0 > q.0 { if p.0 > r.0 { p.0 } else { r.0 } } else if q.0 > r.0 { q.0 } else { r.0 })
-    if fast && g.paired {
+    if fast {
         let ramps = s.ramps()
         let y = first & ~1
         while y <= last {
             let a = if y >= first { g.across(p, q, r, long_left, y) } else { NO_PIXELS }
             let b = if y < last { g.across(p, q, r, long_left, y + 1) } else { NO_PIXELS }
-            g.collect_pair(s, ramps, y, a, b)
+            g.collect(s, ramps, y, a, b)
             y += 2
         }
+        g.finish_batch(s)
     } else {
         for y in first..=last {
             let row = g.across(p, q, r, long_left, y)
-            if row.0 <= row.1 { if fast { g.collect(s, y, row.0, row.1) } else { g.row(s, y, row.0, row.1) } }
+            if row.0 <= row.1 { g.row(s, y, row.0, row.1) }
         }
     }
-    if fast { g.finish_batch(s) }
     if (g.draw.mode & EDGES) != 0 {
         for e in [(pa, pb, pc), (pb, pc, pa), (pc, pa, pb)] { g.soften(s, e.0, e.1, e.2) }
     }
@@ -423,14 +423,12 @@ fn GsPort.sprite(mut g: GsPort, a: Vertex, b: Vertex) needs { std.Unsafe } {
     }
     // All of a sprite has one color.
     g.draw.mode &= ~SMOOTH
-    if g.paired {
-        let ramps = s.ramps()
-        let y = top & ~1
-        while y <= bottom {
-            g.collect_pair(s, ramps, y, g.sprite_row(top, bottom, left, right, y), g.sprite_row(top, bottom, left, right, y + 1))
-            y += 2
-        }
-    } else { for y in top..=bottom { g.collect(s, y, left, right) } }
+    let ramps = s.ramps()
+    let y = top & ~1
+    while y <= bottom {
+        g.collect(s, ramps, y, g.sprite_row(top, bottom, left, right, y), g.sprite_row(top, bottom, left, right, y + 1))
+        y += 2
+    }
     g.finish_batch(s)
     g.draw.mode |= smooth
 }
