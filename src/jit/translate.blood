@@ -114,6 +114,8 @@ struct Work {
     pc: u32
     /// The last branch closes a loop that only waits.
     waits: bool
+    /// Loads and stores look whether their address is right.
+    strict: bool
     done: u32 = 0
     /// 8 while an instruction works on the second pair of HI and LO.
     upper: u32 = 0
@@ -456,6 +458,15 @@ fn Work.memory(mut w: Work, op: u32, rs: u32, rt: u32, imm: u32) {
     } else {
         let s = w.read(rs)
         w.a.address(s, imm, if quad { 1 } else { 0 })
+    }
+    // A program that has a function for wrong addresses gets it called. For all others this check would only cost time.
+    let odd: u32 = match which { 0x21 | 0x25 | 0x29 => 1, 0x23 | 0x27 | 0x2b | 0x31 | 0x39 => 3, 0x37 | 0x3f => 7, _ => 0 }
+    if w.strict && odd != 0 {
+        // t2 may stand for register 0 below, and with a right address it is zero again.
+        w.a.mov(w.a.plan.t2, w.a.plan.t0)
+        w.a.alu_imm(.And, w.a.plan.t2, w.a.plan.t2, odd)
+        w.a.compare_imm(w.a.plan.t2, 0)
+        w.f_unless(.Ne)
     }
     match which {
         0x28 => w.stored(.Byte, from)
@@ -827,8 +838,8 @@ const LONGEST: u32 = 128
 
 /// Translates the instructions from `pc` on. `.None` when the first one can't be.
 @overflow(wrap)
-pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: u32, waits: bool) -> Option<Translated> {
-    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], vu_losts: [], vu_divided: [], divided: [], first_join, first_site, pc, waits }
+pub fn translate(arm: bool, words: [u32], pc: u32, first_join: u32, first_site: u32, waits: bool, strict: bool) -> Option<Translated> {
+    let w = Work { a: Asm.new(arm), sides: [], joins: [], sites: [], ends: [], finds: [], losts: [], vu_losts: [], vu_divided: [], divided: [], first_join, first_site, pc, waits, strict }
     let n = words.len().to_u32()
     let i: u32 = 0
     while true {

@@ -46,6 +46,7 @@ All parts share the namespace `bcsx2`, so two parts can't both call a type `Bloc
 
 - **Whoever changes what an EE instruction does,** also in `src/ee/float.blood`, changes `src/jit/` too. `tests/compare.sh` finds the difference: it runs programs both ways in step and compares every register.
 - **`tests/before-push.sh` has to pass before anything goes to `main`,** on x86-64 and arm64. x86-64 alone once let wrong divisions through. It notes for which source it passed, and `tools/build-mac.sh` makes no package from another.
+- **Wrong addresses:** a load from an odd address is only noticed in translated code when the program has a function for it (`strict` in `translate.blood`). Without one, the interpreter stops the program and translated code goes on.
 - **A run has to be repeatable.** The comparison runs the console twice and expects the same. So nothing may depend on the host's time, on addresses of the host, or on which thread was faster.
 - **The vector units' code** lives in the same memory. `Code.visit_state` enters it with any state's address in the register where `Cpu` is otherwise, `write_code` and `connect` place and join it, and `m.jit.resets` changes when all of it was dropped.
 - **Vector operations** for both processors are in `src/jit/vector.blood`. Registers 0 to 5 are free for the length of one instruction.

@@ -243,7 +243,7 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
             break
         }
     }
-    let made = translate(m.jit.arm, words, pc, m.jit.joins.len().to_u32(), m.jit.sites.len().to_u32(), waits)
+    let made = translate(m.jit.arm, words, pc, m.jit.joins.len().to_u32(), m.jit.sites.len().to_u32(), waits, (m.kernel.exceptions[4] | m.kernel.exceptions[5]) != 0)
     let .Some(t) = made else {
         m.jit.by_pc.insert(pc, 0)
         return 0

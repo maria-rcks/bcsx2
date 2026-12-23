@@ -757,7 +757,12 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         0x7f => m.answer(RAM_SIZE)
         0x0d | 0x0e => {
             // For a missing entry of the translation (codes 2 and 3), and for the others.
-            if a0 < 16 { m.kernel.exceptions[a0.to_u64()] = a1 }
+            if a0 < 16 {
+                let strict = (m.kernel.exceptions[4] | m.kernel.exceptions[5]) != 0
+                m.kernel.exceptions[a0.to_u64()] = a1
+                // Only then translated code looks whether addresses are right.
+                if strict != ((m.kernel.exceptions[4] | m.kernel.exceptions[5]) != 0) { m.forget_all() }
+            }
             m.answer(0)
         }
         0x55 => {

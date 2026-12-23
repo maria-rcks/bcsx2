@@ -57,8 +57,10 @@ int main(void) {
 	__asm__ volatile("teq %0, $0" : : "r"(zero)); SAY("a trap goes to the program's own function, and the program goes on", code() == 13);
 	__asm__ volatile("break"); SAY("a break too", code() == 9);
 	__asm__ volatile("tne %0, $0" : : "r"(zero)); SAY("a trap that isn't taken doesn't", code() == 0);
-	__asm__ volatile("lw %0, 0(%1)" : "+r"(x) : "r"(0x100001)); int got = code();
-	printf("note  a load from an odd address: code %d, register %d. Translated code doesn't notice it yet\n", got, x);
+	__asm__ volatile("lw %0, 0(%1)" : "+r"(x) : "r"(0x100001)); SAY("a load from an odd address too, and its register stays", code() == 4 && x == 5);
+	SAY("which it was is known", bad == 0x100001);
+	static int two[2] = { 7, 7 }; __asm__ volatile("sw $0, 2(%0)" : : "r"(two)); SAY("a store to one too, and nothing is written", code() == 5 && two[0] == 7 && two[1] == 7);
+	__asm__ volatile("sw $0, 4(%0)\n\tlw %1, 0(%0)" : : "r"(two), "r"(x)); SAY("right ones go on as before", code() == 0 && two[1] == 0);
 	__asm__ volatile(".word 0x4c000000"); SAY("an unknown instruction too", code() == 10);
 	rang = 0; call(0xfc, 20, (int)ring, 80, 0, 0); wait(400);
 	SAY("interrupts come again afterwards", rang == 80);
