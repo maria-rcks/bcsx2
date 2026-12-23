@@ -94,7 +94,7 @@ const R32_UINT: u64 = 53
 const NOTHING: Obj = Obj { raw: 0 }
 
 /// How often, and the card's own time in nanoseconds. Then the pipelines made for states, and the time that took.
-@derive(Copy) pub struct CardCount { pub passes: u64 = 0, pub commits: u64 = 0, pub uploads: u64 = 0, pub ns: u64 = 0, pub pipelines: u64 = 0, pub building: u64 = 0 }
+@derive(Copy) pub struct CardCount { pub passes: u64 = 0, pub commits: u64 = 0, pub uploads: u64 = 0, pub ns: u64 = 0, pub pipelines: u64 = 0, pub building: u64 = 0, pub failed: u64 = 0 }
 
 /// The pipeline for a kind of primitives with a state's key.
 @derive(Copy) struct Made { key: u64, kind: u32, pipeline: Obj }
@@ -177,7 +177,12 @@ fn Gpu.made_for(mut c: Gpu, memory: u64, key: u64, kind: u32) -> Obj needs { std
             }
         }
         // Whatever is wrong with this one, the one for everything draws the same.
-        if key != 0 { return c.made_for(memory, 0, kind) }
+        if key != 0 {
+            let other = c.made_for(memory, 0, kind)
+            c.count.failed += 1
+            c.made.push(Made { key, kind, pipeline: other })
+            return other
+        }
     }
     NOTHING
 }

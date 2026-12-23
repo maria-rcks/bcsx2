@@ -103,7 +103,7 @@ fn play_all(at: u64, begin: u64, size: u64, times: u64, only: u64, sums: bool, s
         }
         let spent: u64 = 0
         let fields: u64 = 0
-        let before: [u64; 7] = if g.card { g.card_did() } else { [0; 7] }
+        let before: [u64; 8] = if g.card { g.card_did() } else { [0; 8] }
         if g.card { card_forget(memory) }
         let on = true
         while on {
@@ -144,6 +144,6 @@ fn reason(memory: u64) -> str needs { std.Unsafe } {
 }
 
 /// What the card did in this round.
-fn card_line(a: [u64; 7], b: [u64; 7]) -> str {
-    "the card: ${b[0] - a[0]} passes and ${b[2] - a[2]} uploads in ${b[1] - a[1]} command buffers, busy ${(b[3] - a[3]) / 1000} us, its worker ${(b[4] - a[4]) / 1000} us, ${b[5]} pipelines in ${b[6] / 1000} us"
+fn card_line(a: [u64; 8], b: [u64; 8]) -> str {
+    "the card: ${b[0] - a[0]} passes and ${b[2] - a[2]} uploads in ${b[1] - a[1]} command buffers, busy ${(b[3] - a[3]) / 1000} us, its worker ${(b[4] - a[4]) / 1000} us, ${b[5]} pipelines in ${b[6] / 1000} us, ${b[7]} failed"
 }

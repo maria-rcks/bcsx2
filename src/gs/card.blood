@@ -229,7 +229,7 @@ pub fn card_work(team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Me
             for k in 0u32..ARENAS { card.wait(k) }
             let busy = std.perf.now_ns() - begun - idle
             for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, card.count.uploads), (24u64, card.count.ns), (32u64, busy)] { poke64(team + CARD + 16 + i, x) }
-            for (i, x) in [(40u64, card.count.pipelines), (48u64, card.count.building)] { poke64(team + CARD + 16 + i, x) }
+            for (i, x) in [(40u64, card.count.pipelines), (48u64, card.count.building), (56u64, card.count.failed)] { poke64(team + CARD + 16 + i, x) }
             card.tell(memory)
             show(team + GRANTED, wish)
         }
@@ -707,10 +707,10 @@ fn write_prim(at: u64, j: Order, state: u32, cover: u32, turn: u32) needs { std.
 
 /// What the card did so far, when everything is drawn: passes, command buffers, uploads, nanoseconds in
 /// which it was busy, and those in which its worker was, waits for the card included. Then how many
-/// pipelines were built, and for how many nanoseconds.
-pub fn GsPort.card_did(g: GsPort) -> [u64; 7] needs { std.Unsafe } {
+/// pipelines were built, for how many nanoseconds, and how many could not be.
+pub fn GsPort.card_did(g: GsPort) -> [u64; 8] needs { std.Unsafe } {
     let at = g.team + CARD + 16
-    [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32), peek64(at + 40), peek64(at + 48)]
+    [peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32), peek64(at + 40), peek64(at + 48), peek64(at + 56)]
 }
 
 /// Before the card is opened: which of the faster ways to leave out (1 pipelines for each state,
