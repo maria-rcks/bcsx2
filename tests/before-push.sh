@@ -36,6 +36,7 @@ x64() {
     timeout 60 "$w/x64" --seconds 15 --card "$w/card" $([[ $p != *.iso ]] || echo --disc) "$p" > "$w/own" 2>/dev/null; echo "$(basename "$p"): $(grep -c '^ok' "$w/own") right"
     grep '^WRONG' "$w/own" && return 1; grep -q '^done' "$w/own" || { echo "$p didn't come to its end"; return 1; }
   done
+  tests/iop/sound-models.sh "$w/x64" || return 1
   mapfile -t all < <(elfs "$tests/tests" "$samples" bench tests/kernel tests/iop)
   tests/compare.sh "$w/x64" "${all[@]}"
 }
