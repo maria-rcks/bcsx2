@@ -57,6 +57,7 @@ pub struct Vu {
     q_soon: u32 = 0
     empty: [u32; 3] = [0; 3]
     numbers_too: [u32; 32] = VU_NUMBERS_TOO
+    masks: [u32; 40] = VU_MASKS
     /// In machine code an instruction's result stands for its flags, with 1.0 in the fields that it
     /// doesn't write. These are the ones on their way, the last that has arrived, and what all that
     /// arrived since `gather` have in common: any sign, and where any was zero.
@@ -147,11 +148,23 @@ const VU_MINUS: u32 = 1216
 const VU_FAR: u32 = 1232
 const VU_SIGNS: u32 = 1248
 const VU_ONES: u32 = 1264
-const VU_FLAGS_ON: u32 = 1280
-const VU_FLAGS_LAST: u32 = 1408
-const VU_ANY_SIGN: u32 = 1424
-const VU_ANY_ZERO: u32 = 1440
-const VU_ARRIVED: u32 = 1456
+const VU_FLAGS_ON: u32 = 1440
+const VU_FLAGS_LAST: u32 = 1568
+const VU_ANY_SIGN: u32 = 1584
+const VU_ANY_ZERO: u32 = 1600
+const VU_ARRIVED: u32 = 1616
+const VU_DIGITS: u32 = 1280
+const VU_23: u32 = 1408
+const VU_MINUS_ONE: u32 = 1424
+/// For the carry routine: where the digits of two rows stand in the second factor, one row in each half
+/// of a word, and the same one bit higher. Rows 1 and 4, 2 and 5, 3 and 6, 0 and 7.
+const VU_MASKS: [u32; 40] = [
+    0x01000004, 0x01000004, 0x01000004, 0x01000004, 0x02000008, 0x02000008, 0x02000008, 0x02000008,
+    0x04000010, 0x04000010, 0x04000010, 0x04000010, 0x08000020, 0x08000020, 0x08000020, 0x08000020,
+    0x10000040, 0x10000040, 0x10000040, 0x10000040, 0x20000080, 0x20000080, 0x20000080, 0x20000080,
+    0x40000001, 0x40000001, 0x40000001, 0x40000001, 0x80000002, 0x80000002, 0x80000002, 0x80000002,
+    23, 23, 23, 23, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff
+]
 const VU_NUMBERS: [u32; 32] = [
     8, 4, 2, 1, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7f7ffffd, 0x7fffff, 0x7fffff, 0x7fffff, 0x7fffff,
     0x800000, 0x800000, 0x800000, 0x800000, 126, 126, 126, 126, 0xffff, 0xffff, 0xffff, 0xffff,
@@ -181,16 +194,24 @@ pub fn Vu.new(which: u32) -> Vu {
 /// Starts the program at pair `pc` at time `now`.
 @overflow(wrap)
 pub fn Vu.start(mut v: Vu, pc: u32, now: u64) {
-    v.thaw()
+    // Whatever was written before has arrived by now, except for a quotient. Then the pipelines are
+    // empty, and `thaw` makes their tables if somebody needs them.
+    if !v.frozen && v.q_at == 0 {
+        v.settle()
+        v.held = VuShape {}
+        v.frozen = true
+    }
+    if v.frozen && v.held == (VuShape {}) { v.gather() } else {
+        v.thaw()
+        v.ready = [0; 128]
+        v.ready_i = [0; 16]
+        v.late = 0
+    }
     v.pc = pc & v.pairs()
     v.next = (v.pc + 1) & v.pairs()
     if now > v.time { v.time = now }
     v.running = true
     v.ending = false
-    // Whatever was written before has arrived by now.
-    v.ready = [0; 128]
-    v.ready_i = [0; 16]
-    v.late = 0
     v.released = false
     v.stopped_by = 0
 }
@@ -313,7 +334,20 @@ fn Vu.push_clip(mut v: Vu, six: u32) {
 /// Lets everything finish that is on its way, as at the end of a program.
 @overflow(wrap)
 pub fn Vu.flush(mut v: Vu) {
-    v.thaw()
+    if v.frozen {
+        v.gather()
+        let rest = v.held.rest
+        for i in 0u64..((rest >> 12) & 7).popcount().to_u64() { v.set_mac(v.bits_on(i)) }
+        let clips = ((rest >> 15) & 7).popcount()
+        if clips != 0 { v.clip = v.clip_new[(clips - 1).to_u64()] }
+        if ((rest >> 18) & 15) != 0 {
+            v.q = v.q_new
+            v.status = (v.status & 0xfcf) | v.q_flags | (v.q_flags << 6)
+        }
+        if ((rest >> 22) & 63) != 0 { v.p = v.p_new }
+        v.held = VuShape {}
+        return
+    }
     let now = v.time
     v.time = NEVER
     v.settle()
