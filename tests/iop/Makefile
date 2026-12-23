@@ -5,7 +5,7 @@ LINK = -nostdlib -r -T$(PS2SDK)/iop/startup/linkfile -Wl,-e,_start
 EE = mips64r5900el-ps2-elf-gcc -D_EE -O2 -G0 -Wall -I$(PS2SDK)/ee/include -I$(PS2SDK)/common/include -I. -L$(PS2SDK)/ee/lib -T$(PS2SDK)/ee/startup/linkfile -Wl,-zmax-page-size=128
 P = out/parts
 PARTS = part1 part2 part3 other
-all: out/loader.irx out/loader-newer.irx out/exceptions.irx out/slots.elf out/slots-mixed.elf out/slots-ps2sdk.elf out/disc-two-layers.iso
+all: out/loader.irx out/loader-newer.irx out/exceptions.irx out/slots.elf out/slots-mixed.elf out/slots-ps2sdk.elf out/sound.elf out/sound-ps2sdk.elf out/disc-two-layers.iso
 .SECONDARY:
 
 # The first 16 bytes of a module stay empty, because srxfixup takes a function at address 0 for one of another module.
@@ -14,18 +14,18 @@ $(P)/start.o:
 	echo '__asm__(".section .text; .word 0, 0, 0, 0; .previous");' | $(IOP) -x c -c - -o $@
 $(P)/%.imports.c: %.c imports.py | $(P)/start.o
 	python3 imports.py $< > $@
-$(P)/%.elf: %.c $(P)/%.imports.c say.h $(P)/start.o
+$(P)/%.whole: %.c $(P)/%.imports.c say.h $(P)/start.o
 	$(IOP) $(LINK) $(P)/start.o $< $(P)/$*.imports.c -o $@
-$(P)/part%.elf: part.c $(P)/part.imports.c say.h $(P)/start.o
+$(P)/part%.whole: part.c $(P)/part.imports.c say.h $(P)/start.o
 	$(IOP) -DV=$* $(LINK) $(P)/start.o $< $(P)/part.imports.c -o $@
 # The same as part2, but it wants version 3.2 of a library whose version is 1.
-$(P)/other.elf: part.c $(P)/part.imports.c say.h $(P)/start.o
+$(P)/other.whole: part.c $(P)/part.imports.c say.h $(P)/start.o
 	sed 's/IMPORT_TABLE(loadcore, 1, .*)/IMPORT_TABLE(loadcore, 3, 2)/' $(P)/part.imports.c > $(P)/other.imports.c
 	$(IOP) -DV=2 $(LINK) $(P)/start.o $< $(P)/other.imports.c -o $@
-$(P)/loader.elf: IOP += -DFROM='"parts"'
-$(P)/loader-newer.elf: loader.c $(P)/loader.imports.c say.h $(P)/start.o
+$(P)/loader.whole: IOP += -DFROM='"parts"'
+$(P)/loader-newer.whole: loader.c $(P)/loader.imports.c say.h $(P)/start.o
 	$(IOP) -DFROM='"newer"' $(LINK) $(P)/start.o $< $(P)/loader.imports.c -o $@
-$(P)/%.irx: $(P)/%.elf
+$(P)/%.irx: $(P)/%.whole
 	srxfixup --rb --irx1 -o $@ $<
 
 out/newer/%.irx: $(P)/%.irx newer.py
@@ -40,7 +40,7 @@ out/exceptions.irx: $(P)/exceptions.irx
 ROM = "rom0:XSIO2MAN", "rom0:XMTAPMAN", "rom0:XPADMAN", "rom0:XMCMAN", "rom0:XMCSERV"
 MIXED = "rom0:XSIO2MAN", "host:parts/freemtap.irx", "host:parts/freepad.irx", "host:parts/mcman.irx", "host:parts/mcserv.irx"
 OWN = "host:parts/freesio2.irx", "host:parts/freemtap.irx", "host:parts/freepad.irx", "host:parts/mcman.irx", "host:parts/mcserv.irx"
-SDK = freesio2 freemtap freepad mcman mcserv
+SDK = freesio2 freemtap freepad mcman mcserv freesd
 $(SDK:%=$(P)/%.irx): $(P)/start.o
 	cp $(PS2SDK)/iop/irx/$(@F) $@
 SLOTS = $(EE) $< -o $@ -lmtap -lpadx -lmc
@@ -50,6 +50,10 @@ out/slots-mixed.elf: slots.c say.h $(SDK:%=$(P)/%.irx)
 	$(SLOTS) -DDRIVERS='$(MIXED)'
 out/slots-ps2sdk.elf: slots.c say.h $(SDK:%=$(P)/%.irx)
 	$(SLOTS) -DDRIVERS='$(OWN)'
+out/sound.elf: start.c say.h $(P)/sound.irx
+	$(EE) $< -o $@ -DMODULES='"rom0:LIBSD", "host:parts/sound.irx"'
+out/sound-ps2sdk.elf: start.c say.h $(P)/sound.irx $(P)/freesd.irx
+	$(EE) $< -o $@ -DMODULES='"host:parts/freesd.irx", "host:parts/sound.irx"'
 $(P)/disc/MAIN.ELF: disc-ee.c say.h
 	mkdir -p $(P)/disc
 	$(EE) $< -o $@ -lcdvd
