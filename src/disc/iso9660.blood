@@ -83,27 +83,76 @@ fn bare(s: str) -> str {
     out
 }
 
-fn Machine.disc_root(mut m: Machine) -> Option<(u32, u32)> needs { std.Unsafe, Host } {
+/// Where the second layer of a DVD begins, or 0 when it has only one. The image goes on with it right behind the first,
+/// and that one's file system says how long it is.
+@overflow(wrap)
+pub fn Machine.disc_second(mut m: Machine) -> u32 needs { std.Unsafe, Host } {
+    if m.iop.disc.empty() || m.iop.disc.image[0].cd { return 0 }
+    if m.iop.disc.image[0].looked { return m.iop.disc.image[0].second }
+    m.iop.disc.image[0].looked = true
+    let sectors = m.iop.disc.image[0].sectors
+    let first = m.disc_bytes(16, 0, 2048)
+    let long = u32_at(first, 80)
+    for at in [long, long.wrapping_sub(16), long + 16] {
+        if at > 16 && at < sectors - 1 && m.volume_at(at) {
+            m.iop.disc.image[0].second = at
+            return at
+        }
+    }
+    // More than fits on one layer. Its second one isn't smaller than a third of the disc.
+    if sectors > 2295104 {
+        let at = sectors / 3
+        while at < sectors - 1 {
+            if m.volume_at(at) {
+                m.iop.disc.image[0].second = at
+                return at
+            }
+            at += 1
+        }
+        m.miss("iop.disc.layer")
+    }
+    0
+}
+/// Whether a file system begins with sector `at`.
+fn Machine.volume_at(mut m: Machine, at: u32) -> bool needs { std.Unsafe, Host } {
+    let d = m.disc_bytes(at, 0, 8)
+    d.len() == 8 && d[0] == 1 && d[1] == 'C' && d[2] == 'D' && d[3] == '0' && d[4] == '0' && d[5] == '1'
+}
+/// Where sector `lsn` lies as programs count: for them the second layer has 16 sectors more at its beginning.
+pub fn Machine.disc_place(mut m: Machine, lsn: u32) -> u32 needs { std.Unsafe, Host } {
+    let second = m.disc_second()
+    if second != 0 && lsn >= second && lsn >= 16 { lsn - 16 } else { lsn }
+}
+
+/// The first sector and the size of the main folder. That of the second layer's file system with `base`, which is where
+/// its sector 0 would be.
+@overflow(wrap)
+fn Machine.disc_root(mut m: Machine, base: u32) -> Option<(u32, u32)> needs { std.Unsafe, Host } {
     if m.iop.disc.empty() { return .None }
-    let d = m.disc_bytes(16, 0, 2048)
+    let d = m.disc_bytes(base + 16, 0, 2048)
     if d.len() < 2048 || d[1] != 'C' || d[2] != 'D' || d[3] != '0' || d[4] != '0' || d[5] != '1' { return .None }
     .Some((u32_at(d, 158), u32_at(d, 166)))
 }
 
 /// Finds a file or folder: its first sector, its size, and whether it is a folder.
 pub fn Machine.disc_find(mut m: Machine, path: str) -> Option<(u32, u32, bool)> needs { std.Unsafe, Host } {
-    let .Some(e) = m.disc_look(path) else { return .None }
+    let .Some(e) = m.disc_look(path, false) else { return .None }
     .Some((e.lsn, e.size, e.folder))
 }
-fn Machine.disc_look(mut m: Machine, path: str) -> Option<Entry> needs { std.Unsafe, Host } {
-    let .Some((lsn, size)) = m.disc_root() else { return .None }
+/// Looks a path up. On the second layer the sector is the one by which programs know it.
+@overflow(wrap)
+fn Machine.disc_look(mut m: Machine, path: str, second: bool) -> Option<Entry> needs { std.Unsafe, Host } {
+    let at = if second { m.disc_second() } else { 0 }
+    if second && at < 16 { return .None }
+    let base = if second { at - 16 } else { 0 }
+    let .Some((lsn, size)) = m.disc_root(base) else { return .None }
     let here = Entry { name: "", lsn, size, folder: true, date: [0; 8] }
     for part in path.replace("\\", "/").split("/") {
         let want = upper(bare(part))
         if want.is_empty() || want == "." { continue }
         if !here.folder { return .None }
         let found = false
-        for e in m.disc_folder(here.lsn, here.size) {
+        for e in m.disc_folder(here.lsn + base, here.size) {
             if upper(bare(e.name)) == want {
                 here = Entry { name: e.name.clone(), lsn: e.lsn, size: e.size, folder: e.folder, date: e.date }
                 found = true
@@ -112,6 +161,7 @@ fn Machine.disc_look(mut m: Machine, path: str) -> Option<Entry> needs { std.Uns
         }
         if !found { return .None }
     }
+    here.lsn += at
     .Some(move here)
 }
 pub fn Machine.disc_list(mut m: Machine, lsn: u32, size: u32) -> Vec<Listed> needs { std.Unsafe, Host } {
@@ -136,7 +186,7 @@ pub fn Machine.disc_listing(mut m: Machine) -> std.bytes.Bytes needs { std.Unsaf
     let out = std.bytes.Bytes.new()
     out.push_str("${if m.iop.disc.kind() == 0x12 { "CD" } else { "DVD" }}, ${m.iop.disc.sectors()} sectors\n")
     let folders: Vec<(str, u32, u32)> = []
-    if m.disc_root() is .Some(r) { folders.push(("", r.0, r.1)) }
+    if m.disc_root(0) is .Some(r) { folders.push(("", r.0, r.1)) }
     let i: u64 = 0
     while i < folders.len() && i < 10000 {
         let (path, lsn, size) = folders[i].clone()

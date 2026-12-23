@@ -11,6 +11,8 @@ pub struct CdLibrary {
     stream_room: u32 = 16
     stream_taken: u64 = 0
     stream_since: u64 = 0
+    /// How many blocks of its settings a program has opened, and whether to change them.
+    config_blocks: u32 = 0
     /// Parts of a read that goes to several places.
     chain: Vec<(u32, u32, u32)>
 }
@@ -20,12 +22,12 @@ fn from_bcd(x: u32) -> u32 { ((x >> 4) & 15) * 10 + (x & 15) }
 fn pattern_size(mode: u32) -> u32 { match (mode >> 16) & 0xff { 1 => 2328, 2 => 2340, _ => 2048 } }
 
 /// In an interrupt, after a job of the drive: wakes who waits, and tells the module's function.
-fn Machine.disc_tells(mut m: Machine) needs { std.Unsafe } {
+fn Machine.disc_tells(mut m: Machine) needs { std.Unsafe, Host } {
     if m.iop.disc.busy() { return }
     if m.iop.k.services.cd.chain.len() > 0 && m.iop.disc.error == 0 {
         let (lsn, count, to) = m.iop.k.services.cd.chain[0]
         let _ = m.iop.k.services.cd.chain.remove(0) ?? (0u32, 0u32, 0u32)
-        return m.disc_begin(Job { reason: 1, lsn, left: count, to: to & 0x1ffffff, taker: if (to & 1) != 0 { Taker.Iop } else { Taker.Ee } })
+        return m.disc_begin(Job { reason: 1, lsn: m.disc_place(lsn), left: count, to: to & 0x1ffffff, taker: if (to & 1) != 0 { Taker.Iop } else { Taker.Ee } })
     }
     m.iop.k.services.cd.chain.clear()
     m.threads_wake(ON_DISC, 0)
@@ -43,7 +45,8 @@ fn Machine.stream_ready(m: Machine) -> u32 {
     if ahead > m.iop.k.services.cd.stream_room.to_u64() { m.iop.k.services.cd.stream_room } else { ahead.to_u32() }
 }
 @overflow(wrap)
-fn Machine.stream_from(mut m: Machine, lsn: u32) {
+fn Machine.stream_from(mut m: Machine, lsn: u32) needs { std.Unsafe, Host } {
+    let lsn = m.disc_place(lsn)
     let time = m.iop.disc.seek_time(lsn)
     m.iop.disc.spins = true
     m.iop.disc.head = lsn
@@ -81,8 +84,8 @@ fn Machine.stream_take(mut m: Machine, count: u32, to: u32, ee: bool, wait: bool
 
 /// `sceCdlFILE`: sector, size, name of 16 bytes and date.
 @overflow(wrap)
-fn Machine.disc_search(mut m: Machine, path: str, to: u32, ee: bool) -> u32 needs { std.Unsafe, Host } {
-    let .Some(e) = m.disc_look(path) else { return 0 }
+fn Machine.disc_search(mut m: Machine, path: str, to: u32, ee: bool, layer: u32) -> u32 needs { std.Unsafe, Host } {
+    let .Some(e) = m.disc_look(path, layer != 0) else { return 0 }
     let at = m.room(to, 32, ee)
     if at == 0 { return 0 }
     poke32(at, e.lsn)
@@ -102,7 +105,7 @@ fn Machine.lib_cdvdman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     let busy = m.iop.disc.busy()
     match n {
         // Another job while one runs isn't accepted.
-        5 | 6 | 7 | 15 | 38 | 40 | 62 | 66 => if busy { return m.iop_ret(0) }
+        5 | 6 | 7 | 15 | 20 | 38 | 54 | 62 | 66 | 114 => if busy { return m.iop_ret(0) }
         _ => {}
     }
     match n {
@@ -114,17 +117,21 @@ fn Machine.lib_cdvdman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             m.disc_begin(Job { reason: 5 })
             m.iop_ret(1)
         }
-        6 | 62 => {
-            m.disc_begin(Job { reason: 1, lsn: a0, left: a1, to: a2, bytes: pattern_size(if a3 != 0 { m.iop_word(a3) } else { 0 }) })
+        6 | 62 | 114 => {
+            m.disc_begin(Job { reason: 1, lsn: m.disc_place(a0), left: a1, to: a2, bytes: pattern_size(if a3 != 0 { m.iop_word(a3) } else { 0 }) })
             m.iop_ret(1)
         }
         7 => {
-            m.disc_begin(Job { reason: 4, lsn: a0 })
+            m.disc_begin(Job { reason: 4, lsn: m.disc_place(a0) })
             m.iop_ret(1)
         }
         8 => m.iop_ret(m.iop.disc.error)
+        9 | 19 => {
+            m.iop_ret(if m.toc_write(m.room(a0, 1024, false), 1024) { 1 } else { 0 })
+            m.iop_pause(m.disc_cost(0, 1), Frame { after: .Answer })
+        }
         10 => {
-            let x = m.disc_search(m.iop_text(a1, 256), a0, false)
+            let x = m.disc_search(m.iop_text(a1, 256), a0, false, 0)
             m.iop_ret(x)
             m.iop_pause(m.disc_cost(16, 3), Frame { after: .Answer })
         }
@@ -155,18 +162,117 @@ fn Machine.lib_cdvdman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             m.iop_set_word(a1, bcd(t / 4500).to_u32() | (bcd(t / 75 % 60).to_u32() << 8) | (bcd(t % 75).to_u32() << 16))
             m.iop_ret(a1)
         }
+        // A sector of a DVD with what stands around it: 2064 bytes.
+        20 => {
+            if m.iop.disc.kind() != 0x14 { return m.iop_ret(0) }
+            m.disc_begin(Job { reason: 1, lsn: a0, left: a1, to: a2, bytes: 2064, dvd: true })
+            m.iop_ret(1)
+        }
         21 => m.iop_ret(1)
-        22 | 80 => {
+        // Numbers of its own that every console has: 8 bytes, and whether it went well.
+        22 | 41 => {
+            let out = if n == 22 { m.disc_s(0x12, []) } else { m.disc_s(3, [0x45]) }
+            m.iop_put(a0, out[1..9])
+            if a1 != 0 { m.iop_set_word(a1, out[0].to_u32()) }
+            m.iop_ret(1)
+        }
+        // Nobody can write those here.
+        23 | 42 | 65 => {
+            if a1 != 0 { m.iop_set_word(a1, 0x80) }
+            m.iop_ret(0)
+        }
+        80 => {
             for i in 0u32..2u32 { m.iop_set_word(a0 + i * 4, 0) }
-            if a1 != 0 && n == 22 { m.iop_set_word(a1, 0) }
             m.iop_ret(1)
         }
         24 | 51 => {
             m.iop_put(a0, m.disc_clock())
             m.iop_ret(1)
         }
-        28 => m.iop_ret(m.iop.disc.state())
-        29 => {
+        25 => {
+            m.iop.disc.set_clock(m.iop_bytes(a0, 8), m.iop.now)
+            m.iop_put(a0, m.disc_clock())
+            m.iop_ret(1)
+        }
+        // The console's settings, a word at a time: where, what, and whether it went well.
+        26 => {
+            let out = m.disc_s(0x0a, [(a0 >> 8).to_u8(), a0.to_u8()])
+            m.iop_write16(a1, (out[1].to_u16() << 8) | out[2].to_u16())
+            m.iop_write8(a2, out[0])
+            m.iop_ret(1)
+        }
+        27 => {
+            let out = m.disc_s(0x0b, [(a0 >> 8).to_u8(), a0.to_u8(), (a1 >> 8).to_u8(), a1.to_u8()])
+            m.iop_write8(a2, out[0])
+            m.iop_ret(1)
+        }
+        28 | 90 => m.iop_ret(m.iop.disc.state())
+        30 => m.iop_ret(1)
+        // The same settings in blocks of 15 bytes.
+        31 => {
+            let out = m.disc_s(0x40, [a1.to_u8(), a0.to_u8(), a2.to_u8()])
+            m.iop.k.services.cd.config_blocks = a2 & 0xff
+            m.iop_set_word(a3, out[0].to_u32())
+            m.iop_ret(1)
+        }
+        32 => {
+            m.iop_set_word(a0, m.disc_s(0x43, [])[0].to_u32())
+            m.iop_ret(1)
+        }
+        33 | 34 => {
+            m.iop_set_word(a1, 0)
+            m.iop_ret(1)
+            for i in 0u32..m.iop.k.services.cd.config_blocks {
+                if n == 33 {
+                    let out = m.disc_s(0x41, [])
+                    m.iop_put(a0 + i * 15, out[0..15])
+                } else {
+                    let status = m.disc_s(0x42, m.iop_bytes(a0 + i * 15, 15))[0]
+                    if status != 0 {
+                        m.iop_set_word(a1, status.to_u32())
+                        break
+                    }
+                }
+            }
+        }
+        // Decoding while it reads. No image needs it: what it would decode isn't in there.
+        36 => m.iop_ret(1)
+        43 => {
+            // The region is in the lowest bits of the first byte, and its highest says that it failed.
+            let out = m.disc_s(3, [0])
+            m.iop_put(a0, out[0..4])
+            if a1 != 0 { m.iop_set_word(a1, 0) }
+            m.iop_ret(1)
+        }
+        // Things that a program forbids or switches: whether it went well.
+        45 | 52 | 55 | 69 | 72 | 73 => {
+            let status = if n == 52 { m.disc_s(0x15, [])[0].to_u32() } else { 0 }
+            let to = if n == 45 || n == 55 || n == 72 { a1 } else { a0 }
+            if to != 0 { m.iop_set_word(to, status) }
+            m.iop_ret(1)
+        }
+        // Where the head is: one track of data, and the time in it and from the start of the disc.
+        53 => {
+            let out = m.disc_s(2, [])
+            m.iop_put(a0, out[1..11])
+            if a1 != 0 { m.iop_set_word(a1, 0) }
+            m.iop_ret(1)
+        }
+        54 => {
+            let .Some(j) = m.disc_order(a0 & 0xff, m.iop_bytes(a1, a2 & 0xffff), .Iop) else { return m.iop_unknown(22, n) }
+            if j.left > 0 { return m.iop_unknown(22, n) }
+            m.disc_begin(j)
+            m.iop_ret(1)
+            m.block_iop(ON_DISC, 0)
+        }
+        // The console's model, for which a letter and five digits stand on its back.
+        64 => {
+            m.iop_put(a0, "SCPH-70001\0\0\0\0\0\0")
+            if a1 != 0 { m.iop_set_word(a1, 0) }
+            m.iop_ret(1)
+        }
+        70 | 71 => m.iop_ret(1)
+        29 | 112 | 125 => {
             let p = m.iop_bytes(a1, a2 & 0xffff)
             let out = m.disc_s(a0 & 0xff, p)
             if a3 != 0 { m.iop_put(a3, out) }
@@ -181,7 +287,14 @@ fn Machine.lib_cdvdman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             m.iop_ret(1)
         }
         44 => m.iop_ret(m.iop.disc.done * 2048)
-        46 | 45 | 74 | 75 | 83 => m.iop_ret(1)
+        46 | 75 => m.iop_ret(1)
+        // The program switches the console off.
+        74 => {
+            if a0 != 0 { m.iop_set_word(a0, 0) }
+            m.iop_ret(1)
+            m.stopped = true
+            m.look()
+        }
         // Values that the disc's file server shares with this library.
         50 => {
             if a1 != 0 { m.iop_set_word(a1, m.iop.disc.error) }
@@ -225,16 +338,23 @@ fn Machine.lib_cdvdman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             m.iop_set_word(a0, 0)
             m.iop_ret(1)
         }
-        84 => {
+        81 => m.iop_ret(if a0 == 1 || a0 == 2 { 1 } else { 0 })
+        82 => {
             m.iop_set_word(a0, 0xd200)
             m.iop_ret(1)
         }
-        86 => {
-            if a0 != 0 { m.iop_set_word(a0, 0) }
-            if a1 != 0 { m.iop_set_word(a1, 0) }
+        // Whether the disc has two layers, and where the second begins.
+        83 => {
+            let second = m.disc_second()
+            m.iop_set_word(a0, if second != 0 { 1 } else { 0 })
+            m.iop_set_word(a1, second)
             m.iop_ret(1)
         }
-        87 => m.iop_ret(m.disc_search(m.iop_text(a1, 256), a0, false))
+        84 => {
+            let x = m.disc_search(m.iop_text(a1, 256), a0, false, a2)
+            m.iop_ret(x)
+            m.iop_pause(m.disc_cost(16, 3), Frame { after: .Answer })
+        }
         _ => m.iop_unknown(22, n)
     }
 }
@@ -267,33 +387,83 @@ fn Machine.serve_cd_ready(mut m: Machine, b: u32) needs { std.Unsafe } {
 @overflow(wrap)
 fn Machine.serve_cd_search(mut m: Machine, b: u32, size: u32) needs { std.Unsafe, Host } {
     let (name, to) = if size == 0x124 { (b + 32, m.iop_word(b + 288)) } else { (b + 36, m.iop_word(b + 292)) }
-    let x = m.disc_search(m.iop_text(name, 256), to, true)
+    let x = m.disc_search(m.iop_text(name, 256), to, true, if size == 0x12c { m.iop_word(b + 296) } else { 0 })
     m.reply_word(x)
     m.iop_pause(m.disc_cost(16, 3), Frame { after: .Answer })
+}
+
+/// Calls function `n` of the disc library for the main processor, and gives its answer.
+fn Machine.cd_ask(mut m: Machine, n: u32, a: [u32; 4]) -> u32 needs { std.Unsafe, Host } {
+    for i in 0u64..4u64 { m.iop.cpu.r[4 + i] = a[i] }
+    m.lib_cdvdman(n)
+    m.iop.cpu.r[2]
 }
 
 @overflow(wrap)
 fn Machine.serve_cd_s(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, Host } {
     let at = m.iop.k.services.reply
     for i in 0u32..264u32 { m.iop_set_word(at + i * 4, 0) }
-    m.iop_ret(at)
-    m.iop_set_word(at, 1)
-    match number {
-        1 => m.iop_put(at + 4, m.disc_clock())
-        3 => m.iop_set_word(at, m.iop.disc.kind())
-        4 => m.iop_set_word(at, m.iop.disc.error)
-        0x0b => {
-            let out = m.disc_s(m.iop_word(b) & 0xffff, m.iop_bytes(b + 4, 16))
-            m.iop_set_word(at, 0)
-            m.iop_put(at, out)
+    let w = [m.iop_word(b), m.iop_word(b + 4)]
+    // Behind the answer mostly comes whether it went well, and then the data.
+    let status = at + 4
+    let data = at + 8
+    let answer = match number {
+        1 => m.cd_ask(24, [status, 0, 0, 0])
+        2 => {
+            m.iop_put(status, m.iop_bytes(b, 8))
+            m.cd_ask(25, [status, 0, 0, 0])
         }
-        0x0c => m.iop_set_word(at, m.iop.disc.state())
-        0x16 => m.disc_break()
-        // Things of the console itself: its clock, settings, names and lamps. They are accepted and are empty.
-        2 | 5 | 6 | 8 | 0x0a | 0x0d | 0x0e | 0x0f | 0x10 | 0x12 | 0x14 | 0x15 | 0x18 | 0x19 | 0x1a | 0x1f | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x27 => {}
-        0x26 => m.iop_set_word(at + 4, 0xd200)
-        _ => m.miss("iop.cd.s.$number")
+        3 => m.cd_ask(12, [0; 4])
+        4 => m.cd_ask(8, [0; 4])
+        5 => m.cd_ask(14, [w[0], status, 0, 0])
+        6 => m.cd_ask(22, [data, status, 0, 0])
+        7 => m.cd_ask(23, [b, status, 0, 0])
+        8 | 9 => {
+            m.iop_set_word(status, w[0])
+            m.iop_set_word(data, w[1] & 0xffff)
+            m.cd_ask(if number == 8 { 26 } else { 27 }, [w[0], if number == 8 { data } else { w[1] & 0xffff }, data + 2, 0])
+        }
+        0x0a => m.cd_ask(36, [w[0] & 0xff, (w[0] >> 8) & 0xff, (w[0] >> 16) & 0xff, 0])
+        0x0b => {
+            // A short command as it is. Its results are all that comes back.
+            let _ = m.cd_ask(29, [w[0] & 0xffff, b + 4, 16, at])
+            return m.iop_ret(at)
+        }
+        0x0c => m.cd_ask(28, [0; 4])
+        0x0d => m.cd_ask(30, [w[0], 0, 0, 0])
+        0x0e => m.cd_ask(31, [(w[0] >> 8) & 0xff, w[0] & 0xff, (w[0] >> 16) & 0xff, status])
+        0x0f => m.cd_ask(32, [status, 0, 0, 0])
+        0x10 => m.cd_ask(33, [data, status, 0, 0])
+        0x11 => m.cd_ask(34, [b, status, 0, 0])
+        0x12 => m.cd_ask(41, [data, status, 0, 0])
+        0x13 => m.cd_ask(42, [b, status, 0, 0])
+        0x14 => m.cd_ask(43, [data, status, 0, 0])
+        0x15 => m.cd_ask(45, [w[0], status, 0, 0])
+        0x16 => m.cd_ask(39, [0; 4])
+        0x17 => m.cd_ask(53, [data, status, 0, 0])
+        0x18 => m.cd_ask(52, [status, 0, 0, 0])
+        0x19 => m.cd_ask(55, [w[0], status, 0, 0])
+        0x1a => m.cd_ask(64, [data, status, 0, 0])
+        0x1b => m.cd_ask(65, [b, status, 0, 0])
+        0x1c => m.cd_ask(69, [status, 0, 0, 0])
+        // How fast it turns, and the priority of the server's threads.
+        0x1d | 0x23 => 1
+        0x1e => m.cd_ask(70, [b, 0, 0, 0])
+        0x1f => m.cd_ask(73, [status, 0, 0, 0])
+        0x20 => m.cd_ask(72, [w[0], status, 0, 0])
+        0x21 => m.cd_ask(74, [status, 0, 0, 0])
+        0x22 => m.cd_ask(75, [w[0], 0, 0, 0])
+        0x24 => m.cd_ask(80, [data, 0, 0, 0])
+        0x25 => m.cd_ask(81, [w[0], w[1], 0, 0])
+        0x26 => m.cd_ask(82, [status, 0, 0, 0])
+        0x27 => m.cd_ask(83, [status, data, 0, 0])
+        _ => {
+            m.miss("iop.cd.s.$number")
+            0
+        }
     }
+    m.iop_set_word(at, answer)
+    m.iop_ret(at)
 }
 
 @overflow(wrap)
@@ -305,13 +475,13 @@ fn Machine.serve_cd_n(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, H
     m.iop_ret(at)
     if m.trace { m.note("iop disc $number (${w[0]}, ${w[1]})") }
     let job = match number {
-        1 | 2 => Job { reason: 1, lsn: w[0], left: w[1], to: w[2], taker: .Ee, bytes: pattern_size(w[3]) }
+        1 | 2 => Job { reason: 1, lsn: m.disc_place(w[0]), left: w[1], to: w[2], taker: .Ee, bytes: pattern_size(w[3]) }
         3 => Job { reason: 1, lsn: w[0], left: w[1], to: w[2], taker: .Ee, bytes: 2064, dvd: true }
-        5 => Job { reason: 4, lsn: w[0] }
+        5 => Job { reason: 4, lsn: m.disc_place(w[0]) }
         6 => Job { reason: 5 }
         7 => Job { reason: 6 }
         8 => Job { reason: 7, lsn: m.iop.disc.head }
-        0x0d => Job { reason: 1, lsn: w[0], left: w[1], to: w[2], taker: .Iop, bytes: pattern_size(w[3]) }
+        0x0d => Job { reason: 1, lsn: m.disc_place(w[0]), left: w[1], to: w[2], taker: .Iop, bytes: pattern_size(w[3]) }
         4 => return m.serve_toc(w[0])
         9 => return m.serve_stream(w)
         0x0e => {
@@ -347,26 +517,34 @@ fn Machine.serve_cd_n(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, H
 
 fn poke_all(at: u64, d: [u8]) needs { std.Unsafe } { for i in 0..d.len() { poke8(at + i, d[i]) } }
 
-/// The contents of the disc: one track of data.
+fn Machine.serve_toc(mut m: Machine, to: u32) needs { std.Unsafe, Host } {
+    let reply = m.iop.k.services.reply
+    if !m.toc_write(m.room(to, 2064, true), 2064) { return m.iop_set_word(reply, 0) }
+    if m.iop.disc.kind() == 0x14 { m.iop_set_word(reply + 4, 1) }
+}
+
+/// The contents of the disc, `size` bytes at `at`: of a CD one track of data, of a DVD what its first ring says about it.
 @overflow(wrap)
-fn Machine.serve_toc(mut m: Machine, to: u32) needs { std.Unsafe } {
-    let at = m.room(to, 2064, true)
-    if at == 0 || m.iop.disc.empty() { return m.iop_set_word(m.iop.k.services.reply, 0) }
-    for i in 0u64..258u64 { poke64(at + i * 8, 0) }
+fn Machine.toc_write(mut m: Machine, at: u64, size: u64) -> bool needs { std.Unsafe, Host } {
+    if at == 0 || m.iop.disc.empty() { return false }
+    for i in 0u64..size { poke8(at + i, 0) }
     let sectors = m.iop.disc.sectors()
     if m.iop.disc.kind() == 0x14 {
-        m.iop_set_word(m.iop.k.services.reply + 4, 1)
-        let last = sectors + 0x2ffff
+        let second = m.disc_second()
+        // The last sector of the first layer when there are two, or of the disc.
+        let last = (if second != 0 { second } else { sectors }) + 0x2ffff
         poke_all(at, [0x04u8, 0x02u8, 0xf2u8, 0x00u8, 0x86u8, 0x72u8])
-        poke_all(at + 16, [0x01u8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8])
-        for i in 0u64..4u64 { poke8(at + 24 + i, (last >> (24 - i.to_u32() * 8)).to_u8()) }
-        return
+        // Kind of disc, its size, layers and density, and then the first and the last sector, highest byte first.
+        poke_all(at + 12, [0x01u8, 0x02u8, if second != 0 { 0x21u8 } else { 0x01u8 }, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8])
+        for i in 0u64..4u64 { poke8(at + 20 + i, (last >> (24 - i.to_u32() * 8)).to_u8()) }
+        return true
     }
     let end = sectors + 150
     poke_all(at, [0x41u8, 0u8, 0xa0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8])
     poke_all(at + 10, [0x41u8, 0u8, 0xa1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8])
     poke_all(at + 20, [0x41u8, 0u8, 0xa2u8, 0u8, 0u8, 0u8, 0u8, bcd(end / 4500), bcd(end / 75 % 60), bcd(end % 75)])
     poke_all(at + 30, [0x41u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8])
+    true
 }
 
 fn Machine.serve_stream(mut m: Machine, w: [u32; 6]) needs { std.Unsafe, Host } {

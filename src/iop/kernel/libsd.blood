@@ -357,7 +357,7 @@ fn Machine.lib_libsd(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             m.iop_ret(0)
         }
         24 => for k in 0u32..5u32 { m.iop_set_word(a1 + k * 4, m.iop.k.services.sd.effect[i][k.to_u64()]) }
-        25 => {
+        25 | 31 => {
             if a2 > 9 { return m.iop_ret(err(1)) }
             let end = (m.sd_get(core + 0x33c) << 17) | 0x1ffff
             m.sd_clear(end + 1 - REVERB_SIZES[a2.to_u64()], end)
@@ -370,6 +370,25 @@ fn Machine.lib_libsd(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         27 => {
             m.iop_ret(m.iop.k.services.sd.irq.entry)
             m.iop.k.services.sd.irq = LineHandler { entry: a0, arg: a1 }
+        }
+        28 => m.iop_ret(m.iop.k.services.sd.done[i].arg)
+        29 => m.iop_ret(m.iop.k.services.sd.irq.arg)
+        30 => m.iop_ret(m.sd_block(c, 2, 0, 0, 0))
+        // The parts of 23 one by one: the kind, and then how strong, how long and how often.
+        32 => {
+            let mode = m.iop_word(a1 + 4)
+            if (mode & 0xff) > 9 { return m.iop_ret(err(1)) }
+            for k in [0u32, 1u32, 3u32, 4u32] { m.iop.k.services.sd.effect[i][k.to_u64()] = m.iop_word(a1 + k * 4) }
+            m.sd_effect(c, mode, m.iop_word(a1 + 12), m.iop_word(a1 + 16))
+            m.iop_ret(0)
+        }
+        33 => {
+            let mode = m.iop.k.services.sd.effect[i][1]
+            for k in 2u32..5u32 { m.iop.k.services.sd.effect[i][k.to_u64()] = m.iop_word(a1 + k * 4) }
+            if (mode & 0xff) == 7 || (mode & 0xff) == 8 { m.sd_effect(c, mode & 0xff, m.iop_word(a1 + 12), m.iop_word(a1 + 16)) }
+            m.sd_put(SOUND + 0x764 + c * 40, m.iop_word(a1 + 8))
+            m.sd_put(SOUND + 0x766 + c * 40, m.iop_word(a1 + 8) >> 16)
+            m.iop_ret(0)
         }
         _ => m.iop_unknown(25, n)
     }

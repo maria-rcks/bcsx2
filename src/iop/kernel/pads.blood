@@ -196,11 +196,11 @@ fn Machine.lib_sio2man(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     let lock = m.iop.k.services.pads.lock
     match n {
         // One user at a time.
-        23 | 24 | 46 | 47 | 48 => {
+        23 | 24 | 46 | 47 | 48 | 61 | 63 => {
             m.iop_ret(0)
             m.sema_take(lock)
         }
-        26 | 50 => {
+        26 | 50 | 62 => {
             let _ = m.sema_signal(lock)
             m.iop_ret(0)
             m.schedule_iop()
@@ -233,6 +233,13 @@ fn Machine.lib_sio2man(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         4 | 27 => m.sio2_write(0x268, a0)
         5 | 28 => m.iop_ret(m.sio2_read(0x268))
         6 | 29 => m.iop_ret(m.sio2_read(0x26c))
+        // Two settings for each of the four ports.
+        7 | 9 | 30 | 32 => m.sio2_write(0x240 + (a0 & 3) * 8 + (if n == 9 || n == 32 { 4 } else { 0 }), a1)
+        8 | 10 | 31 | 33 => m.iop_ret(m.sio2_read(0x240 + (a0 & 3) * 8 + (if n == 10 || n == 33 { 4 } else { 0 })))
+        15 | 17 | 38 | 40 => m.sio2_write(if n == 15 || n == 38 { 0x278 } else { 0x27c }, a0)
+        16 | 18 | 39 | 41 => m.iop_ret(m.sio2_read(if n == 16 || n == 39 { 0x278 } else { 0x27c }))
+        21 | 44 => m.sio2_write(0x280, a0)
+        22 | 45 => m.iop_ret(m.sio2_read(0x280))
         11 | 34 => m.iop_ret(0xf)
         12 | 35 => m.sio2_write(0x200 + (a0 & 15) * 4, a1)
         13 | 36 => m.iop_ret(m.sio2_read(0x200 + (a0 & 15) * 4))

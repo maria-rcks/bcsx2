@@ -37,6 +37,8 @@ pub struct Sio2 {
     ctrl: u32 = 0
     state1: u32 = 0x1d100
     istat: u32 = 0
+    /// Two registers that nobody knows the meaning of. They keep what is written.
+    unknown: [u32; 2] = [0; 2]
     into: Vec<u8>
     out: Vec<u8>
     out_at: u64 = 0
@@ -226,6 +228,8 @@ fn Machine.sio2_read(mut m: Machine, r: u32) -> u32 {
         0x26c => m.iop.sio.state1
         0x270 => 0xf
         0x274 => 0
+        0x278 => m.iop.sio.unknown[0]
+        0x27c => m.iop.sio.unknown[1]
         0x280 => m.iop.sio.istat
         _ => if r >= 0x200 && r < 0x240 { m.iop.sio.order[((r - 0x200) >> 2).to_u64()] } else if r >= 0x240 && r < 0x260 { m.iop.sio.timing[((r - 0x240) >> 2).to_u64()] } else { 0 }
     }
@@ -248,6 +252,8 @@ fn Machine.sio2_write(mut m: Machine, r: u32, x: u32) needs { std.Unsafe } {
             }
         }
         0x280 => m.iop.sio.istat &= ~x
+        0x278 => m.iop.sio.unknown[0] = x
+        0x27c => m.iop.sio.unknown[1] = x
         _ => if r >= 0x200 && r < 0x240 { m.iop.sio.order[((r - 0x200) >> 2).to_u64()] = x } else if r >= 0x240 && r < 0x260 { m.iop.sio.timing[((r - 0x240) >> 2).to_u64()] = x }
     }
 }

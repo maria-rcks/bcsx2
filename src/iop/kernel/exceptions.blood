@@ -1,0 +1,113 @@
+/// Functions of modules for exceptions (`excepman`): for each of the 16 kinds a chain of them by priority, and one behind
+/// all. As on the console, each begins with a word that leads to the next one's code, and its own code is 8 bytes further.
+namespace bcsx2
+
+/// In low memory, where the console has it: what a function finds about the exception, and where the first of each kind is.
+const FOUND_AT: u32 = 0x400
+const FIRST_OF: u32 = 0x440
+/// Our own last one: an endless loop, as on the console. The word behind it leads to the list above.
+const LAST_ONE: u32 = 0x8e0
+const FIRST_OF_AT: u32 = 0x8f0
+
+@derive(Copy) pub struct Trap { kind: u32, priority: u32, at: u32 }
+
+fn Machine.traps_start(mut m: Machine) needs { std.Unsafe } {
+    for x in [(LAST_ONE, 0u32), (LAST_ONE + 4, 0u32), (LAST_ONE + 8, 0x1000ffffu32), (LAST_ONE + 12, 0u32), (FIRST_OF_AT, FIRST_OF)] { m.iop_set_word(x.0, x.1) }
+    m.iop.k.last_traps.push(LAST_ONE)
+    m.traps_join()
+}
+
+/// Leads each one to the next.
+@overflow(wrap)
+fn Machine.traps_join(mut m: Machine) needs { std.Unsafe } {
+    let last = m.iop.k.last_traps[m.iop.k.last_traps.len() - 1] + 8
+    for kind in 0u32..16u32 {
+        let before = FIRST_OF + kind * 4
+        for t in m.iop.k.traps {
+            if t.kind != kind { continue }
+            m.iop_set_word(before, t.at + 8)
+            before = t.at
+        }
+        m.iop_set_word(before, last)
+    }
+}
+
+@overflow(wrap)
+fn Machine.lib_excepman(mut m: Machine, n: u32) needs { std.Unsafe } {
+    let c = m.iop.cpu
+    match n {
+        3 => m.iop_ret(FIRST_OF_AT)
+        4 | 5 => {
+            let kind = c.r[4]
+            let at = c.r[if n == 4 { 5u64 } else { 6 }]
+            let priority = if n == 4 { 2u32 } else { c.r[5] & 3 }
+            if m.iop_word(at) != 0 { return m.iop_ret(err(52)) }
+            if kind > 15 { return m.iop_ret(err(50)) }
+            // Interrupts and calls of the kernel come to us and not to them.
+            if kind == 0 || kind == 8 { m.miss("iop.excepman.kind.$kind") }
+            let i: u64 = 0
+            while i < m.iop.k.traps.len() && (m.iop.k.traps[i].kind != kind || m.iop.k.traps[i].priority < priority) { i += 1 }
+            m.iop.k.traps.insert(i, Trap { kind, priority, at }) ?? ()
+            m.traps_join()
+            m.iop_ret(0)
+        }
+        6 => {
+            if m.iop_word(c.r[4]) != 0 { return m.iop_ret(err(52)) }
+            m.iop_set_word(c.r[4], m.iop.k.last_traps[m.iop.k.last_traps.len() - 1] + 8)
+            m.iop.k.last_traps.push(c.r[4])
+            m.traps_join()
+            m.iop_ret(0)
+        }
+        7 => {
+            if c.r[4] > 15 { return m.iop_ret(err(50)) }
+            if !m.iop.k.trap_drop(c.r[4], c.r[5]) { return m.iop_ret(err(51)) }
+            m.iop_set_word(c.r[5], 0)
+            m.traps_join()
+            m.iop_ret(0)
+        }
+        8 => {
+            if c.r[4] == LAST_ONE || !m.iop.k.last_trap_drop(c.r[4]) { return m.iop_ret(err(51)) }
+            m.iop_set_word(c.r[4], 0)
+            m.traps_join()
+            m.iop_ret(0)
+        }
+        _ => m.iop_unknown(3, n)
+    }
+}
+fn IopKernel.trap_drop(mut k: IopKernel, kind: u32, at: u32) -> bool {
+    let was = k.traps.len()
+    k.traps.retain({ t => t.kind != kind || t.at != at })
+    k.traps.len() < was
+}
+fn IopKernel.last_trap_drop(mut k: IopKernel, at: u32) -> bool {
+    let was = k.last_traps.len()
+    k.last_traps.retain({ x => x != at })
+    k.last_traps.len() < was
+}
+
+/// The processor can't go on with the instruction at `pc`. A module may have a function for that. Otherwise it stops.
+@overflow(wrap)
+fn Machine.iop_exception(mut m: Machine, code: u32, pc: u32) needs { std.Unsafe } {
+    let first = m.iop_word(FIRST_OF + (code & 15) * 4)
+    if first == 0 || first == LAST_ONE + 8 {
+        m.miss("iop.exception.$code")
+        if m.trace { m.note("iop exception $code at ${hex(pc)}") }
+        m.iop.halted = true
+        m.iop.limit = 0
+        return
+    }
+    let c = m.iop.cpu
+    c.epc = pc
+    c.cause = code << 2
+    c.sr = (c.sr & 0xffffffc0) | ((c.sr & 15) << 2)
+    // What the console's own code puts aside before it calls them.
+    for x in [(0u32, c.r[1]), (4u32, c.epc), (8u32, c.sr), (12u32, c.cause), (16u32, c.r[26])] { m.iop_set_word(FOUND_AT + x.0, x.1) }
+    c.r[1] = c.sr
+    c.r[26] = first
+    c.late = 0
+    c.open_before = c.open
+    c.open = false
+    c.trapped = true
+    c.jump(first)
+    m.iop.cpu = c
+}
