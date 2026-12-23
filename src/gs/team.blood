@@ -1,0 +1,293 @@
+/// Draws on several cores. The thread that reads the commands prepares primitives and puts them on a
+/// ring. Each worker goes through all of them in the same order, but draws only its own strips of 16
+/// rows. So a pixel always belongs to one worker, and the picture doesn't depend on who is faster.
+///
+/// What isn't drawn in strips has to wait until the workers are done: a texture that was drawn
+/// before, or an upload into memory that a waiting primitive uses. `owner` and `read_by` say for each
+/// page of the graphics memory what the waiting primitives do with it.
+namespace bcsx2
+
+/// The most workers. Behind that the preparing thread is what everybody waits for.
+pub const MOST_HANDS: u32 = 6
+
+// The team's memory. Numbers that different threads write are 128 bytes apart.
+/// How many jobs are ready, counted without end.
+const HANDED: u64 = 0
+const CLOSED: u64 = 64
+const ASLEEP: u64 = 128
+const LOCK: u64 = 256
+const BELL: u64 = 384
+/// How many jobs each worker has done, and how many pixels it drew.
+const DONE: u64 = 1024
+const STATES: u64 = 0x1000
+const STATE: u64 = 0x800
+const STATES_KEPT: u32 = 64
+const DESKS: u64 = 0x21000
+const DESK: u64 = 0x8000
+const ORDERS: u64 = 0x61000
+/// Four numbers that a worker looks at first (kind, state, first and last row), then the job.
+const ORDER: u64 = 384
+const ORDERS_KEPT: u32 = 8192
+const TEAM_SIZE: u64 = ORDERS + 384 * 8192
+
+const NO_CORNERS: ((i32, i32), (i32, i32), (i32, i32)) = ((0, 0), (0, 0), (0, 0))
+const NO_PLACE: (i32, i32) = (0, 0)
+/// One primitive, ready to be drawn.
+@derive(Copy) pub struct Order {
+    pub kind: u32
+    pub first: i32
+    pub last: i32
+    /// Triangle (1): its corners from top to bottom. Sprite (2): `p` has its left and right end.
+    /// Line (3): `p` and `q` are its ends. Point (4): `p` is the pixel.
+    pub p: (i32, i32) = NO_PLACE
+    pub q: (i32, i32) = NO_PLACE
+    pub r: (i32, i32) = NO_PLACE
+    pub long_left: bool = false
+    /// With smooth edges: the corners in the order they came.
+    pub edges: bool = false
+    pub corners: ((i32, i32), (i32, i32), (i32, i32)) = NO_CORNERS
+    pub shape: Shape
+}
+/// What a worker needs to know of the registers.
+@derive(Copy) struct Known { draw: Draw, how_sampled: u32, indexed: bool }
+
+// The other threads see these numbers change. A fence after reading and before writing is what makes
+// everything that was written before visible too.
+@inline fn seen(at: u64) -> u32 needs { std.Unsafe } {
+    let x = peek32(at)
+    std.sync.fence(.Acquire)
+    x
+}
+@inline fn show(at: u64, x: u32) needs { std.Unsafe } {
+    std.sync.fence(.Release)
+    poke32(at, x)
+}
+
+/// Memory for a team, or 0.
+pub fn team_open() -> u64 needs { std.Unsafe, Host } {
+    let team = Host.map(0, TEAM_SIZE, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
+    if team == std.u64.MAX { return 0 }
+    let _ = Host.lock_init(team + LOCK, 0)
+    let _ = Host.bell_init(team + BELL, 0)
+    team
+}
+
+/// Tells the workers to go home, or those that begin late.
+pub fn team_close(team: u64) needs { std.Unsafe, Host } {
+    if team == 0 { return }
+    show(team + CLOSED, 1)
+    team_wake(team)
+}
+fn team_wake(team: u64) needs { std.Unsafe, Host } {
+    // Either this sees the sleeper, or the sleeper sees the new number before it lies down.
+    std.sync.fence(.SeqCst)
+    if peek32(team + ASLEEP) == 0 { return }
+    let _ = Host.lock(team + LOCK)
+    let _ = Host.ring(team + BELL)
+    let _ = Host.unlock(team + LOCK)
+}
+/// The number of ready jobs, once it isn't `old` any more or the team is closed.
+fn team_next(team: u64, old: u32) -> u32 needs { std.Unsafe, Host } {
+    for _i in 0u32..20000u32 {
+        let now = seen(team + HANDED)
+        if now != old || peek32(team + CLOSED) != 0 { return now }
+    }
+    let _ = Host.lock(team + LOCK)
+    poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
+    std.sync.fence(.SeqCst)
+    while peek32(team + HANDED) == old && peek32(team + CLOSED) == 0 { let _ = Host.wait(team + BELL, team + LOCK) }
+    poke32(team + ASLEEP, peek32(team + ASLEEP) - 1)
+    let _ = Host.unlock(team + LOCK)
+    seen(team + HANDED)
+}
+
+/// What worker `me` of `hands` does until the team is closed.
+@overflow(wrap)
+pub fn team_work(team: u64, vram: u64, me: u32, hands: u32) needs { std.Unsafe, Host } {
+    if team == 0 || me >= hands { return }
+    let mine = team + DONE + me.to_u64() * 128
+    let g = GsPort { vram, desk: team + DESKS + me.to_u64() * DESK, me, hands }
+    let done = peek32(mine)
+    while true {
+        let ready = team_next(team, done)
+        if ready == done { return }
+        while done != ready {
+            let at = team + ORDERS + (done & (ORDERS_KEPT - 1)).to_u64() * ORDER
+            if peek32(at) == 0 {
+                let from = team + STATES + peek32(at + 4).to_u64() * STATE
+                let known = std.ffi.Ptr.from_raw<Known>(from).read()
+                g.draw = known.draw
+                g.how_sampled = known.how_sampled
+                if known.indexed { for i in 0u64..256u64 { g.pal[i] = peek32(from + 1024 + i * 4) } }
+            } else {
+                // Most small primitives lie in the strips of one worker. Those of others end here.
+                let first = peek32(at + 8).to_i32() >> 4
+                let last = peek32(at + 12).to_i32() >> 4
+                let wait = (me + hands - first.to_u32() % hands) % hands
+                if first + wait.to_i32() <= last { g.carry_out(std.ffi.Ptr.from_raw<Order>(at + 16).read()) }
+            }
+            poke64(mine + 8, g.count.pixels)
+            done += 1
+            show(mine, done)
+        }
+    }
+}
+
+/// How many workers make sense here: a core each, beside the one that prepares.
+pub fn hands_here(asked: u32) -> u32 needs { std.tasks.Tasks } {
+    let free = std.tasks.Tasks.width().to_u32()
+    let most = if free < 2 { 0 } else if free - 1 > MOST_HANDS { MOST_HANDS } else { free - 1 }
+    if asked < most { asked } else { most }
+}
+
+/// Lets a team of `hands` workers draw from now on.
+pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe } {
+    if team == 0 || hands == 0 || std.mem.size_of<Order>() > ORDER - 16 || std.mem.size_of<Known>() > 1024 { return }
+    g.team = team
+    g.staff = hands
+    g.sent = peek32(team + HANDED)
+    g.slowest = g.sent
+    g.stale = true
+}
+
+/// Finishes everything and draws alone again.
+pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
+    g.catch_up()
+    g.count.pixels = g.pixels()
+    g.team = 0
+}
+
+/// Puts a primitive on the ring. Without a team, or when `fits` says that its pixels may not be drawn
+/// out of order, it is drawn right away.
+@overflow(wrap)
+fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } {
+    if g.team == 0 || !fits {
+        g.catch_up()
+        g.batched = fits
+        g.carry_out(j)
+        return
+    }
+    if !g.state_known { g.tell_state() }
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+    poke32(at, j.kind)
+    // Smooth edges reach one row further.
+    let more = if j.edges { 1 } else { 0 }
+    poke32(at + 8, (if j.first < more { 0 } else { j.first - more }).to_u32())
+    poke32(at + 12, (j.last + more).to_u32())
+    std.ffi.MutPtr.from_raw<Order>(at + 16).write(j)
+    g.sent += 1
+    if (g.sent & 31) == 0 { g.hand_out() }
+}
+/// Waits until the ring has a free place.
+@inline @overflow(wrap) fn GsPort.room(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.sent - g.slowest < ORDERS_KEPT - 1 { return }
+    g.hand_out()
+    while g.sent - g.slowest > ORDERS_KEPT / 2 { g.look_around() }
+}
+/// Brings `slowest` up to date: how many jobs every worker has done.
+@overflow(wrap) fn GsPort.look_around(mut g: GsPort) needs { std.Unsafe } {
+    let behind: u32 = 0
+    for k in 0u32..g.staff {
+        let n = g.sent - seen(g.team + DONE + k.to_u64() * 128)
+        if n > behind { behind = n }
+    }
+    g.slowest = g.sent - behind
+}
+
+@overflow(wrap)
+fn GsPort.tell_state(mut g: GsPort) needs { std.Unsafe, Host } {
+    g.state_known = true
+    let slot = (g.states & (STATES_KEPT - 1)).to_u64()
+    g.states += 1
+    // Nobody may still draw with what is in that place.
+    if g.states > STATES_KEPT {
+        g.hand_out()
+        while (g.state_used[slot] - g.slowest).to_i32() > 0 { g.look_around() }
+    }
+    g.state_used[(slot + STATES_KEPT.to_u64() - 1) & (STATES_KEPT.to_u64() - 1)] = g.sent
+    let to = g.team + STATES + slot * STATE
+    let indexed = (g.draw.mode & TEXTURED) != 0 && g.draw.tex.indexed
+    std.ffi.MutPtr.from_raw<Known>(to).write(Known { draw: g.draw, how_sampled: g.how_sampled, indexed })
+    if indexed { for i in 0u64..256u64 { poke32(to + 1024 + i * 4, g.pal[i]) } }
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+    poke32(at, 0)
+    poke32(at + 4, slot.to_u32())
+    g.sent += 1
+}
+
+/// Shows the workers what is ready and wakes those that sleep.
+pub fn GsPort.hand_out(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.team == 0 || peek32(g.team + HANDED) == g.sent { return }
+    show(g.team + HANDED, g.sent)
+    team_wake(g.team)
+}
+
+/// Waits until everything is drawn.
+@overflow(wrap)
+pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.team == 0 { return }
+    if g.slowest != g.sent {
+        g.hand_out()
+        while g.slowest != g.sent {
+                g.look_around()
+        }
+        g.count.waits += 1
+    }
+    if g.marked {
+        g.owner = [0; 512]
+        g.read_by = [false; 512]
+        g.marked = false
+    }
+}
+/// Pixels drawn by everybody.
+pub fn GsPort.pixels(g: GsPort) -> u64 needs { std.Unsafe } {
+    let n = g.count.pixels
+    if g.team != 0 { for k in 0u32..g.staff { n += peek64(g.team + DONE + k.to_u64() * 128 + 8) } }
+    n
+}
+
+/// Catches up if a waiting primitive writes to pages `p`, or, with `change`, reads them.
+@overflow(wrap)
+fn GsPort.settle_pages(mut g: GsPort, p: (u32, u32), change: bool) needs { std.Unsafe, Host } {
+    if !g.marked { return }
+    for i in p.0..p.1 {
+        let k = (i & 511).to_u64()
+        if g.owner[k] != 0 || (change && g.read_by[k]) {
+            g.catch_up()
+            return
+        }
+    }
+}
+
+/// Before the first primitive of a new state: waits if it uses memory in another way than those that
+/// are still on the ring, and notes what it uses.
+@overflow(wrap)
+fn GsPort.claim(mut g: GsPort) needs { std.Unsafe, Host } {
+    let d = g.draw
+    let last = d.bottom.to_u32()
+    let f = d.fb.pages(d.fb_base, d.bw, last)
+    let z = if d.z_write || d.z_test != 1 { d.zb.pages(d.z_base, d.bw, last) } else { (0u32, 0u32) }
+    // The same place, width and order of pixels: then a pixel belongs to the same worker as before.
+    let f_name = 1 + d.fb_base + (d.bw << 14) + ((d.fb.table + d.fb.flip) << 20)
+    let z_name = 1 + d.z_base + (d.bw << 14) + ((d.zb.table + d.zb.flip) << 20)
+    let clash = false
+    if g.marked {
+        for i in f.0..f.1 { if g.read_by[(i & 511).to_u64()] || (g.owner[(i & 511).to_u64()] != 0 && g.owner[(i & 511).to_u64()] != f_name) { clash = true } }
+        for i in z.0..z.1 { if g.read_by[(i & 511).to_u64()] || (g.owner[(i & 511).to_u64()] != 0 && g.owner[(i & 511).to_u64()] != z_name) { clash = true } }
+    }
+    let sizes: u32 = if (d.mode & TEXTURED) == 0 { 0 } else { d.tex.sizes() }
+    for k in 0u32..sizes {
+        let t = d.tex.pages(k)
+        for i in t.0..t.1 { if g.owner[(i & 511).to_u64()] != 0 { clash = true } }
+    }
+    if clash { g.catch_up() }
+    g.marked = true
+    for i in f.0..f.1 { g.owner[(i & 511).to_u64()] = f_name }
+    for i in z.0..z.1 { g.owner[(i & 511).to_u64()] = z_name }
+    for k in 0u32..sizes {
+        let t = d.tex.pages(k)
+        for i in t.0..t.1 { g.read_by[(i & 511).to_u64()] = true }
+    }
+}

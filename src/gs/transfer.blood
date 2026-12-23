@@ -37,6 +37,7 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
     }
     if t.w == 0 || t.h == 0 { t.way = 3 }
     if way == 2 {
+        g.catch_up()
         g.copy_inside(t)
         t.way = 3
     }
@@ -46,6 +47,12 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
 /// The place of the next pixel of transfer `t`.
 @inline @overflow(wrap) fn Transfer.place(t: Transfer) -> u32 {
     t.l.at(t.l.row(t.base, t.bw, (t.y + t.at_y) & 2047), (t.x + t.at_x) & 2047)
+}
+/// The pages that it reaches. A rectangle that wraps around may be anywhere.
+@overflow(wrap) fn Transfer.pages(t: Transfer) -> (u32, u32) {
+    if t.x + t.w > 2048 || t.y + t.h > 2048 { return (0, 512) }
+    let p = t.l.pages(t.base, t.bw, t.y + t.h - 1)
+    (p.0, p.1 + ((t.x + t.w) >> t.l.wide))
 }
 /// Goes one pixel on. The transfer ends after the last.
 @inline @overflow(wrap) fn Transfer.step(mut t: Transfer) {
@@ -59,9 +66,10 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
 
 /// Eight bytes for the transfer that is going on.
 @overflow(wrap)
-fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe } {
+fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe, Host } {
     if g.move_.way != 0 { return }
     let t = g.move_
+    if g.marked { g.settle_pages(t.pages(), true) }
     let bits = t.l.bits
     let rest = x
     let have: u32 = 64
@@ -87,7 +95,7 @@ fn GsPort.upload_word(mut g: GsPort, x: u64) needs { std.Unsafe } {
 
 /// `size` bytes at host address `at`.
 @overflow(wrap)
-fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe } {
+fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe, Host } {
     g.count.uploaded += size
     let i: u64 = 0
     while i < size && g.move_.way == 0 {
@@ -98,7 +106,8 @@ fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe } {
 
 /// `n` quadwords of the transfer that is going on, to host address `at`.
 @overflow(wrap)
-fn GsPort.download(mut g: GsPort, at: u64, n: u32) needs { std.Unsafe } {
+fn GsPort.download(mut g: GsPort, at: u64, n: u32) needs { std.Unsafe, Host } {
+    g.catch_up()
     let t = g.move_
     for i in 0u64..n.to_u64() * 2 {
         let out = t.rest
