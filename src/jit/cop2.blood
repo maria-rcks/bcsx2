@@ -175,15 +175,11 @@ fn Work.cop2(mut w: Work, op: u32) {
             // The divider does one at a time.
             w.q_wait()
             let dest = (op >> 21) & 15
-            for (r, f, to) in [(rd, dest & 3, VU_DIVIDE), (rt, dest >> 2, VU_DIVIDE + 4)] {
-                let n = w.v_read(r)
-                let state = w.vu0()
-                w.a.vu_field(w.a.plan.t0, n, f)
-                w.a.word_at(true, w.a.plan.t0, state, to)
-            }
+            let n = w.v_read(rd)
+            let m = w.v_read(rt)
             let state = w.vu0()
             let made = VuMade { outs: [], calls: [], divides: [] }
-            w.a.vu_call_quotient(state, mut made)
+            w.a.vu_call_quotient_of(n, dest & 3, m, dest >> 2, state, mut made)
             for from in made.divides { w.vu_divided.push(from) }
             w.q_due = w.done + QUOTIENT
             return

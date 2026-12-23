@@ -148,6 +148,8 @@ const VU_CARRY: u32 = 1184
 const VU_USUAL: u32 = 1200
 /// What CLIP says when x, y or z is beyond w, in its place.
 const VU_CLIP_BITS: u32 = 1216
+/// The bits at odd places below bit 16.
+const VU_ODD: u32 = 1232
 const VU_SIGNS: u32 = 1248
 const VU_ONES: u32 = 1264
 const VU_FLAGS_ON: u32 = 1440
@@ -174,11 +176,11 @@ const VU_NUMBERS: [u32; 32] = [
     0x3f800000, 0x3d800000, 0x39800000, 0x38000000, 0x3f800000, 0x41800000, 0x45800000, 0x47000000
 ]
 /// More of them: all bits but the sign, those of the exponent, where a lost carry can show, the
-/// largest usual number as `vu_check` moves it, CLIP's bits, nothing, the sign, and 1.0.
+/// largest usual number as `vu_check` moves it, CLIP's bits, the odd places, the sign, and 1.0.
 const VU_NUMBERS_TOO: [u32; 32] = [
     0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7f800000, 0x7f800000, 0x7f800000, 0x7f800000,
     0x7f0000, 0x7f0000, 0x7f0000, 0x7f0000, 0xfefffffd, 0xfefffffd, 0xfefffffd, 0xfefffffd,
-    1, 4, 16, 0, 0, 0, 0, 0,
+    1, 4, 16, 0, 0xaaaa, 0xaaaa, 0xaaaa, 0xaaaa,
     0x80000000, 0x80000000, 0x80000000, 0x80000000, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000
 ]
 

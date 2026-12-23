@@ -441,7 +441,7 @@ pub fn Asm.aim(mut a: Asm, from: u32, to: u32) {
 pub fn aimed(old: u32, from: u32, to: u32) -> u32 {
     let steps = ((to - from).to_i32() >> 2).to_u32()
     let kind = old >> 24
-    if kind == 0x54 || kind == 0xb4 || kind == 0xb5 { (old & 0xff00001f) | ((steps & 0x7ffff) << 5) } else { (old & 0xfc000000) | (steps & 0x3ffffff) }
+    if kind == 0x54 || kind == 0xb4 || kind == 0xb5 || kind == 0x9c { (old & 0xff00001f) | ((steps & 0x7ffff) << 5) } else { (old & 0xfc000000) | (steps & 0x3ffffff) }
 }
 
 /// Entry and end of every visit: `u64 enter(state, memory, left, code)` keeps the caller's registers
