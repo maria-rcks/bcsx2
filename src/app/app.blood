@@ -57,6 +57,9 @@ pub struct Show {
     pub pictures: u64 = 0
     /// Pictures that weren't ready when the next one was due.
     pub late: u64 = 0
+    /// The numbers of the first ones, counted from 1 in the window, and of the last.
+    late_ones: Vec<u64> = []
+    late_last: u64 = 0
     /// When this picture's work began, and how long the card had been waited for until then.
     begun: u64 = 0
     waited: u64 = 0
@@ -75,6 +78,17 @@ pub struct Show {
 /// had to help, since that is over soon.
 const TOO_SLOW: u32 = 6
 const TOO_SLOW_ANYWAY: u32 = 30
+
+/// So many late pictures are named one by one.
+const LATE_NAMED: u64 = 12
+/// How many pictures weren't ready in time, and which: all of a few, or the first ones and the last.
+pub fn Show.late_line(s: Show) -> str {
+    if s.late == 0 { return "0 not ready in time" }
+    let which = ""
+    for n in s.late_ones { which = "$which $n" }
+    if s.late > LATE_NAMED { which = "$which ... ${s.late_last}" }
+    "${s.late} not ready in time (number$which)"
+}
 
 /// How many pictures the display didn't take, which, and why. The numbers count what the window was
 /// given, from 1 on, and only the first 64 are known.
@@ -134,6 +148,26 @@ pub fn Machine.show(mut m: Machine, mut s: Show) needs { std.Unsafe, Host, Windo
     // The sound card's clock isn't ours. A picture is a little longer or shorter to stay beside it.
     s.due += if waiting > SOUND_HIGH { PICTURE_NS + PICTURE_NS / 400 } else if waiting < SOUND_LOW { PICTURE_NS - PICTURE_NS / 400 } else { PICTURE_NS }
     let _ = m.spend(was)
+}
+
+/// How long a game waits for the graphics card at its start, once the window is there. Then the cores begin.
+const CARD_PATIENCE: u64 = 1000000000
+
+/// Waits until the window and the card can take pictures. The card is asked for first, so that both get ready at the same
+/// time. The cores could draw meanwhile, but for a game that is too much for them the first pictures would come late.
+pub fn wait_for_window(card: u64, memory: u64) needs { std.Unsafe, Host, Window } {
+    let asked = card != 0 && memory != 0
+    if asked { let _ = card_state(card) }
+    if !window_up() || !asked { return }
+    let since = std.perf.now_ns()
+    while card_state(card) == 0 && Window.closing() == 0 && std.perf.now_ns() - since < CARD_PATIENCE { Window.sleep(1000000) }
+}
+
+/// What the picture that was just shown took, for `--first`.
+pub fn Machine.first_line(m: Machine, s: Show, memory: u64) -> str needs { std.Unsafe } {
+    let took = (std.perf.now_ns() - s.begun) / 1000
+    let who = if m.gs.card { "the card at ${m.gs.scale}x, which was waited for ${(m.gs.waited - s.waited) / 1000} us, the general shader helped ${card_general(memory)} times so far" } else { "the processor" }
+    "first ${s.pictures}: $took us, drawn by $who\n"
 }
 
 /// Changes who draws when the menu says so: the workers of `team`, or the card behind `card`. Between
@@ -226,6 +260,8 @@ pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory
     if now > s.due {
         if s.pictures > 0 {
             s.late += 1
+            if s.late_ones.len() < LATE_NAMED { s.late_ones.push(s.pictures) }
+            s.late_last = s.pictures
             // Without waiting for the card, would this one have been in time?
             let waited = m.gs.waited - s.waited
             if waited > 0 && now - s.begun - waited <= PICTURE_NS { if general == s.general { s.slow += 1 } else { s.slow_general += 1 } }
