@@ -1,0 +1,145 @@
+/// Can the console's whole address space be one range of real memory? That needs three things:
+/// a 4 GiB reservation, the same RAM visible at several places in it, and a handler that takes over
+/// when machine code touches an address that is a device and not memory.
+namespace proof_memory
+
+priv extern service Os {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn copy(dst: u64, @ptr src: [u32], len: u64) -> u64 = "memcpy"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn sigaction(sig: i32, @ptr act: [u64], old: u64) -> i32 = "sigaction"
+}
+
+@target(os: "linux")
+priv extern service Linux {
+    fn clear_cache(from: u64, to: u64) = "__clear_cache"
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+}
+
+@target(os: "macos")
+priv extern service Mac {
+    fn write_protect(on: i32) = "pthread_jit_write_protect_np"
+    fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
+    fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "shm_open"
+    fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+}
+
+priv extern service Code {
+    @indirect fn call(at: u64, address: u64) -> u64
+}
+
+/// Memory access by address inside the handler, where `std.Unsafe` can't be provided.
+priv shareable extern service Peek {
+    fn load(mut out: u64, from: u64, len: u64) -> u64 = "memcpy"
+    fn save(to: u64, value: Word, len: u64) -> u64 = "memcpy"
+}
+
+@repr(C) @derive(Copy)
+priv struct Word { value: u64 }
+
+priv extern service Back {
+    @c_symbol("proof_on_fault_x64") fn x64() -> std.ffi.CFn<u64>
+    @c_symbol("proof_on_fault_arm64") fn arm64() -> std.ffi.CFn<u64>
+}
+
+/// The machine code that faulted goes on behind its load. A recompiler goes to its slow path here.
+@overflow(wrap)
+priv fn skip(at: u64) needs { Peek } {
+    let pc: u64 = 0
+    let _ = Peek.load(mut pc, at, 8)
+    let next: Word = Word { value: pc + 4 }
+    let _ = Peek.save(at, next, 8)
+}
+
+@c_fn("proof_on_fault_x64", signal_safe: true)
+@overflow(wrap)
+priv fn on_fault_x64(_sig: i32, _info: u64, context: u64) needs { Peek } { skip(context + 168) }
+
+@c_fn("proof_on_fault_arm64", signal_safe: true)
+@overflow(wrap)
+priv fn on_fault_arm64(_sig: i32, _info: u64, context: u64) needs { Peek } {
+    if std.os.target_os() == 1u8 {
+        let machine: u64 = 0
+        let _ = Peek.load(mut machine, context + 48, 8)
+        skip(machine + 272)
+    } else {
+        skip(context + 440)
+    }
+}
+
+const RAM: u64 = 0x2000000
+const RW: i32 = 3
+const SHARED_FIXED: i32 = 0x11
+
+priv fn arm() -> bool {
+    if std.os.target_os() == 1u8 { return true }
+    std.os.host_arch_raw() is .Some(std.os.CpuArch.Aarch64)
+}
+
+priv fn say(ok: bool, text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(if ok { "ok    $text" } else { "FAIL  $text" })
+    ok
+}
+
+priv fn bad(p: u64) -> bool { p == 0 || p == std.u64.MAX }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.Unsafe } { provide { Os, Mac, Linux, Code, Back, Peek } {
+        let mac = std.os.target() is .MacOs
+        let anon: i32 = if mac { 0x1002 } else { 0x4022 }
+        let base = Os.map(0, 0x100000000, 0, anon, -1, 0)
+        if !say(!bad(base), "4 GiB of addresses reserved") { return 1 }
+
+        let fd: i32 = -1
+        if std.os.target() is .MacOs {
+            let _ = Mac.shm_unlink(c"/bcsx2-proof")
+            fd = Mac.shm_open(c"/bcsx2-proof", 0xa02, 0o600u32)
+            let _ = Mac.shm_unlink(c"/bcsx2-proof")
+        } else {
+            fd = Linux.memfd(c"ram", 0)
+        }
+        if !say(fd >= 0 && Os.ftruncate(fd, RAM.to_i64()) == 0, "32 MiB of shared memory") { return 1 }
+        let mapped = true
+        for place in [0u64, 0x20000000u64, 0x30000000u64, 0x80000000u64, 0xa0000000u64] {
+            if Os.map(base + place, RAM, RW, SHARED_FIXED, fd, 0) != base + place { mapped = false }
+        }
+        if !say(mapped, "the same memory at five places") { return 1 }
+        std.ffi.MutPtr.from_raw<u32>(base + 0x123450).write(0xcafe0001)
+        let seen = std.ffi.Ptr.from_raw<u32>(base + 0xa0123450).read()
+        if !say(seen == 0xcafe0001, "a write at one place is read at another") { return 1 }
+
+        // u32 f(address): answers 77 when the load is skipped.
+        let code = Os.map(0, 65536, 7, if mac { 0x1802 } else { 0x22 }, -1, 0)
+        let words: [u32; 4] = if arm() {
+            // mov w1,#77 ; ldr w1,[x0] ; mov w0,w1 ; ret
+            [0x528009a1u32, 0xb9400001u32, 0x2a0103e0u32, 0xd65f03c0u32]
+        } else {
+            // push 77; pop rax; nop | mov eax,[rdi]; nop; nop | ret
+            [0x90584d6au32, 0x9090078bu32, 0xc3u32, 0xccccccccu32]
+        }
+        if std.os.target() is .MacOs {
+            Mac.write_protect(0)
+            let _ = Os.copy(code, words, 16)
+            Mac.write_protect(1)
+            Mac.flush(code, 16)
+        } else {
+            let _ = Os.copy(code, words, 16)
+            Linux.clear_cache(code, code + 16)
+        }
+        let handler = if arm() { Back.arm64().raw() } else { Back.x64().raw() }
+        let act: [u64; 19] = [0; 19]
+        act[0] = handler
+        // SA_SIGINFO | SA_NODEFER, which sit at another offset and have other values on each system.
+        if mac { act[1] = 0x50u64 << 32 } else { act[17] = 0x40000004 }
+        let _ = Os.sigaction(11, act, 0)
+        let _ = Os.sigaction(if mac { 10 } else { 7 }, act, 0)
+
+        if !say(Code.call(code, base + 0x123450) == 0xcafe0001, "machine code reads the memory") { return 1 }
+        let t0 = std.perf.now_ns()
+        let taken: u64 = 0
+        for i in 0u64..100000u64 { if Code.call(code, base + 0x10000000 + i % 4096 * 4) == 77 { taken += 1 } }
+        let t1 = std.perf.now_ns()
+        if !say(taken == 100000, "a touch of a device address is caught, ${(t1 - t0) / 100000} ns each") { return 1 }
+        0
+    } }
+}
