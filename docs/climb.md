@@ -72,5 +72,7 @@ What was tried to make its translated code faster, and what it brought. Measured
 | Cut the operands of a sum without a branch, both alike, instead of finding the smaller one first | floats | 85.8 | 78.5 | yes |
 | Test a result for "too large" and "too small" with one comparison | floats | 78.5, 279.8 million instructions | 78.6, 262.1 million instructions | yes: no faster, but less code |
 | Divide with the console's rounding instead of to the nearest | floats, which divides three times in 40 operations | 97.7 on that day | 144.8 | yes: it is slower and right. About 100 cycles more per division. Saving fewer registers around the routine is the first thing to try |
+| Go back over the exact quotient's digits with one jump per digit that nobody can foresee instead of four, take the unsure range as narrow as it really is, half as wide, and save three registers fewer | floats | 146.0, 352.8 million instructions | 123.1, 332.7 million instructions | yes: the same in 30 million random divisions |
+| When a digit is unsure, look whether the ones before it lead to the same answer, before working out all 25 | floats | 123.1 | 126.4, with the older version at 148.4 in the same run | no: nothing beyond the noise |
 
-What the time goes into now: it is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.
+What the time goes into now: a division takes about 56 cycles, a fifth of the whole benchmark. The rest is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.
