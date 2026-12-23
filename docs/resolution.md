@@ -1,6 +1,8 @@
 # A higher resolution on the graphics card
 
-A plan, not built yet. The menu gets a choice of 1x, 2x and 3x, and 1x stays the default. 1x stays exactly what the console draws, and the reference.
+The menu gets a choice of 1x, 2x and 3x, and 1x stays the default. 1x stays exactly what the console draws, and the reference.
+
+Built so far: the planes, the rule for whole pixels and the marks for what was drawn. `--scale 2` or `3` draws that way, in `bcsx2 play --card` and together with `--metal`. Not built yet: the menu, a step down when pictures come late, copies inside memory on the card, and leaving out work for pages that are the same in all planes.
 
 ## The idea: more graphics memories, not larger pictures
 
@@ -23,6 +25,16 @@ Supersampling graphics memory isn't a new idea, and parallel-gs is known for it.
 - The shader works out colors, depth and texture places at x + i/N, y + j/N. A texture is read from the plane that is being drawn.
 - The picture for the window takes its pixels from the planes in turn. No other scaling is needed.
 
+## A texture that was drawn itself
+
+Plane (i, j) holds the picture as seen i/N of a pixel further right. So what lies at place u of the picture lies at u - i/N in that plane. A texture from an upload is the same in all planes and must not be moved. The card's worker therefore keeps a mark for each block of memory: drawn into, or replaced by an upload since.
+
+- With a filter, a drawn texture is read from the plane that is being drawn, at u - i/N and v - j/N.
+- Without a filter, all planes together are a finer picture, and the closest of its pixels is taken, whichever plane has it. Where a step of one pixel is exactly one texel, that is the plane's own.
+- Plane (0, 0) always does what the console does.
+
+The first version didn't move anything. Copies looked right, but mirrored, stretched and turned pictures got ragged edges, worse than at 1x. `tests/graphics/reuse_tape.py` found that.
+
 ## What keeps the size of a pixel
 
 Some things have to be the same in all planes, or they come out wrong:
@@ -30,7 +42,8 @@ Some things have to be the same in all planes, or they come out wrong:
 | What | Why | Rule |
 |---|---|---|
 | Sprites and rectangles with a texture at its own size | Text, status bars and copies of whole pictures begin in the middle of a texel. Half a pixel further is already the next one, so letters would lose a column and gain a wrong one | Coverage and texture place are those of the whole pixel. A copied picture still keeps its resolution, since each plane copies its own |
-| Triangles that draw such a rectangle | the same, and a program may draw any rectangle as two triangles | the same rule when a step of one pixel is a step of exactly one texel, and Q doesn't change |
+| Triangles that draw such a rectangle | the same, and a program may draw any rectangle as two triangles | the same rule in each direction in which a step of one pixel is a step of one texel, and Q doesn't change. Without a filter, up to an eighth more or less counts as one too, since which texel is left out or drawn twice should then go by whole pixels as well |
+| Any rectangle, scaled or not, upright and with a single Q | the parts of its last pixel would see texels beyond what the console sees, often a neighbor in the same texture | places are held between those of the first and the last whole pixel |
 | Lines and points | at 3x a line would be a third as wide | those of the whole pixel |
 | Dithering, scissor, skipped rows | belong to the pixel | the whole pixel's place |
 
@@ -68,4 +81,14 @@ Everything else gets finer: triangles, scaled sprites, smooth edges.
 
 ## What our tests can't show
 
-The free programs here hardly ever use what they drew. Of 15 tapes, one reads a drawn page as a texture (gsKit `textures`, with a texture of a single pixel that looks like it was never set up), and none uploads over one. The random tapes with `--races` do all of it, and prove plane (0, 0). Whether the other planes look right there, nobody can say from random shapes. So `tests/graphics/` gets a program that does on purpose what games are known for: a picture drawn smaller and then stretched, a blur, a palette from a picture, a single channel, a mirror. It is compared with the same scene drawn directly at 2x.
+The free programs here hardly ever use what they drew. Of 15 tapes, one reads a drawn page as a texture (gsKit `textures`, with a texture of a single pixel that looks like it was never set up), and none uploads over one. The random tapes with `--races` do all of it, and prove plane (0, 0). Whether the other planes look right there, nobody can say from random shapes. So `tests/graphics/reuse_tape.py` does on purpose what games are known for, and compares each with the same scene drawn directly. How far both are apart, as the mean difference of a color from 0 to 255:
+
+| | 1x | 2x | 3x |
+|---|---|---|---|
+| copied by a rectangle, by two triangles; a palette from a picture; a single channel; a blur by one pixel | 0 | 0 | 0 |
+| mirrored | 0.83 | 0.72 | 0.67 |
+| half the size, then stretched | 5.96 | 5.91 | 5.86 |
+| squeezed from 128 texels to 126 pixels | 1.32 | 0.83 | 0.49 |
+| on a slanted wall | 1.78 | 1.12 | 0.76 |
+
+`--check` fails when one of the first row isn't 0, when another gets worse with a higher scale, or when a texel from outside the scene shows.
