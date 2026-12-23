@@ -26,6 +26,7 @@ Arithmetic that a program controls goes into functions marked `@overflow(wrap)`.
 |---|---|---|---|---|
 | Graphics | `src/gs/` | all of `src/gs/port.blood`: `gif_feed` (paths 1 to 3), `gs_download`, `gif_read`, `gif_write`, `gs_read`, `gs_write`, `GsPort.field` | `m.gs` | `gs/`, `dma/vif/mskpath3` with the vector part, ps2sdk's `draw` and `graph` samples |
 | Vector units | `src/vu/` | all of `src/vu/port.blood`: `vif_feed`, `vif_tag`, `vif_read`, `vif_write`, `cop2`. XGKICK calls `gif_feed(1, ...)` | `m.vu` | `vu/`, `cpu/vu0_macro`, `dma/vif` |
+| Video decoder | `src/ipu/` | `ipu_read`, `ipu_write`, `ipu_out`, `ipu_feed`, `ipu_drain`, `ipu_due`. See [video.md](video.md) | `m.ipu` | films compared with ffmpeg, by hand |
 | Second processor | `src/iop/`, `src/disc/` | all of `src/iop/sif.blood` | `m.sif` | `cpu/iop`, `kernel/iop` (`.irx` files), ps2sdk's `rpc` samples |
 
 - **VU memory** at `m.mem.vu`: VU0 code at 0, VU0 data at 0x4000, VU1 code at 0x8000, VU1 data at 0xc000, as on the EE's bus. The small ones repeat every 4 KiB.
@@ -58,6 +59,7 @@ Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 | `tests/hardware.sh BCSX2 [PATTERN]` | runs ps2autotests and compares every line with what a real console printed. 76 of 78 programs match. The others are `cpu/ee_fpu/branchdelay` and `vu/lower/efu` |
 | `tests/compare.sh BCSX2 FILE.elf...` | translated code against the interpreter. All 72 programs tried agree. It can't see a mistake that both make, such as a wrong event, so run the hardware tests too |
 | `BCSX2 --compare --single FILE.elf` | names the block that is wrong |
+| `tests/level.py BCSX2 [--wait N]` | plays the first level of the same game to its end. It reads from the game's memory where everything is and thinks ahead, so it doesn't depend on exact timing. With `--wait` everything in the level is somewhere else. It was tried with eight waits |
 | `bench/game.sh BCSX2` | plays a free game from its disc into its first level, and shows how long each part took per picture. `--times-to FILE` writes the same numbers for any program |
 | `tools/build-arm64.sh OUT` | the arm64 build for qemu, for the same two tests |
 | `tests/vu/run.sh` | random programs for the vector units, in machine code and in the interpreter. About 20 s on 8 cores, for every change to them, `emit.blood` or the shared assembler. `long` is by hand |

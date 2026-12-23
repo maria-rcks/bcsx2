@@ -217,6 +217,8 @@ fn Machine.dma_move(mut m: Machine, i: u64, c: Channel) -> u32 needs { std.Unsaf
         0 => took = m.vif_feed(0, here, n)
         1 => took = if (c.chcr & 1) != 0 { m.vif_feed(1, here, n) } else { m.gs_download(here, n) }
         2 => took = m.gif_feed(3, here, n)
+        3 => took = m.ipu_drain(here, n)
+        4 => took = m.ipu_feed(here, n)
         6 => m.sif_from_ee(c.madr, n)
         8 | 9 => {
             let pad = c.sadr & 0x3ff0

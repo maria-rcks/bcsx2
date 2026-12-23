@@ -1,0 +1,184 @@
+/// Decoding of MPEG video: the bits, the codes, and one block of 8 by 8 samples.
+namespace bcsx2
+
+/// Instead of a value: there aren't enough bits yet, or no such code exists.
+const NOT_YET: i32 = -0x40000000
+const NO_SUCH: i32 = -0x40000001
+
+/// Bits that are there.
+@inline @overflow(wrap)
+fn Ipu.left(g: Ipu) -> u64 {
+    let all = (g.data.len() - g.head) * 8
+    if all > g.bit { all - g.bit } else { 0 }
+}
+/// The next `n` bits, 1 to 32, and zeros where there aren't any.
+@overflow(wrap)
+fn Ipu.peek(g: Ipu, n: u32) -> u32 {
+    let at = g.head + (g.bit >> 3)
+    let x: u64 = 0
+    for i in 0u64..5u64 { x = (x << 8) | if at + i < g.data.len() { g.data[at + i].to_u64() } else { 0 } }
+    ((x >> (40 - (g.bit & 7) - n.to_u64())) & ((1u64 << n) - 1)).to_u32()
+}
+@inline @overflow(wrap)
+fn Ipu.skip(mut g: Ipu, n: u32) {
+    g.bit += n.to_u64()
+    while g.bit >= 128 && g.head < g.data.len() {
+        g.head += 16
+        g.bit -= 128
+    }
+}
+/// Takes `n` bits, 0 to 32.
+fn Ipu.take(mut g: Ipu, n: u32) -> i32 {
+    if n == 0 { return 0 }
+    if g.left() < n.to_u64() { return NOT_YET }
+    let x = g.peek(n)
+    g.skip(n)
+    x.to_i32()
+}
+/// Takes a code of table `t`: its value, and its length in `g.long`.
+@overflow(wrap)
+fn Ipu.code(mut g: Ipu, t: u64) -> i32 {
+    let bits = g.codes[t].bits
+    let entry = g.codes[t].at[g.peek(bits).to_u64()].to_u32()
+    if entry == NO_CODE.to_u32() { return if g.left() < bits.to_u64() { NOT_YET } else { NO_SUCH } }
+    let long = (entry >> 11) + 1
+    if g.left() < long.to_u64() { return NOT_YET }
+    g.skip(long)
+    g.long = long
+    (entry & 0x7ff).to_i32()
+}
+
+/// Decodes block `i` of a macroblock, 0 to 3 for brightness and 4 and 5 for colour, and puts its samples into
+/// `g.block`. Without enough bits it answers NOT_YET and leaves everything as it was.
+fn Ipu.read_block(mut g: Ipu, i: u32, intra: bool) -> i32 {
+    let before = (g.head, g.bit)
+    let which = if i < 4 { 0u64 } else { (i - 3).to_u64() }
+    let predicted = g.dc[which]
+    let got = g.read_coefficients(i, which, intra)
+    if got < 0 {
+        g.head = before.0
+        g.bit = before.1
+        g.dc[which] = predicted
+    }
+    got
+}
+
+@overflow(wrap)
+fn Ipu.read_coefficients(mut g: Ipu, i: u32, which: u64, intra: bool) -> i32 {
+    g.block = [0; 64]
+    let old = (g.ctrl & CTRL_MPEG1) != 0
+    let alternate = (g.ctrl & CTRL_ALTERNATE) != 0
+    let step = if (g.ctrl & CTRL_STEPS) != 0 && !old { STEPS[(g.step & 31).to_u64()].to_i32() } else { (g.step & 31).to_i32() * 2 }
+    let table = if intra && !old && (g.ctrl & CTRL_INTRA_TABLE) != 0 { T_ONE } else { T_ZERO }
+    let n: u32 = 0
+    let sum: i32 = 0
+    if intra {
+        let size = g.code(if which == 0 { T_LUMA } else { T_CHROMA })
+        if size < 0 { return size }
+        let bits = g.take(size.to_u32())
+        if bits < 0 { return bits }
+        if size > 0 { g.dc[which] += if (bits >> (size - 1)) != 0 { bits } else { bits - (1i32 << size) + 1 } }
+        let precision = ((g.ctrl >> 16) & 3).to_i32()
+        let value = if old { g.dc[which] * 8 } else { g.dc[which] * (8i32 >> precision) }
+        g.block[0] = value
+        sum = value
+        n = 1
+    }
+    loop {
+        let run: u32 = 0
+        let level: i32 = 0
+        if n == 0 && g.peek(1) == 1 {
+            // The first code of all can't be the end, so a single bit is enough for the most common one.
+            let sign = g.take(2)
+            if sign < 0 { return sign }
+            level = if (sign & 1) != 0 { -1 } else { 1 }
+        } else {
+            let x = g.code(table)
+            if x < 0 { return x }
+            if x.to_u32() == LEVEL_END { break }
+            if x.to_u32() == LEVEL_ESCAPE {
+                let r = g.take(6)
+                if r < 0 { return r }
+                run = r.to_u32()
+                let l = g.take(if old { 8 } else { 12 })
+                if l < 0 { return l }
+                if old {
+                    level = if l > 127 { l - 256 } else { l }
+                    if l == 0 || l == 128 {
+                        let more = g.take(8)
+                        if more < 0 { return more }
+                        level = if l == 0 { more } else { more - 256 }
+                    }
+                } else { level = if l > 2047 { l - 4096 } else { l } }
+            } else {
+                run = x.to_u32() & 31
+                let sign = g.take(1)
+                if sign < 0 { return sign }
+                level = if sign != 0 { -(x >> 5) } else { x >> 5 }
+            }
+        }
+        n += run
+        if n > 63 { return NO_SUCH }
+        let at = if alternate { ALTERNATE[n.to_u64()] } else { ZIGZAG[n.to_u64()] }
+        let place = IN_ZIGZAG[at.to_u64()].to_u64()
+        let weight = if intra { g.intra[place].to_i32() } else { g.inter[place].to_i32() }
+        let sign = if level > 0 { 1i32 } else if level < 0 { -1i32 } else { 0i32 }
+        let x = if intra { level * 2 * weight * step / 32 } else { (level * 2 + sign) * weight * step / 32 }
+        if old && (x & 1) == 0 && x != 0 { x -= sign }
+        x = if x > 2047 { 2047 } else if x < -2048 { -2048 } else { x }
+        g.block[at.to_u64()] = x
+        sum += x
+        n += 1
+    }
+    // The standard keeps coders and decoders from drifting apart this way.
+    if !old && (sum & 1) == 0 { g.block[63] ^= 1 }
+    transform(mut g.block)
+    0
+}
+
+/// cos(k * pi / 16) / 2, times 2 to the 14th.
+const C1: i32 = 8035
+const C2: i32 = 7568
+const C3: i32 = 6811
+const C4: i32 = 5793
+const C5: i32 = 4551
+const C6: i32 = 3135
+const C7: i32 = 1598
+
+/// The inverse cosine transform, first over the rows and then over the columns.
+@overflow(wrap)
+fn transform(mut b: [i32; 64]) {
+    for r in 0u64..8u64 { turn(mut b, r * 8, 1, 11) }
+    for c in 0u64..8u64 { turn(mut b, c, 8, 17) }
+    for i in 0u64..64u64 { b[i] = if b[i] > 255 { 255 } else if b[i] < -256 { -256 } else { b[i] } }
+}
+@inline @overflow(wrap)
+fn turn(mut b: [i32; 64], at: u64, by: u64, shift: i32) {
+    let half = 1i32 << (shift - 1)
+    let x0 = b[at]
+    let x1 = b[at + by]
+    let x2 = b[at + by * 2]
+    let x3 = b[at + by * 3]
+    let x4 = b[at + by * 4]
+    let x5 = b[at + by * 5]
+    let x6 = b[at + by * 6]
+    let x7 = b[at + by * 7]
+    if (x1 | x2 | x3 | x4 | x5 | x6 | x7) == 0 {
+        let all = (x0 * C4 + half) >> shift
+        for i in 0u64..8u64 { b[at + by * i] = all }
+        return
+    }
+    let p = (x0 + x4) * C4 + half
+    let q = (x0 - x4) * C4 + half
+    let s = x2 * C2 + x6 * C6
+    let t = x2 * C6 - x6 * C2
+    let even = [p + s, q + t, q - t, p - s]
+    let odd = [
+        x1 * C1 + x3 * C3 + x5 * C5 + x7 * C7, x1 * C3 - x3 * C7 - x5 * C1 - x7 * C5
+        x1 * C5 - x3 * C1 + x5 * C7 + x7 * C3, x1 * C7 - x3 * C5 + x5 * C3 - x7 * C1,
+    ]
+    for i in 0u64..4u64 {
+        b[at + by * i] = (even[i] + odd[i]) >> shift
+        b[at + by * (7 - i)] = (even[i] - odd[i]) >> shift
+    }
+}

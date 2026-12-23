@@ -1,0 +1,33 @@
+/// Lets a script play: it sees the main memory between two pictures and says which buttons to hold.
+namespace bcsx2
+
+/// Tells the script the number of the picture, answers what it asks, and returns when it wants to go on.
+///
+///     picture 5200              we say this first
+///     read 3fee08 1 142cfb0 8   addresses in hexadecimal, each with a number of words. The answer is one line of words
+///     hold 16416                the buttons, as for `--press`, and on to the next picture
+///
+/// Anything else, or the end of its lines, ends the run.
+@overflow(wrap)
+pub fn Machine.ask(mut m: Machine, picture: u64, mut from: std.io.StdinLineReader) needs { std.Unsafe, std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("picture $picture\n") ?? ()
+    loop {
+        let .Some(line) = from.next_line() ?? .None else { break }
+        let words = line.trim().split(" ")
+        if words[0] == "hold" && words.len() == 2 {
+            m.pad_input(0, ~((std.num.parse_u64(words[1]) ?? 0) & 0xffff).to_u16(), [0x80; 4])
+            return
+        }
+        if words[0] != "read" { break }
+        let answer: str = ""
+        let i: u64 = 1
+        while i + 1 < words.len() {
+            let at = (std.num.parse_u64_radix(words[i], 16) ?? 0).to_u32() & 0x1fffffc
+            let count = (std.num.parse_u64(words[i + 1]) ?? 0) & 0xffff
+            for k in 0u64..count { answer.push("${hex(m.mem.word((at + k.to_u32() * 4) & 0x1fffffc))} ") }
+            i += 2
+        }
+        let _ = std.sys.Stdio.write_out("$answer\n") ?? ()
+    }
+    m.stopped = true
+}

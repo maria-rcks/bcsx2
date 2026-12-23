@@ -3,7 +3,7 @@ namespace bcsx2
 
 const HELP: str = """
     usage: bcsx2 [--seconds N] [--interpret | --compare [--single]] [--log] [--trace] [--within MS]
-                 [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]...
+                 [--disc IMAGE [--list]] [--card FILE]... [--press N:BUTTONS]... [--ask N]
                  [--png FILE] [--tape FILE [--tape-from N]] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
                  [--window | --background] [--mute] [--metal | --hands N]
                  [FILE.elf | FILE.irx]
@@ -13,6 +13,7 @@ const HELP: str = """
       --list       only print the disc's files, with checksums
       --card FILE  a memory card, made if it isn't there
       --press N:B  from picture N on, hold the buttons with the bits B
+      --ask N      from picture N on, a script answers on the input which buttons to hold. See ask.blood
       --wav FILE   write the sound
       --memory FILE  write the main memory as it is at the end
       --png FILE   write the last picture
@@ -51,6 +52,8 @@ pub struct Options {
     cards: Vec<str> = []
     /// From this picture on, these buttons.
     presses: Vec<(u64, u64)> = []
+    /// From this picture on, a script says which. 0 for never.
+    ask: u64 = 0
     /// Parts of the run to sum up: name, first and last picture.
     parts: Vec<(str, u64, u64)> = []
     /// In a window, and there without taking the keyboard.
@@ -65,7 +68,7 @@ fn options(args: Vec<str>) -> Options {
         let more = i + 1 < args.len()
         let next = if more { args[i + 1].clone() } else { "" }
         let took = more
-        if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more { o.hands = (std.num.parse_u64(next) ?? 0).to_u32() } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--tape-from" && more { o.tape_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--press" && more {
+        if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more { o.hands = (std.num.parse_u64(next) ?? 0).to_u32() } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--tape-from" && more { o.tape_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--ask" && more { o.ask = std.num.parse_u64(next) ?? 0 } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--press" && more {
             // From picture N on, these buttons: a number with a bit for each, as a controller sends them.
             let parts = next.split(":")
             if parts.len() == 2 { o.presses.push((std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)) }
@@ -226,6 +229,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     let desk = if can { team_open() } else { 0 }
     let memory = if desk != 0 { card_memory() } else { 0 }
     let vram = m.mem.vram
+    let script = std.io.StdinLineReader.new(std.io.Options {})
     scope {
         let a = fork { team_work(team, vram, 0, hands) }
         let b = fork { team_work(team, vram, 1, hands) }
@@ -261,6 +265,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
                 let _ = std.sys.Stdio.write_out(m.out) ?? ()
                 m.out.clear()
             }
+            if o.ask != 0 && fields >= o.ask { m.ask(fields, mut script) }
         }
         m.gs.dismiss()
         team_close(team)
