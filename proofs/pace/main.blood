@@ -1,0 +1,65 @@
+/// Does a Blood program hold 60 frames per second without pauses of its own? Each frame does 6 ms of
+/// work that allocates and frees like a real program, then waits for its exact time. There is no
+/// garbage collector to stop it, so what is left is how punctually the system wakes it.
+namespace proof_pace
+
+@repr(C) @derive(Copy)
+priv struct Span { seconds: i64, nanos: i64 }
+
+priv extern service Os {
+    fn nanosleep(span: Span, rest: u64) -> i32 = "nanosleep"
+}
+
+const FRAME: u64 = 16666667
+const FRAMES: u64 = 1200
+const WORK: u64 = 6000000
+/// The last stretch is waited out awake: sleeping is only punctual to a fraction of a millisecond.
+const AWAKE: u64 = 1000000
+
+@overflow(wrap)
+priv fn work(until: u64, mut kept: Vec<Vec<u64>>, mut seed: u64) -> u64 {
+    let sum: u64 = 0
+    while std.perf.now_ns() < until {
+        let block: Vec<u64> = []
+        seed = seed * 6364136223846793005 + 1442695040888963407
+        let n = (seed >> 40) % 3000 + 16
+        for i in 0..n { block.push(seed ^ i) }
+        sum += block[n / 2]
+        let slot = (seed >> 20) % kept.len()
+        kept[slot] = move block
+    }
+    sum
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Os } {
+        let kept: Vec<Vec<u64>> = []
+        for _i in 0..512 { kept.push([]) }
+        let late: Vec<u64> = Vec.with_capacity<u64>(FRAMES)
+        let longest_work: u64 = 0
+        let seed: u64 = 1
+        let sum: u64 = 0
+        let start = std.perf.now_ns() + FRAME
+        for n in 0..FRAMES {
+            let due = start + n * FRAME
+            let now = std.perf.now_ns()
+            if now + AWAKE < due {
+                let rest = due - now - AWAKE
+                let _ = Os.nanosleep(Span { seconds: 0, nanos: rest.to_i64() }, 0)
+            }
+            while std.perf.now_ns() < due {}
+            let begun = std.perf.now_ns()
+            late.push(begun - due)
+            sum = sum.wrapping_add(work(begun + WORK, mut kept, mut seed))
+            let took = std.perf.now_ns() - begun
+            if took > longest_work { longest_work = took }
+        }
+        late.sort()
+        let missed: u64 = 0
+        for l in late { if l > 1000000 { missed += 1 } }
+        std.sys.Stdio.eprintln("$FRAMES frames at 60 per second, ${sum % 2} ")
+        std.sys.Stdio.eprintln("a frame starts late by: middle ${late[FRAMES / 2]} ns, 99 of 100 under ${late[FRAMES * 99 / 100]} ns, worst ${late[FRAMES - 1]} ns")
+        std.sys.Stdio.eprintln("late by more than 1 ms: $missed; longest 6 ms of work took ${longest_work / 1000} us")
+        if missed * 100 > FRAMES { 1 } else { 0 }
+    }
+}

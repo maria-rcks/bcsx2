@@ -1,0 +1,20 @@
+Package {
+    name: "proof_metal"
+    entry: "proof_metal.main"
+    toolchain: "0.0.19"
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            "NSString", "MTLTextureDescriptor", "MTLRenderPipelineDescriptor", "MTLRenderPassDescriptor",
+            "stringWithUTF8String:", "UTF8String", "name", "localizedDescription",
+            "newLibraryWithSource:options:error:", "newFunctionWithName:", "newCommandQueue", "commandBuffer",
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", "setUsage:", "setStorageMode:", "newTextureWithDescriptor:",
+            "new", "setVertexFunction:", "setFragmentFunction:", "colorAttachments", "objectAtIndexedSubscript:", "setPixelFormat:",
+            "newRenderPipelineStateWithDescriptor:error:", "renderPassDescriptor", "setTexture:", "setLoadAction:", "setStoreAction:",
+            "setClearColor:", "renderCommandEncoderWithDescriptor:", "setRenderPipelineState:", "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+            "endEncoding", "commit", "waitUntilCompleted", "GPUStartTime", "GPUEndTime", "status",
+            "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+        ]
+        macos: Link { frameworks: ["Foundation", "Metal"] }
+    }
+}

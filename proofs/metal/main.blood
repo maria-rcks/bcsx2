@@ -1,0 +1,160 @@
+/// Can Blood drive Metal, and can the shader itself do the console's blending?
+/// The graphics chip blends with whole numbers, ((A - B) * C >> 7) + D, and may let the result wrap,
+/// which no graphics card does by itself. On Apple's chips a shader can read the pixel it is about
+/// to replace, in drawing order. So this draws many layers over each other in one draw call and
+/// compares every pixel with the same sum done in Blood.
+namespace proof_metal
+
+@derive(Copy) @repr(transparent)
+pub struct Obj { priv raw: u64 }
+@repr(C) @derive(Copy)
+pub struct ClearColor { r: f64, g: f64, b: f64, a: f64 }
+@repr(C) @derive(Copy)
+pub struct Region { x: u64, y: u64, z: u64, w: u64, h: u64, d: u64 }
+
+priv extern service Metal {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc_class("MTLTextureDescriptor") fn texture_class() -> Obj
+    @objc_class("MTLRenderPipelineDescriptor") fn pipeline_class() -> Obj
+    @objc_class("MTLRenderPassDescriptor") fn pass_class() -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, text: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn text(s: Obj) -> std.ffi.Ptr<u8>
+    @objc("name") fn name(device: Obj) -> Obj
+    @objc("localizedDescription") fn describe(error: Obj) -> Obj
+    @objc("newLibraryWithSource:options:error:") fn library(device: Obj, source: Obj, options: u64, mut error: u64) -> Option<Obj>
+    @objc("newFunctionWithName:") fn function(library: Obj, name: Obj) -> Option<Obj>
+    @objc("newCommandQueue") fn queue(device: Obj) -> Obj
+    @objc("commandBuffer") fn commands(queue: Obj) -> Obj
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn texture_2d(cls: Obj, format: u64, w: u64, h: u64, mips: bool) -> Obj
+    @objc("setUsage:") fn set_usage(d: Obj, usage: u64)
+    @objc("setStorageMode:") fn set_storage(d: Obj, mode: u64)
+    @objc("newTextureWithDescriptor:") fn texture(device: Obj, d: Obj) -> Option<Obj>
+    @objc("new") fn new(cls: Obj) -> Obj
+    @objc("setVertexFunction:") fn set_vertex(p: Obj, f: Obj)
+    @objc("setFragmentFunction:") fn set_fragment(p: Obj, f: Obj)
+    @objc("colorAttachments") fn attachments(p: Obj) -> Obj
+    @objc("objectAtIndexedSubscript:") fn at(list: Obj, i: u64) -> Obj
+    @objc("setPixelFormat:") fn set_format(a: Obj, format: u64)
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn pipeline(device: Obj, p: Obj, mut error: u64) -> Option<Obj>
+    @objc("renderPassDescriptor") fn pass(cls: Obj) -> Obj
+    @objc("setTexture:") fn set_texture(a: Obj, t: Obj)
+    @objc("setLoadAction:") fn set_load(a: Obj, action: u64)
+    @objc("setStoreAction:") fn set_store(a: Obj, action: u64)
+    @objc("setClearColor:") fn set_clear(a: Obj, move c: ClearColor)
+    @objc("renderCommandEncoderWithDescriptor:") fn encoder(commands: Obj, pass: Obj) -> Obj
+    @objc("setRenderPipelineState:") fn use_pipeline(e: Obj, p: Obj)
+    @objc("drawPrimitives:vertexStart:vertexCount:instanceCount:") fn draw(e: Obj, kind: u64, start: u64, count: u64, instances: u64)
+    @objc("endEncoding") fn end(e: Obj)
+    @objc("commit") fn commit(c: Obj)
+    @objc("waitUntilCompleted") fn wait(c: Obj)
+    @objc("GPUStartTime") fn started(c: Obj) -> f64
+    @objc("GPUEndTime") fn ended(c: Obj) -> f64
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:") fn read(t: Obj, @ptr mut out: [u32], row: u64, move area: Region, level: u64)
+}
+
+const SHADER: std.ffi.CStr = c"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 at [[position]]; uint layer [[flat]]; };\nvertex V v(uint i [[vertex_id]], uint n [[instance_id]]) {\n  V o; o.at = float4(float(i & 1) * 4 - 1, float(i >> 1) * 4 - 1, 0, 1); o.layer = n; return o; }\nfragment uint4 f(V in [[stage_in]], uint4 below [[color(0)]]) {\n  uint n = in.layer; uint x = uint(in.at.x), y = uint(in.at.y);\n  int4 s = int4((n * 37 + x) & 255, (n * 91 + y) & 255, (n * 13 + x + y) & 255, 0);\n  int c = int((n * 29 + x * 3) & 255);\n  int4 d = int4(below);\n  int4 r = ((s - d) * c >> 7) + d;\n  return uint4(uint3(r.rgb) & 255, uint(c)); }\n"
+
+const W: u64 = 640
+const H: u64 = 448
+const LAYERS: u64 = 200
+const RGBA8_UINT: u64 = 73
+
+@overflow(wrap)
+priv fn expected(x: u32, y: u32) -> u32 {
+    let r: i32 = 10
+    let g: i32 = 20
+    let b: i32 = 30
+    let a: i32 = 40
+    for n in 0u32..LAYERS.to_u32() {
+        let c = ((n * 29 + x * 3) & 255).to_i32()
+        r = ((((((n * 37 + x) & 255).to_i32() - r) * c) >> 7) + r) & 255
+        g = ((((((n * 91 + y) & 255).to_i32() - g) * c) >> 7) + g) & 255
+        b = ((((((n * 13 + x + y) & 255).to_i32() - b) * c) >> 7) + b) & 255
+        a = c
+    }
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}
+
+priv fn read_text(s: Obj) -> str needs { Metal, std.Unsafe } {
+    let p = Metal.text(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 400 {
+        let c = p.read_at(i)
+        if c == 0 { break }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn why(error: u64) -> str needs { Metal, std.Unsafe } {
+    if error == 0 { return "no reason given" }
+    read_text(Metal.describe(Obj { raw: error }))
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.Unsafe } { provide { Metal } {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        let .Some(device) = Metal.device() else { std.sys.Stdio.eprintln("FAIL  no Metal device"); return 1 }
+        std.sys.Stdio.eprintln("ok    device: ${read_text(Metal.name(device))}")
+        let error: u64 = 0
+        let .Some(library) = Metal.library(device, Metal.string(Metal.string_class(), SHADER), 0, mut error) else {
+            std.sys.Stdio.eprintln("FAIL  shader: ${why(error)}")
+            return 1
+        }
+        let .Some(vertex) = Metal.function(library, Metal.string(Metal.string_class(), c"v")) else { return 1 }
+        let .Some(fragment) = Metal.function(library, Metal.string(Metal.string_class(), c"f")) else { return 1 }
+
+        let wanted = Metal.texture_2d(Metal.texture_class(), RGBA8_UINT, W, H, false)
+        Metal.set_usage(wanted, 5)
+        Metal.set_storage(wanted, 0)
+        let .Some(target) = Metal.texture(device, wanted) else { std.sys.Stdio.eprintln("FAIL  texture"); return 1 }
+
+        let recipe = Metal.new(Metal.pipeline_class())
+        Metal.set_vertex(recipe, vertex)
+        Metal.set_fragment(recipe, fragment)
+        Metal.set_format(Metal.at(Metal.attachments(recipe), 0), RGBA8_UINT)
+        let .Some(pipeline) = Metal.pipeline(device, recipe, mut error) else {
+            std.sys.Stdio.eprintln("FAIL  pipeline: ${why(error)}")
+            return 1
+        }
+        let queue = Metal.queue(device)
+
+        let best: f64 = 1000.0
+        for _round in 0..20 {
+            let pass = Metal.pass(Metal.pass_class())
+            let color = Metal.at(Metal.attachments(pass), 0)
+            Metal.set_texture(color, target)
+            Metal.set_load(color, 2)
+            Metal.set_store(color, 1)
+            Metal.set_clear(color, ClearColor { r: 10.0, g: 20.0, b: 30.0, a: 40.0 })
+            let commands = Metal.commands(queue)
+            let encoder = Metal.encoder(commands, pass)
+            Metal.use_pipeline(encoder, pipeline)
+            Metal.draw(encoder, 3, 0, 3, LAYERS)
+            Metal.end(encoder)
+            Metal.commit(commands)
+            Metal.wait(commands)
+            let took = Metal.ended(commands) - Metal.started(commands)
+            if took > 0.0 && took < best { best = took }
+        }
+
+        let pixels: Vec<u32> = Vec.with_capacity<u32>(W * H)
+        for _i in 0..W * H { pixels.push(0) }
+        Metal.read(target, mut pixels, W * 4, Region { x: 0, y: 0, z: 0, w: W, h: H, d: 1 }, 0)
+        let wrong: u64 = 0
+        for y in 0u32..H.to_u32() {
+            for x in 0u32..W.to_u32() {
+                if pixels[y.to_u64() * W + x.to_u64()] != expected(x, y) { wrong += 1 }
+            }
+        }
+        std.sys.Stdio.eprintln("${if wrong == 0 { "ok  " } else { "FAIL" }}  $LAYERS layers blended in order by the shader, $wrong of ${W * H} pixels differ")
+        std.sys.Stdio.eprintln("ok    ${(best * 1000000.0).to_u64()} us for ${LAYERS * W * H / 1000000} million blended pixels")
+        if wrong == 0 { 0 } else { 1 }
+    } }
+}

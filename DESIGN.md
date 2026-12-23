@@ -1,0 +1,87 @@
+# Design
+
+bcsx2 runs PlayStation 2 programs on Apple silicon Macs and on x86-64 Linux. The Mac comes first. It is written in Blood, and no other emulator is inside.
+
+## The console
+
+| Part | Speed | What it does |
+|---|---|---|
+| EE | 294.9 MHz | Main processor: 64-bit MIPS with 128-bit registers, a float unit and 32 MB of memory |
+| VU0, VU1 | 294.9 MHz | Two vector processors. VU1 turns models into triangles, usually on its own |
+| GS | 147.5 MHz | Graphics chip with 4 MB of its own memory |
+| IOP | 36.9 MHz | Second MIPS processor for disc, sound, controllers and memory cards |
+| IPU, SPU2 | | Video decoder, and 48 voices of sound |
+
+## Processors
+
+**Interpreters come first and stay.** They follow the documentation, not speed. Each has to pass the tests recorded on a real console. Every recompiler is then compared with its interpreter, block by block, on the same state.
+
+**The recompilers write arm64 and x86-64 directly.** Both share the decoder and the analysis, and differ only in the last step.
+
+- **Quick, then good.** A block is translated in one pass the first time it runs. Hot ones are translated again as a whole loop or function, on another core, while the first version goes on running.
+- **Registers stay in registers.** arm64 has 31 whole-number and 32 vector registers, enough to keep the console's busy ones loaded across blocks.
+- **Memory is one instruction.** The console's addresses are one 4 GiB range on the host, with RAM mapped at each of its mirrors. A device address faults once, and that instruction is replaced by the slow path.
+- **Exits, not calls.** Machine code never calls Blood. For a device or a rare instruction it returns a reason, and the loop in Blood handles it and goes back in. So a recompiler can't break a borrow that Blood believes in.
+- **Floats.** The console has no infinity or NaN and rounds toward zero. The host's rounding mode does the second. For the first, the plan is to look at the host's exception flags once per block and repeat the block exactly if one is set, instead of clamping every result. This still has to be proven.
+- **VU programs are translated whole.** They are small and known when they are uploaded, so pipeline delays and unused flags are settled then. Results are kept by content.
+
+## Threads
+
+1. **Main:** EE, VU0, DMA, timers, and the IOP in short turns
+2. **VU1,** whenever the program doesn't look at its state
+3. **Graphics:** reads the GS packets, builds batches and gives them to the graphics card
+4. **Sound,** woken by the output device
+5. **Translation** of hot code, on a slow core
+
+They hand over whole packets through fixed ring buffers. Whoever reads a result early waits for it. The outcome doesn't depend on which thread was faster, so a run can be repeated exactly.
+
+## Graphics
+
+**The software renderer is the reference.** It works on the 4 MB exactly as the chip does: the same memory layouts, whole-number blending and drawing order.
+
+**The Metal renderer draws with triangles into tiles.** On Apple's chips a shader may read the pixel that it is about to replace, in drawing order. So the GS's own blending, masks and alpha tests run in the shader, with no copy and no pause in between. Graphics memory is shared with the processor, so a game that reads its picture back costs a wait and no transfer. Vulkan follows for Linux.
+
+## Timing
+
+One clock counts EE cycles. Everything that will happen, such as the end of a DMA transfer, a timer or a new picture line, waits in one queue, and the processors run until the next entry. Loops that only wait for an event jump ahead to it: time passes as before, but no work is done.
+
+Controllers are read as late as the game allows, and a finished picture is shown at once, with none queued behind it.
+
+## The BIOS
+
+Programs call about 120 functions of the main kernel, and modules on the IOP. bcsx2 has its own, written from the public headers. A BIOS file of your own can be used instead. Whatever a program uses that isn't there yet goes into a log, by function and register name only, without any data from the game.
+
+## In C or Objective-C
+
+| File | Why |
+|---|---|
+| Mac window, input and sound output | AppKit calls back into classes and blocks from its own threads |
+
+Metal itself is called from Blood. Executable memory, shared memory and the fault handler need no C.
+
+## Why it can be faster than PCSX2
+
+- **Its Mac build is x86-64** (checked in 2.8.2). On Apple silicon all of it runs through Rosetta, and the code that it generates while running is translated a second time. bcsx2 generates arm64 once.
+- **arm64 has twice the registers,** so the console's stay loaded.
+- **Flag and delay work moves** from every run of a VU program to its upload.
+- **Nothing pauses:** Blood has no garbage collector, and hot paths allocate nothing.
+
+On x86-64 Linux the first two reasons are gone, and PCSX2 has more than twenty years of tuning there. Winning on Linux is far less certain. No speed is claimed until it is measured, with the same picture on the same machine.
+
+## What it won't match for a long time
+
+- **Games that run.** PCSX2 plays almost the whole library, with fixes for single games collected over decades.
+- **Exact bits in every float.** The console's multiplier is slightly off in ways that a few games notice.
+- **Cycle-exact timing** of caches, the bus and the two-instruction pipeline. PCSX2 doesn't have all of it either.
+- **Everything around it:** debugger, texture packs, achievements, network play, Windows.
+
+## Proven first
+
+`proofs/` has a small program for each thing that the design depends on.
+
+| Question | Linux x86-64 | arm64 (qemu) | Mac |
+|---|---|---|---|
+| Machine code written, replaced and run from Blood | yes, 52 ns per replacement | yes | built, not run yet |
+| 4 GiB of console addresses, mirrors, device faults caught in Blood | yes, 1.4 µs per fault | yes | built, not run yet |
+| 60 frames per second with work and allocation in each | 1 of 1,200 frames late by more than 1 ms, on a shared virtual machine | | built, not run yet |
+| Metal from Blood, with the GS's blending in the shader | | | built, not run yet |
