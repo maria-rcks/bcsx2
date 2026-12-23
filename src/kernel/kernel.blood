@@ -519,7 +519,11 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
     match n {
         END_HANDLER_CALL => m.end_handler()
         END_CALL_CALL => m.end_replaced()
-        0x02 => m.answer(0)
+        0x02 => {
+            // Interlaced or not, and whether a field shows every line of the buffer.
+            m.gs_write(0x12000020, ((a0 & 1) | ((a2 & 1) << 1)).to_u64())
+            m.answer(0)
+        }
         0x06 => m.start_other(a0, a1, a2)
         0x04 | 0x7b => {
             m.exit_code = a0
