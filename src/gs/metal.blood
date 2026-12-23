@@ -1,0 +1,212 @@
+/// Metal, as card.blood needs it.
+namespace bcsx2
+
+/// An object of Objective-C.
+@derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
+
+@target(os: "macos")
+pub shareable extern service Metal {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc_class("MTLCompileOptions") fn options_class() -> Obj
+    @objc_class("MTLTextureDescriptor") fn texture_class() -> Obj
+    @objc_class("MTLRenderPipelineDescriptor") fn pipeline_class() -> Obj
+    @objc_class("MTLRenderPassDescriptor") fn pass_class() -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, text: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn text(s: Obj) -> std.ffi.Ptr<u8>
+    @objc("localizedDescription") fn describe(error: Obj) -> Obj
+    @objc("new") fn new(cls: Obj) -> Obj
+    @objc("retain") fn keep(o: Obj) -> Obj
+    @objc("release") fn drop(o: Obj)
+    @objc("setFastMathEnabled:") fn set_fast(options: Obj, on: bool)
+    @objc("newLibraryWithSource:options:error:") fn library(device: Obj, source: Obj, options: Obj, mut error: u64) -> Option<Obj>
+    @objc("newFunctionWithName:") fn function(library: Obj, name: Obj) -> Option<Obj>
+    @objc("newCommandQueue") fn queue(device: Obj) -> Obj
+    @objc("commandBuffer") fn commands(queue: Obj) -> Obj
+    @objc("newBufferWithBytesNoCopy:length:options:deallocator:") fn buffer(device: Obj, at: u64, size: u64, options: u64, drop: u64) -> Option<Obj>
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn texture_2d(cls: Obj, format: u64, w: u64, h: u64, mips: bool) -> Obj
+    @objc("setUsage:") fn set_usage(d: Obj, usage: u64)
+    @objc("setStorageMode:") fn set_storage(d: Obj, mode: u64)
+    @objc("newTextureWithDescriptor:") fn texture(device: Obj, d: Obj) -> Option<Obj>
+    @objc("setVertexFunction:") fn set_vertex(p: Obj, f: Obj)
+    @objc("setFragmentFunction:") fn set_fragment(p: Obj, f: Obj)
+    @objc("colorAttachments") fn attachments(p: Obj) -> Obj
+    @objc("objectAtIndexedSubscript:") fn at(list: Obj, i: u64) -> Obj
+    @objc("setPixelFormat:") fn set_format(a: Obj, format: u64)
+    @objc("newRenderPipelineStateWithDescriptor:error:") fn pipeline(device: Obj, p: Obj, mut error: u64) -> Option<Obj>
+    @objc("renderPassDescriptor") fn pass(cls: Obj) -> Obj
+    @objc("setTexture:") fn set_texture(a: Obj, t: Obj)
+    @objc("setLoadAction:") fn set_load(a: Obj, action: u64)
+    @objc("setStoreAction:") fn set_store(a: Obj, action: u64)
+    @objc("renderCommandEncoderWithDescriptor:") fn encoder(commands: Obj, pass: Obj) -> Obj
+    @objc("setRenderPipelineState:") fn use_pipeline(e: Obj, p: Obj)
+    @objc("setVertexBuffer:offset:atIndex:") fn vertex_buffer(e: Obj, b: Obj, offset: u64, i: u64)
+    @objc("setFragmentBuffer:offset:atIndex:") fn fragment_buffer(e: Obj, b: Obj, offset: u64, i: u64)
+    @objc("drawPrimitives:vertexStart:vertexCount:") fn draw(e: Obj, kind: u64, start: u64, count: u64)
+    @objc("endEncoding") fn end(e: Obj)
+    @objc("commit") fn commit(c: Obj)
+    @objc("waitUntilCompleted") fn wait(c: Obj)
+    @objc("status") fn status(c: Obj) -> u64
+}
+
+const R32_UINT: u64 = 53
+const NOTHING: Obj = Obj { raw: 0 }
+
+@derive(Copy) pub struct Gpu {
+    pub there: bool = false
+    device: Obj = NOTHING
+    queue: Obj = NOTHING
+    vram: Obj = NOTHING
+    memory: Obj = NOTHING
+    load: Obj = NOTHING
+    draw: Obj = NOTHING
+    store: Obj = NOTHING
+    /// The tiles' two images, and their size.
+    color: Obj = NOTHING
+    depth: Obj = NOTHING
+    w: u32 = 0
+    h: u32 = 0
+    /// What is being written, and what each arena was last given to.
+    commands: Obj = NOTHING
+    given: [Obj; 3] = [NOTHING; 3]
+}
+
+fn pipeline(device: Obj, library: Obj, vertex: std.ffi.CStr, fragment: std.ffi.CStr, memory: u64) -> Option<Obj> needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let .Some(v) = Metal.function(library, Metal.string(Metal.string_class(), vertex)) else { return .None }
+        let .Some(f) = Metal.function(library, Metal.string(Metal.string_class(), fragment)) else { return .None }
+        let recipe = Metal.new(Metal.pipeline_class())
+        Metal.set_vertex(recipe, v)
+        Metal.set_fragment(recipe, f)
+        for i in 0u64..2u64 { Metal.set_format(Metal.at(Metal.attachments(recipe), i), R32_UINT) }
+        let error: u64 = 0
+        let made = Metal.pipeline(device, recipe, mut error)
+        if made is .None { say(memory, error) }
+        return made
+    }
+    .None
+}
+
+/// Leaves Metal's reason at the beginning of `memory`, as text that ends with a zero.
+fn say(memory: u64, error: u64) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        if error == 0 { return }
+        let why = Metal.text(Metal.describe(Obj { raw: error }))
+        for i in 0u64..4000u64 {
+            let c = why.read_at(i)
+            poke8(memory + i, c)
+            if c == 0 { return }
+        }
+    }
+}
+
+/// Opens the card with the graphics memory at `vram` and CARD_MEMORY at `memory`, which it shares.
+/// When that fails, `memory` begins with the reason.
+pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        let c = Gpu {}
+        let .Some(device) = Metal.device() else { return c }
+        let options = Metal.new(Metal.options_class())
+        Metal.set_fast(options, false)
+        let error: u64 = 0
+        provide { std.mem.Arena } {
+            let source = try { std.ffi.CStr.from_str(SHADER)? } catch { _ => return c }
+            let .Some(library) = Metal.library(device, Metal.string(Metal.string_class(), source), options, mut error) else {
+                say(memory, error)
+                return c
+            }
+            let .Some(load) = pipeline(device, library, c"whole_v", c"load_f", memory) else { return c }
+            let .Some(draw) = pipeline(device, library, c"prim_v", c"prim_f", memory) else { return c }
+            let .Some(store) = pipeline(device, library, c"whole_v", c"store_f", memory) else { return c }
+            c.load = load
+            c.draw = draw
+            c.store = store
+        }
+        let .Some(shared) = Metal.buffer(device, vram, 0x400000, 0, 0) else { return c }
+        let .Some(numbers) = Metal.buffer(device, memory, CARD_MEMORY, 0, 0) else { return c }
+        c.device = device
+        c.queue = Metal.queue(device)
+        c.vram = shared
+        c.memory = numbers
+        c.there = true
+        return c
+    }
+    Gpu {}
+}
+
+/// One pass: the picture into the tiles, `n` primitives, and back. The numbers are offsets in the
+/// card's memory.
+fn Gpu.pass(mut c: Gpu, arena: u32, prims: u64, states: u64, pass: u64, places: u64, w: u32, h: u32, n: u32) needs { std.Unsafe, Metal } {
+    let _ = arena
+    if std.os.target() is .MacOs {
+        let pool = Metal.pool_push()
+        defer Metal.pool_pop(pool)
+        if c.commands.raw == 0 { c.commands = Metal.keep(Metal.commands(c.queue)) }
+        if c.w != w || c.h != h {
+            if c.w != 0 {
+                Metal.drop(c.color)
+                Metal.drop(c.depth)
+            }
+            // They never leave the tiles, so they need no memory.
+            let wanted = Metal.texture_2d(Metal.texture_class(), R32_UINT, w.to_u64(), h.to_u64(), false)
+            Metal.set_usage(wanted, 4)
+            Metal.set_storage(wanted, 3)
+            let .Some(color) = Metal.texture(c.device, wanted) else { return }
+            let .Some(depth) = Metal.texture(c.device, wanted) else { return }
+            c.color = color
+            c.depth = depth
+            c.w = w
+            c.h = h
+        }
+        let how = Metal.pass(Metal.pass_class())
+        for i in 0u64..2u64 {
+            let a = Metal.at(Metal.attachments(how), i)
+            Metal.set_texture(a, if i == 0 { c.color } else { c.depth })
+            Metal.set_load(a, 0)
+            Metal.set_store(a, 0)
+        }
+        let e = Metal.encoder(c.commands, how)
+        Metal.vertex_buffer(e, c.memory, prims, 1)
+        Metal.vertex_buffer(e, c.memory, pass, 3)
+        Metal.fragment_buffer(e, c.vram, 0, 0)
+        Metal.fragment_buffer(e, c.memory, prims, 1)
+        Metal.fragment_buffer(e, c.memory, states, 2)
+        Metal.fragment_buffer(e, c.memory, pass, 3)
+        Metal.fragment_buffer(e, c.memory, places, 4)
+        Metal.use_pipeline(e, c.load)
+        Metal.draw(e, 3, 0, 3)
+        Metal.use_pipeline(e, c.draw)
+        Metal.draw(e, 3, 0, n.to_u64() * 6)
+        Metal.use_pipeline(e, c.store)
+        Metal.draw(e, 3, 0, 3)
+        Metal.end(e)
+    }
+}
+/// Gives the card everything written so far. The last of it uses arena `k`.
+fn Gpu.commit(mut c: Gpu, k: u32) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        if c.commands.raw == 0 { return }
+        Metal.commit(c.commands)
+        let i = (k % ARENAS).to_u64()
+        if c.given[i].raw != 0 { Metal.drop(c.given[i]) }
+        c.given[i] = c.commands
+        c.commands = NOTHING
+    }
+}
+/// Waits until the card is done with arena `k`.
+fn Gpu.wait(mut c: Gpu, k: u32) needs { std.Unsafe, Metal } {
+    if std.os.target() is .MacOs {
+        let i = (k % ARENAS).to_u64()
+        if c.given[i].raw == 0 { return }
+        let pool = Metal.pool_push()
+        Metal.wait(c.given[i])
+        Metal.pool_pop(pool)
+        Metal.drop(c.given[i])
+        c.given[i] = NOTHING
+    }
+}
+fn Gpu.close(mut c: Gpu) needs { Metal } { c.there = false }

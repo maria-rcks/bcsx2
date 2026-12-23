@@ -15,8 +15,7 @@ cd "$(dirname "$0")/.."
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 blood --db "${MAC_STORE:-/tmp/bcsx2-mac-store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null
-f=$(sed -n 's/^cflags: //p' "$w/ir/MANIFEST.txt")
-ls "$w"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c "clang -c $f \$1 -o $out/parts/\$(basename \$1 .ll).o" _ {}
+tools/mac-objects.sh "$w/ir" "$out/parts"
 cp src/app/mac.m LICENSE THIRD-PARTY.md "$out/"
 for x in "${files[@]}"; do cp "$x" "$out/programs/$(basename "$(dirname "$x")")-$(basename "$x")"; done
 [ -z "$name" ] || { cp "$image" "$out/game.iso"; echo "$name" > "$out/game.name"; }
@@ -48,7 +47,7 @@ cat > "$out/build.sh" <<'END'
 set -e
 cd "$(dirname "$0")"
 clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m parts/*.o -o bcsx2 \
-  -framework AppKit -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers
+  -lobjc -framework Foundation -framework AppKit -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers
 app() {
   rm -rf "$1.app"; mkdir -p "$1.app/Contents/MacOS" "$1.app/Contents/Resources"
   cp bcsx2 "$1.app/Contents/MacOS/"

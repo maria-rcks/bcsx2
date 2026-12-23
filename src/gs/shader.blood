@@ -1,0 +1,206 @@
+/// What the graphics card runs. It is pixel.blood and texture.blood once more, with the same whole
+/// numbers and the same floats, so that every pixel comes out the same. What changes there has to
+/// change here. The structs are written by card.blood, number by number.
+namespace bcsx2
+
+const SHADER: str = r#"#include <metal_stdlib>
+using namespace metal;
+#pragma METAL fp contract(off)
+
+struct Plane { long at, dx, dy; };
+struct Slope { float at, dx, dy; };
+struct Prim {
+  int x[3], y[3]; uint state, flags;
+  Plane z, r, g, b, a, f, u, v;
+  Slope s, t, q; float ox, oy; uint pad;
+};
+struct Place { uint table, flip, wide, high, units, bits, low, pad; };
+struct State {
+  uint mode, keep, z_write, z_test, z_max; int left, right, top, bottom;
+  uint alpha_test, alpha_ref, alpha_fail, there, a, b, c, d; int fix;
+  uint only_high, force, clamp, dither, skip, fog[3]; int dither_by[16];
+  Place tl; uint base[7], bw[7], tw, th, wrap_u, wrap_v; int min_u, max_u, min_v, max_v;
+  uint alpha, how, indexed, ta0, ta1, aem, near, far, levels, fixed, lod_shift; int lod_add;
+  uint pal[256];
+};
+struct Pass { Place fb, zb; uint fb_base, bw, z_base, deep, w, h, pad[2]; };
+
+struct V { float4 at [[position]]; uint prim [[flat]]; };
+struct Pixel { uint color [[color(0)]]; uint depth [[color(1)]]; };
+
+// Where a pixel is, in units of its format. `where` holds the parts for x, then those for y.
+static uint place(Place l, uint base, uint bw, uint x, uint y, constant uint *where) {
+  uint pages = l.wide == 7 ? bw >> 1 : bw;
+  uint page = (y >> l.high) * pages + (x >> l.wide);
+  uint inside = where[l.table + (x & ((1u << l.wide) - 1))] ^ where[640 + l.table + (y & ((1u << l.high) - 1))] ^ l.flip;
+  return ((base << (l.units - 14)) + (page << (l.units - 9)) + inside) & ((1u << l.units) - 1);
+}
+static uint get(Place l, uint at, device const uint *vram) {
+  if (l.units == 20) { uint x = vram[at]; return l.bits == 32 ? x : (x >> l.low) & ((1u << l.bits) - 1); }
+  if (l.units == 21) return (vram[at >> 1] >> ((at & 1) * 16)) & 0xffff;
+  if (l.units == 22) return (vram[at >> 2] >> ((at & 3) * 8)) & 0xff;
+  return (vram[at >> 3] >> ((at & 7) * 4)) & 15;
+}
+static uint wide(uint x) { return ((x & 0x1f) << 3) | ((x & 0x3e0) << 6) | ((x & 0x7c00) << 9) | ((x & 0x8000) << 16); }
+static uint narrow(uint x) { return ((x >> 3) & 0x1f) | ((x >> 6) & 0x3e0) | ((x >> 9) & 0x7c00) | ((x >> 16) & 0x8000); }
+
+static long of(Plane p, int x, int y) { return p.at + p.dx * long(x) + p.dy * long(y); }
+static uint small(Plane p, int x, int y) { return uint(of(p, x, y) >> 24) & 255; }
+static float of(Slope p, float x, float y) { return p.at + p.dy * y + p.dx * x; }
+static int whole(float x) {
+  if (!(x == x)) return 0;
+  if (x >= 2147483648.0f) return 2147483647;
+  if (x <= -2147483648.0f) return -2147483647 - 1;
+  return int(x);
+}
+static uint capped(uint x) { return x > 255 ? 255 : x; }
+
+static uint wrapped(int at, uint size, uint how, int lo, int hi, uint level) {
+  int last = (1 << (size > level ? size - level : 0)) - 1, a = lo >> int(level), b = hi >> int(level), n;
+  if (how == 0) n = at & last;
+  else if (how == 1) n = at < 0 ? 0 : at > last ? last : at;
+  else if (how == 2) n = at < a ? a : at > b ? b : at;
+  else n = (at & a) | b;
+  return uint(n) & 2047;
+}
+static uint texel(constant State &d, uint level, int u, int v, device const uint *vram, constant uint *where) {
+  uint x = wrapped(u, d.tw, d.wrap_u, d.min_u, d.max_u, level), y = wrapped(v, d.th, d.wrap_v, d.min_v, d.max_v, level);
+  uint raw = get(d.tl, place(d.tl, d.base[level % 7], d.bw[level % 7], x, y, where), vram);
+  if (d.indexed) return d.pal[raw & 255];
+  if (d.tl.bits == 32) return raw;
+  uint rgb = d.tl.bits == 24 ? raw : wide(raw) & 0xffffff;
+  uint a = d.tl.bits == 16 && (raw & 0x8000) ? d.ta1 : d.aem && rgb == 0 ? 0 : d.ta0;
+  return rgb | (a << 24);
+}
+static uint four(constant State &d, uint level, int u, int v, device const uint *vram, constant uint *where) {
+  u -= 0x8000; v -= 0x8000;
+  uint fu = uint(u >> 12) & 15, fv = uint(v >> 12) & 15; int x = u >> 16, y = v >> 16;
+  uint a = texel(d, level, x, y, vram, where), b = texel(d, level, x + 1, y, vram, where);
+  uint c = texel(d, level, x, y + 1, vram, where), e = texel(d, level, x + 1, y + 1, vram, where);
+  uint wa = (16 - fu) * (16 - fv), wb = fu * (16 - fv), wc = (16 - fu) * fv, we = fu * fv, m = 0xff00ff;
+  uint even = (a & m) * wa + (b & m) * wb + (c & m) * wc + (e & m) * we;
+  uint odd = ((a >> 8) & m) * wa + ((b >> 8) & m) * wb + ((c >> 8) & m) * wc + ((e >> 8) & m) * we;
+  return ((even >> 8) & m) | (odd & 0xff00ff00);
+}
+static uint one_level(constant State &d, uint level, int u, int v, bool inside, device const uint *vram, constant uint *where) {
+  u >>= int(level); v >>= int(level);
+  return inside ? four(d, level, u, v, vram, where) : texel(d, level, u >> 16, v >> 16, vram, where);
+}
+static uint sample(constant State &d, int u, int v, int lod, device const uint *vram, constant uint *where) {
+  if (lod <= 0) return d.near ? four(d, 0, u, v, vram, where) : texel(d, 0, u >> 16, v >> 16, vram, where);
+  bool inside = d.far == 1 || d.far >= 4; uint level = 0, part = 0;
+  if (d.far >= 2) {
+    int most = int(d.levels) << 4, at = lod > most ? most : lod;
+    if (d.far == 2 || d.far == 4) level = uint((at + 8) >> 4); else { level = uint(at >> 4); part = uint(at & 15); }
+    if (level > d.levels) level = d.levels;
+  }
+  uint a = one_level(d, level, u, v, inside, vram, where);
+  if (part == 0 || level >= d.levels) return a;
+  uint b = one_level(d, level + 1, u, v, inside, vram, where), out = 0;
+  for (uint s = 0; s < 32; s += 8) out |= ((((a >> s) & 255) * (16 - part) + ((b >> s) & 255) * part) >> 4) << s;
+  return out;
+}
+static uint mixed(constant State &d, uint texel, uint rgba) {
+  uint at = texel >> 24, af = rgba >> 24;
+  uint a = !d.alpha ? af : d.how == 0 ? capped((at * af) >> 7) : d.how == 2 ? capped(at + af) : at;
+  if (d.how == 1) return (texel & 0xffffff) | (a << 24);
+  uint out = a << 24, add = d.how >= 2 ? af : 0;
+  for (uint s = 0; s < 24; s += 8) out |= capped((((texel >> s) & 255) * ((rgba >> s) & 255) >> 7) + add) << s;
+  return out;
+}
+static uint blended(constant State &d, uint now, uint old, int x, int y) {
+  bool blend = (d.mode & 64) && (!d.only_high || (now >> 31));
+  uint out = (now & 0xff000000) | d.force;
+  if (!blend && !d.dither) return (now & 0xffffff) | out;
+  int c = d.c == 0 ? int(now >> 24) : d.c == 1 ? int(old >> 24) : d.fix;
+  int more = d.dither ? d.dither_by[(y & 3) * 4 + (x & 3)] : 0;
+  for (uint i = 0; i < 24; i += 8) {
+    int s = int((now >> i) & 255), t = int((old >> i) & 255), n = s;
+    if (blend) {
+      int a = d.a == 0 ? s : d.a == 1 ? t : 0, b = d.b == 0 ? s : d.b == 1 ? t : 0, e = d.d == 0 ? s : d.d == 1 ? t : 0;
+      n = (((a - b) * c) >> 7) + e;
+    }
+    n += more;
+    if (d.clamp) n = n < 0 ? 0 : n > 255 ? 255 : n;
+    out |= uint(n & 255) << i;
+  }
+  return out;
+}
+
+vertex V whole_v(uint i [[vertex_id]]) {
+  V o; o.at = float4(float(i & 1) * 4 - 1, float(i >> 1) * 4 - 1, 0, 1); o.prim = 0; return o;
+}
+// Six corners for each primitive: a triangle and an empty one, or the two halves of a rectangle.
+vertex V prim_v(uint i [[vertex_id]], device const Prim *prims [[buffer(1)]], constant Pass &pass [[buffer(3)]]) {
+  device const Prim &p = prims[i / 6]; uint k = i % 6; int x, y;
+  if ((p.flags & 3) == 1) { k = k > 2 ? 0 : k; x = p.x[k]; y = p.y[k]; }
+  else { uint c = k > 2 ? k - 2 : k; x = p.x[c & 1]; y = p.y[c >> 1]; }
+  // A pixel counts by its corner, but the card looks at its middle.
+  V o; o.at = float4(float(x + 8) / (8 * float(pass.w)) - 1, 1 - float(y + 8) / (8 * float(pass.h)), 0, 1); o.prim = i / 6; return o;
+}
+fragment Pixel load_f(V in [[stage_in]], device const uint *vram [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]]) {
+  uint x = uint(in.at.x), y = uint(in.at.y); Pixel o;
+  uint c = get(pass.fb, place(pass.fb, pass.fb_base, pass.bw, x, y, where), vram);
+  if (pass.fb.bits == 24) c = vram[place(pass.fb, pass.fb_base, pass.bw, x, y, where)];
+  o.color = pass.fb.bits == 16 ? wide(c) : c;
+  o.depth = pass.deep ? (pass.zb.units == 20 ? vram[place(pass.zb, pass.z_base, pass.bw, x, y, where)] : get(pass.zb, place(pass.zb, pass.z_base, pass.bw, x, y, where), vram)) : 0;
+  return o;
+}
+fragment void store_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device uint *vram [[buffer(0)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]]) {
+  uint x = uint(in.at.x), y = uint(in.at.y); device ushort *halves = (device ushort *)vram;
+  uint c = place(pass.fb, pass.fb_base, pass.bw, x, y, where);
+  if (pass.fb.units == 20) vram[c] = color; else halves[c] = ushort(narrow(color));
+  if (!pass.deep) return;
+  uint z = place(pass.zb, pass.z_base, pass.bw, x, y, where);
+  if (pass.zb.units == 20) vram[z] = depth; else halves[z] = ushort(depth);
+}
+fragment Pixel prim_f(V in [[stage_in]], uint color [[color(0)]], uint depth [[color(1)]], device const uint *vram [[buffer(0)]],
+    device const Prim *prims [[buffer(1)]], constant State *states [[buffer(2)]], constant Pass &pass [[buffer(3)]], constant uint *where [[buffer(4)]]) {
+  Pixel o; o.color = color; o.depth = depth;
+  device const Prim &p = prims[in.prim]; constant State &d = states[p.state];
+  int x = int(in.at.x), y = int(in.at.y);
+  if (x < d.left || x > d.right || y < d.top || y > d.bottom) return o;
+  if (d.skip >= 2 && ((y & 1) == 1) == (d.skip == 3)) return o;
+  Plane pz = p.z; uint z = uint(of(pz, x, y) >> 24);
+  if (z > d.z_max) z = d.z_max;
+  if (d.z_test != 1) {
+    uint old = depth & d.z_max;
+    if (d.z_test == 0 || (d.z_test == 2 && z < old) || (d.z_test == 3 && z <= old)) return o;
+  }
+  Plane pr = p.r, pg = p.g, pb = p.b, pa = p.a;
+  uint rgba = small(pr, x, y) | (small(pg, x, y) << 8) | (small(pb, x, y) << 16) | (small(pa, x, y) << 24);
+  if (d.mode & 16) {
+    float across = float(x) - p.ox, down = float(y) - p.oy; Slope ps = p.s, pt = p.t, pq = p.q;
+    float q = of(pq, across, down); int u, v;
+    if (d.mode & 256) { Plane pu = p.u, pv = p.v; u = int(of(pu, x, y) >> 12); v = int(of(pv, x, y) >> 12); }
+    else {
+      u = whole(of(ps, across, down) / q * float(65536u << d.tw)) + 16;
+      v = whole(of(pt, across, down) / q * float(65536u << d.th)) + 16;
+    }
+    int lod = d.lod_add;
+    if (!d.fixed) lod += int(((1065353216L - long(as_type<uint>(q) & 0x7fffffff)) << long(d.lod_shift)) >> 19);
+    rgba = mixed(d, sample(d, u, v, lod, vram, where), rgba);
+  }
+  if (d.mode & 32) {
+    Plane pf = p.f; uint f = small(pf, x, y), out = rgba & 0xff000000;
+    for (uint i = 0; i < 3; i++) out |= ((f * ((rgba >> (i * 8)) & 255) >> 8) + ((255 - f) * d.fog[i] >> 8)) << (i * 8);
+    rgba = out;
+  }
+  uint a = rgba >> 24, r = d.alpha_ref, keep = d.keep; bool write_z = d.z_write, write_c = true;
+  bool ok = d.alpha_test == 0 ? false : d.alpha_test == 1 ? true : d.alpha_test == 2 ? a < r : d.alpha_test == 3 ? a <= r :
+    d.alpha_test == 4 ? a == r : d.alpha_test == 5 ? a >= r : d.alpha_test == 6 ? a > r : a != r;
+  if (!ok) {
+    if (d.alpha_fail == 0) return o;
+    if (d.alpha_fail != 2) write_z = false; else write_c = false;
+    if (d.alpha_fail == 3 && pass.fb.bits == 32) keep |= 0xff000000;
+  }
+  uint old = pass.fb.bits == 24 ? (color & 0xffffff) | 0x80000000 : color;
+  if (d.there != 0 && pass.fb.bits != 24 && (old >> 31) + 1 != d.there) return o;
+  if (write_c) {
+    uint n = (blended(d, rgba, old, x, y) & ~keep) | (old & keep);
+    o.color = pass.fb.bits == 16 ? n & 0x80f8f8f8 : pass.fb.bits == 24 ? (n & 0xffffff) | (color & 0xff000000) : n;
+  }
+  if (write_z) o.depth = z | (depth & (pass.zb.bits == 24 ? 0xff000000 : 0));
+  return o;
+}
+"#

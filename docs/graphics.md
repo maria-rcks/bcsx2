@@ -74,3 +74,9 @@ The software renderer in `src/gs/` is the reference for every other renderer. No
 |---|---|
 | Both circuits, their place, size and repeated pixels, and the merge with a fixed or the picture's alpha | documented as registers, the exact rounding is assumed. No program can read the result back |
 | With `INT` and `FFMD` set, each line of the buffer is shown in both fields | assumed. The PNG has every line twice |
+
+## On the graphics card
+
+`src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. So far only `play` uses it. Lines, points, smooth edges and primitives that read what they write are still drawn by the processor, after waiting for the card.
+
+The shader is plain enough to be compiled as C++ on Linux with a small stand-in for Metal's header, which is how it was tested before it ran on a Mac.

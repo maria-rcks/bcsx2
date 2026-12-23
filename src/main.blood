@@ -7,7 +7,7 @@ const HELP: str = """
                  [--png FILE] [--tape FILE] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
                  [--window | --background] [--hands N]
                  [FILE.elf | FILE.irx]
-           bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --hands N] [--times N] TAPE
+           bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --card | --hands N] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
       --disc IMAGE the disc to start or to have in the drive
       --list       only print the disc's files, with checksums
@@ -22,7 +22,7 @@ const HELP: str = """
       --window     play it: arrows, S D A W for cross, circle, square and triangle, Return for start,
                    Tab for select, Q E 1 3 for the shoulders, or a controller
       --background the same without taking the keyboard, with --press, and sums at the end
-      --hands N    how many more cores draw. As many as make sense without it
+      --hands N    how many more cores draw. 3 without it
     """
 
 /// What a run was asked to do.
@@ -42,7 +42,7 @@ pub struct Options {
     wav: str = ""
     memory: str = ""
     times: str = ""
-    hands: u32 = MOST_HANDS
+    hands: u32 = USUAL_HANDS
     cards: Vec<str> = []
     /// From this picture on, these buttons.
     presses: Vec<(u64, u64)> = []
@@ -84,7 +84,7 @@ fn options(args: Vec<str>) -> Options {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, std.tasks.PoolTasks } { return play(args) } } }
+    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, Metal, std.tasks.PoolTasks } { return play(args) } } }
     let o = options(args)
     if o.window && !o.background && o.cards.is_empty() && std.os.target() is .MacOs {
         // One card that is always there, where a Mac keeps such things.

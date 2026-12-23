@@ -72,7 +72,7 @@ fn Dice.lower(mut d: Dice, which: u32, at: u32, size: u32) -> u32 {
     0x80000000 | fields | ((id & 0x7c) << 4) | 0x3c | (id & 3)
 }
 
-fn say(x: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(x) }
+fn vu_say(x: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(x) }
 
 /// Runs `count` random programs from `seed`. Each block runs in machine code and in the interpreter.
 @overflow(wrap)
@@ -128,11 +128,11 @@ fn Machine.random_programs(mut m: Machine, seed: u64, count: u64, seconds: u64) 
         }
         done += 1
     }
-    say("programs, seed $seed: $done, ${m.vu.native.compared} blocks run twice")
+    vu_say("programs, seed $seed: $done, ${m.vu.native.compared} blocks run twice")
     if m.vu.native.wrong.is_empty() { return true }
-    say("WRONG in program $done of seed $seed: ${m.vu.native.wrong}")
+    vu_say("WRONG in program $done of seed $seed: ${m.vu.native.wrong}")
     let w: u64 = if m.vu.native.wrong.starts_with("vu0") { 0 } else { 1 }
-    for i in 0u64..48u64 { say("  ${hex(i.to_u32())} upper ${hex(peek32(vu + w * 0x8000 + i * 8 + 4))} lower ${hex(peek32(vu + w * 0x8000 + i * 8))}") }
+    for i in 0u64..48u64 { vu_say("  ${hex(i.to_u32())} upper ${hex(peek32(vu + w * 0x8000 + i * 8 + 4))} lower ${hex(peek32(vu + w * 0x8000 + i * 8))}") }
     false
 }
 
@@ -200,9 +200,9 @@ fn Machine.random_instructions(mut m: Machine, seed: u64, count: u64, seconds: u
             if new.vf != want.vf || new.acc != want.acc || new.status != want.status || new.mac != want.mac || new.clip != want.clip {
                 let s = ((op >> 11) & 31).to_u64() * 4
                 let t = ((op >> 16) & 31).to_u64() * 4
-                say("WRONG in instruction $done of seed $seed: ${hex(op)} came back with $answer, flags ${hex(new.mac)} and should be ${hex(want.mac)}, status ${hex(new.status)} and ${hex(want.status)}, clip ${hex(new.clip)} and ${hex(want.clip)}")
-                for f in 0u64..4u64 { say("  ${hex(old.vf[s + f])} with ${hex(old.vf[t + f])}, accumulator ${hex(old.acc[f])}") }
-                for i in 0u64..128u64 { if new.vf[i] != want.vf[i] { say("  VF${i / 4} field ${i & 3} is ${hex(new.vf[i])} and should be ${hex(want.vf[i])}") } }
+                vu_say("WRONG in instruction $done of seed $seed: ${hex(op)} came back with $answer, flags ${hex(new.mac)} and should be ${hex(want.mac)}, status ${hex(new.status)} and ${hex(want.status)}, clip ${hex(new.clip)} and ${hex(want.clip)}")
+                for f in 0u64..4u64 { vu_say("  ${hex(old.vf[s + f])} with ${hex(old.vf[t + f])}, accumulator ${hex(old.acc[f])}") }
+                for i in 0u64..128u64 { if new.vf[i] != want.vf[i] { vu_say("  VF${i / 4} field ${i & 3} is ${hex(new.vf[i])} and should be ${hex(want.vf[i])}") } }
                 return false
             }
         }
@@ -220,13 +220,13 @@ fn Machine.random_instructions(mut m: Machine, seed: u64, count: u64, seconds: u
             let want = f_quotient(x, y)
             let flags = (if (want.flags & INVALID) != 0 { 0x10u32 } else { 0 }) | (if (want.flags & BY_ZERO) != 0 { 0x20u32 } else { 0 })
             if m.vu.unit[0].q_new != want.bits || m.vu.unit[0].q_flags != flags {
-                say("WRONG: ${hex(x)} / ${hex(y)} is ${hex(m.vu.unit[0].q_new)} and should be ${hex(want.bits)}")
+                vu_say("WRONG: ${hex(x)} / ${hex(y)} is ${hex(m.vu.unit[0].q_new)} and should be ${hex(want.bits)}")
                 return false
             }
         }
         divided += 1000
     }
-    say("instructions, seed $seed: $ran runs, $left of them left to the interpreter, $divided divisions")
+    vu_say("instructions, seed $seed: $ran runs, $left of them left to the interpreter, $divided divisions")
     true
 }
 
@@ -266,7 +266,7 @@ fn Machine.full_load(mut m: Machine, file: Vec<u8>, rounds: u64) -> bool needs {
             let speed = (m.vu.unit[1].time - from) * 1000 / (std.perf.now_ns() - begun)
             if speed > best { best = speed }
         }
-        say("VU1 under full load in ${if native { "machine code" } else { "the interpreter" }}: $best million cycles per second, ${best * 100000 / 294912}% of the console")
+        vu_say("VU1 under full load in ${if native { "machine code" } else { "the interpreter" }}: $best million cycles per second, ${best * 100000 / 294912}% of the console")
     }
     true
 }
