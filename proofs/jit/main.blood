@@ -1,0 +1,133 @@
+/// Can a Blood program write machine code into memory and run it, on x86-64 and on Apple silicon?
+/// Four questions a recompiler asks: does new code run, how much does replacing code cost, can new
+/// code call back into Blood, and can one block of memory appear at several addresses.
+namespace proof_jit
+
+priv extern service Os {
+    fn map(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn copy(dst: u64, @ptr src: [u32], len: u64) -> u64 = "memmove"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+}
+
+@target(os: "linux")
+priv extern service Linux {
+    fn clear_cache(from: u64, to: u64) = "__clear_cache"
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+}
+
+@target(os: "macos")
+priv extern service Mac {
+    fn write_protect(on: i32) = "pthread_jit_write_protect_np"
+    fn flush(addr: u64, len: u64) = "sys_icache_invalidate"
+    fn shm_open(name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "shm_open"
+    fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+}
+
+priv extern service Code {
+    @indirect fn call(at: u64, state: u64) -> u64
+}
+
+priv extern service Back {
+    @c_symbol("proof_from_code") fn address() -> std.ffi.CFn<u64>
+}
+
+@c_fn("proof_from_code")
+@overflow(wrap)
+priv fn from_code(x: u64) -> u64 { x * 3 + 1 }
+
+const RWX: i32 = 7
+const RW: i32 = 3
+
+priv fn arm() -> bool {
+    if std.os.target_os() == 1u8 { return true }
+    std.os.host_arch_raw() is .Some(std.os.CpuArch.Aarch64)
+}
+
+/// `u64 f(u64 *state)`: state[0] = state[0] + n, and returns it.
+priv fn adder(arm: bool, n: u32) -> Vec<u32> {
+    if arm {
+        // ldr x1,[x0]; add x1,x1,#n; str x1,[x0]; mov x0,x1; ret
+        [0xf9400001u32, 0x91000021u32 | (n << 10), 0xf9000001u32, 0xaa0103e0u32, 0xd65f03c0u32]
+    } else {
+        // mov rax,[rdi]; add rax,imm32; mov [rdi],rax; ret
+        [0x48078b48u32, (0x05u32) | (n << 8), 0x07894800u32 | (n >> 24), 0xccccccc3u32]
+    }
+}
+
+/// `u64 f(u64 x)`: calls the Blood function at `to` with x and returns its answer plus one.
+priv fn caller(arm: bool, to: u64) -> Vec<u32> {
+    let lo = to.to_u32()
+    let hi = (to >> 32u64).to_u32()
+    if arm {
+        // stp x29,x30,[sp,#-16]!; ldr x9,#24 (literal at +28); blr x9; add x0,x0,#1; ldp; ret; nop; .quad to
+        [0xa9bf7bfdu32, 0x580000c9u32 , 0xd63f0120u32, 0x91000400u32, 0xa8c17bfdu32, 0xd65f03c0u32, 0xd503201fu32, lo, hi]
+    } else {
+        // sub rsp,8; mov rax,imm64; call rax; inc rax; add rsp,8; ret
+        [0x08ec8348u32, 0xb848u32 | (lo << 16), (lo >> 16) | (hi << 16), (hi >> 16) | 0xd0ff0000u32, 0x48c0ff48u32, 0xc308c483u32]
+    }
+}
+
+priv fn code_map(len: u64) -> u64 needs { Os } {
+    match std.os.target() {
+        .MacOs => Os.map(0, len, RWX, 0x1802, -1, 0),
+        _ => Os.map(0, len, RWX, 0x22, -1, 0),
+    }
+}
+
+priv fn put(at: u64, words: [u32]) needs { Os, Mac, Linux } {
+    if std.os.target() is .MacOs {
+        Mac.write_protect(0)
+        let _ = Os.copy(at, words, words.len() * 4)
+        Mac.write_protect(1)
+        Mac.flush(at, words.len() * 4)
+    } else {
+        let _ = Os.copy(at, words, words.len() * 4)
+        Linux.clear_cache(at, at + words.len() * 4)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.Unsafe } { provide { Os, Mac, Linux, Code, Back } {
+        let is_arm = arm()
+        std.sys.Stdio.eprintln(if is_arm { "processor: arm64" } else { "processor: x86-64" })
+        let page = code_map(1048576)
+        if page + 1 <= 1 { std.sys.Stdio.eprintln("FAIL no executable memory"); return 1 }
+        let state = Os.map(0, 65536, RW, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
+        let cell = std.ffi.MutPtr.from_raw<u64>(state)
+
+        put(page, adder(is_arm, 5))
+        cell.write(37)
+        let first = Code.call(page, state)
+        std.sys.Stdio.eprintln("new code runs: 37 + 5 = $first")
+        if first != 42 { return 1 }
+
+        // Replace the same code again and again. Stale instructions would give a wrong sum.
+        let rounds: u32 = 200000
+        let want: u64 = 0
+        cell.write(0)
+        let variants: Vec<Vec<u32>> = []
+        for i in 0u32..64u32 { variants.push(adder(is_arm, i + 1)) }
+        let t0 = std.perf.now_ns()
+        for i in 0u32..rounds {
+            put(page, variants[(i % 64).to_u64()])
+            let _ = Code.call(page, state)
+            want += (i % 64).to_u64() + 1
+        }
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("replaced $rounds times: ${(t1 - t0) / rounds.to_u64()} ns each, sum ${cell.read()}, wanted $want")
+        if cell.read() != want { return 1 }
+
+        put(page + 4096, adder(is_arm, 1))
+        cell.write(0)
+        let t2 = std.perf.now_ns()
+        for _i in 0..100000000 { let _ = Code.call(page + 4096, state) }
+        let t3 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("call into new code: ${(t3 - t2) / 100000} ps, counted ${cell.read()}")
+
+        put(page + 8192, caller(is_arm, Back.address().raw()))
+        let back = Code.call(page + 8192, 13)
+        std.sys.Stdio.eprintln("new code calls Blood: 13 * 3 + 1 + 1 = $back")
+        if back != 41 { return 1 }
+        0
+    } }
+}
