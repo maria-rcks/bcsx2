@@ -121,13 +121,12 @@ pub fn GsPort.play(mut g: GsPort, mut r: Reel, spare: u64) -> bool needs { std.U
                 let path = r.u8()
                 let n = r.u32()
                 if path < 1 || path > 3 || n.to_u64() * 16 > r.end - r.at { return false }
-                let _ = g.feed(path, r.at, n)
+                let _ = g.take(path, r.at, n)
                 r.at += n.to_u64() * 16
             }
             2 => {
                 let address = r.u32()
                 g.write_display(address, r.u64())
-                if (g.csr & 1) == 0 { g.gif.stalled = false }
             }
             3 => {
                 let n = r.u32()
@@ -142,7 +141,7 @@ pub fn GsPort.play(mut g: GsPort, mut r: Reel, spare: u64) -> bool needs { std.U
             5 => {
                 let address = r.u32()
                 g.gif.write(address, r.u32())
-                // What the tape holds got past every mask and stop.
+                // What the tape holds got past every mask and stop already.
                 g.gif.mode = 0
                 g.gif.ctrl = 0
             }

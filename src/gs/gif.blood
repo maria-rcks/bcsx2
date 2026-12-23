@@ -26,8 +26,12 @@ namespace bcsx2
     pub q: f32 = 1.0
     /// A second SIGNAL waits until the program has seen the first.
     pub stalled: bool = false
-    /// Path 3 stands at the end of a packet because it is masked.
-    pub held: bool = false
+    /// What path 3 sent while it was masked: up to 16 quadwords, so that a short transfer can end.
+    pub fifo: [u64; 32] = [0; 32]
+    pub waiting: u32 = 0
+    /// Path 2 or 3 was turned away because another path is inside a packet, and can come again.
+    pub turned_away: bool = false
+    pub come_again: bool = false
 }
 
 /// Path 3 takes nothing: masked between two packets.
@@ -41,8 +45,8 @@ pub fn Gif.read(f: Gif, address: u32) -> u32 {
             for i in 0u32..3u32 {
                 if f.paths[i.to_u64()].open { out |= 0x200 | ((i + 1) << 10) }
             }
-            if f.stalled || f.held { out |= 0x10000000 }
-            out
+            if f.waiting > 0 { out |= 0x40 }
+            out | (f.waiting << 24)
         }
         0x40 => f.tag[0]
         0x50 => f.tag[1]
@@ -69,20 +73,104 @@ pub fn Gif.write(mut f: Gif, address: u32, x: u32) {
 
 @inline fn float_of(x: u32) -> f32 { std.f32.from_bits(x) }
 
-/// Takes up to `n` quadwords at host address `at` on `path` and says how many.
+/// Another path is inside a packet that `path` has to wait for. In the intermittent mode the others
+/// may cut into an image of path 3.
+fn Gif.busy(f: Gif, path: u32) -> bool {
+    for i in 0u32..3u32 {
+        let p = f.paths[i.to_u64()]
+        if i + 1 != path && p.open && !(i == 2 && (f.mode & 4) != 0 && p.kind >= 2) { return true }
+    }
+    false
+}
+
+/// Takes up to `n` quadwords at host address `at` on `path`, as the paths' order, masks and stops
+/// allow, and says how many. Path 1 always takes everything: the vector unit can't wait here.
 @overflow(wrap)
 pub fn GsPort.feed(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    let blocked = g.gif.stalled || (g.gif.ctrl & 8) != 0 || g.gif.busy(path)
+    if path == 1 {
+        let took: u32 = if blocked || g.kicked.len() > 0 { 0 } else { g.take(1, at, n) }
+        for i in took.to_u64() * 2..n.to_u64() * 2 { g.kicked.push(peek64(at + i * 8)) }
+        return n
+    }
+    if path == 3 && g.gif.holds_path3() {
+        let i: u32 = 0
+        while i < n && g.gif.waiting < 16 {
+            let to = (g.gif.waiting * 2).to_u64()
+            g.gif.fifo[to] = peek64(at + i.to_u64() * 16)
+            g.gif.fifo[to + 1] = peek64(at + i.to_u64() * 16 + 8)
+            g.gif.waiting += 1
+            i += 1
+        }
+        return i
+    }
+    if blocked {
+        g.gif.turned_away = true
+        return 0
+    }
+    if path == 3 && g.gif.waiting > 0 {
+        g.let_go()
+        if g.gif.waiting > 0 { return 0 }
+    }
+    let took = g.take(path, at, n)
+    if g.kicked.len() > 0 && !g.gif.busy(1) { g.let_go() }
+    if g.gif.turned_away && !g.gif.paths[((path - 1) % 3).to_u64()].open {
+        g.gif.turned_away = false
+        g.gif.come_again = true
+    }
+    took
+}
+
+/// Sends on what path 1 and the FIFO of path 3 hold, as far as that is allowed now.
+@overflow(wrap)
+pub fn GsPort.let_go(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.gif.stalled || (g.gif.ctrl & 8) != 0 { return }
+    // A quadword at a time goes through the room behind the graphics memory.
+    let room = g.vram + 0x400100
+    if g.kicked.len() > 0 && !g.gif.busy(1) {
+        let i: u64 = 0
+        while i + 1 < g.kicked.len() {
+            poke64(room, g.kicked[i])
+            poke64(room + 8, g.kicked[i + 1])
+            if g.take(1, room, 1) == 0 { break }
+            i += 2
+        }
+        let rest: Vec<u64> = []
+        while i < g.kicked.len() {
+            rest.push(g.kicked[i])
+            i += 1
+        }
+        g.kicked = move rest
+    }
+    if g.gif.waiting > 0 && (!g.gif.holds_path3()) && !g.gif.busy(3) {
+        let i: u32 = 0
+        while i < g.gif.waiting {
+            poke64(room, g.gif.fifo[(i * 2).to_u64()])
+            poke64(room + 8, g.gif.fifo[(i * 2 + 1).to_u64()])
+            if g.take(3, room, 1) == 0 { break }
+            i += 1
+        }
+        for k in i..g.gif.waiting {
+            g.gif.fifo[((k - i) * 2).to_u64()] = g.gif.fifo[(k * 2).to_u64()]
+            g.gif.fifo[((k - i) * 2 + 1).to_u64()] = g.gif.fifo[(k * 2 + 1).to_u64()]
+        }
+        g.gif.waiting -= i
+    }
+    g.gif.turned_away = false
+    g.gif.come_again = true
+}
+
+/// Works through up to `n` quadwords of `path`. Fewer only when a second SIGNAL has to wait, or
+/// when path 3 gets masked between two packets.
+@overflow(wrap)
+pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
     let slot = ((path - 1) % 3).to_u64()
-    if g.gif.stalled || (g.gif.ctrl & 8) != 0 { return 0 }
     let p = g.gif.paths[slot]
     let i: u32 = 0
     while i < n {
         let here = at + i.to_u64() * 16
         if p.left == 0 {
-            if slot == 2 && !p.open && ((g.gif.mode & 1) != 0 || g.gif.vif_mask) {
-                g.gif.held = true
-                break
-            }
+            if slot == 2 && !p.open && ((g.gif.mode & 1) != 0 || g.gif.vif_mask) { break }
             let lo = peek64(here)
             let hi = peek64(here + 8)
             g.gif.tag = [lo.to_u32(), (lo >> 32).to_u32(), hi.to_u32(), (hi >> 32).to_u32()]
