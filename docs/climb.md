@@ -19,6 +19,9 @@ On an Apple M2 the first renderer, before the climb, drew the teapot tape in 217
 | Rectangles that take nothing but writing are written block by block | with the row above, the drawing of that game's 90 seconds takes 3.0 s instead of 11.2 with 3 workers |
 | Convert the finished picture line by line, with a way of its own for a single visible circuit | 3.65 to 0.6 ms per picture |
 | Where the scissor ends lower than the picture, claim only the rows that lie apart from the texture and the depths (`settle_fast`) | Freedoom lets the scissor end one row too late and keeps its texture right behind the picture. The main thread waited and drew alone for every picture. A tape of 61 fields: 17 waits to 1, and 215 to 68 ms on one shared virtual core |
+| Claim only the pages that a texture or an upload really reaches (`pages_of`), without one more on the right | doomgl keeps a texture in the last two pages of memory, which counted as going around the end. Each of its triangles waited and was drawn alone. 21 fields: 11 waits to 1, and 69 to 19 ms with 3 workers on shared virtual cores. On the card the tape is a single pass |
+| A rectangle of one color has a single answer to the test of its alpha, so decide it once (`Draw.passes`). libdraw and ps2gl clear the screen with a test that every pixel passes | one shared virtual core: cube 55 to 35 ms, textured cube 59 to 41, teapot 185 to 155 |
+| On the card: join strips of one color into one rectangle, since gsKit clears the screen in strips, and clear the tiles when a pass begins with a rectangle over all of it | pixels shaded, in millions: SuperTux 169.7 to 32.1, `font` 17.5 to 0, Freedoom 22.9 to 18.4. With the row above, cube 23.5 to 0.07 and teapot 16.3 to 6.5. Time on an M2 not measured yet |
 
 On an Apple M2, 3 workers are the best number: a fourth gets a slow core, and everybody waits for it.
 
@@ -63,6 +66,8 @@ What each change is worth, measured by leaving it out:
 - Reading a texture before or after the test of the depth makes no difference.
 
 A pipeline takes 17 to 22 ms to build the first time. So a thread of its own does that, and the general shader draws until it is ready (`src/gs/pipelines.blood`).
+
+With that thread, and with the narrower claims above, again on the M2 (3 workers / card): cube 17.0 / 6.1, dungeon 301.5 / 96.8, Freedoom 14.2 / 8.1, basic 23.5 / 6.8, `clut` 47.3 / 16.6, `fb` 39.7 / 9.7, `font` 0.8 / 5.4, logo 25.0 / 7.4, small plain sprites 22.1 / 6.8, SuperTux 58.7 / 23.8, teapot 35.4 / 19.5, textured cube 16.7 / 3.8, tricked_out 33.1 / 6.6. 55 seconds of Freedoom take 1,925 ms instead of 3,354 with the cores, and no picture is late with either. A second run builds no pipeline and has all of them from the folder within 2 ms.
 
 `tests/graphics/random_tape.py` makes the random tapes. With `--races` they draw much into one place and then at once use it as a texture, upload over it, copy it or see it with another width. With 0 to 3 workers they come out like `--simple`. Without either of the two waits that the first version had, all of them came out wrong. The other tapes had not noticed that.
 
@@ -116,5 +121,10 @@ What was tried to make its translated code faster, and what it brought. Measured
 | Divide with the console's rounding instead of to the nearest | floats, which divides three times in 40 operations | 97.7 on that day | 144.8 | yes: it is slower and right. About 100 cycles more per division. Saving fewer registers around the routine is the first thing to try |
 | Go back over the exact quotient's digits with one jump per digit that nobody can foresee instead of four, take the unsure range as narrow as it really is, half as wide, and save three registers fewer | floats | 146.0, 352.8 million instructions | 123.1, 332.7 million instructions | yes: the same in 30 million random divisions |
 | When a digit is unsure, look whether the ones before it lead to the same answer, before working out all 25 | floats | 123.1 | 126.4, with the older version at 148.4 in the same run | no: nothing beyond the noise |
+| Write VU0's status flags in translated code instead of leaving the block for it | the dungeon game's main processor, ms per picture | 2.42 | 2.29 | yes: it does so for every triangle |
+| Give the main processor's division a routine of its own, with its numbers in registers, the host's quotient cut off to a float, and one added when the digits say so | floats | 112.0 | 101.2 | yes: the same as the interpreter in 16 million divisions |
+| | the dungeon game | 3.39, on a slower day of the machine | 3.12 | |
 
-What the time goes into now: a division takes about 56 cycles, a fifth of the whole benchmark. The rest is spread evenly over the inlined float code. No single place stands out. Fewer checks per operation would need a proof for a whole block that nothing in it reaches a limit.
+On an Apple M2 the last two together took the dungeon game's main processor from 2.71 (3.10) to 2.36 (2.56) ms per picture, median (99%), measured in the order new, old, new. With the graphics card the whole picture went from 3.09 (3.49) to 2.71 (2.92) ms, and none was late. `bench/ee-float.elf` went from 29 to 26 ms.
+
+What the time goes into now: in the dungeon game the largest part is the vector unit's instructions in the main processor's code. About 36 of roughly 85 host instructions for each only make flags that the next one overwrites.

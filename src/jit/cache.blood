@@ -44,6 +44,8 @@ pub struct Jit {
     vu_lost: u64 = 0
     /// `vu_quotient_routine`.
     vu_divided: u64 = 0
+    /// `quotient_routine`.
+    divided: u64 = 0
     first: u64 = 0
     table: u64 = 0
     faults: u64 = 0
@@ -144,12 +146,15 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     a.vu_carry_routine()
     let vu_divided = a.here()
     a.vu_quotient_routine()
+    let divided = a.here()
+    a.quotient_routine(vu_divided)
     m.write_code(base, a.out)
     m.jit.end = base + end.to_u64()
     m.jit.find = base + find.to_u64()
     m.jit.lost = base + lost.to_u64()
     m.jit.vu_lost = base + vu_lost.to_u64()
     m.jit.vu_divided = base + vu_divided.to_u64()
+    m.jit.divided = base + divided.to_u64()
     // The shared pieces come first, the blocks behind them.
     m.jit.first = (a.out.len() + 63) & ~63u64
     m.jit.used = m.jit.first
@@ -249,7 +254,7 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     for s in t.sites { m.jit.sites.push(Far { at: at + s.at.to_u64(), pc: s.stub }) }
     // Jumps out of the block need its place.
     let code = std.mem.take(mut t.code)
-    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32), (t.vu_losts.clone(), m.jit.vu_lost, 0x94000000u32), (t.vu_divided.clone(), m.jit.vu_divided, 0x94000000u32)] {
+    for (list, to, arm) in [(t.ends.clone(), m.jit.end, 0x14000000u32), (t.finds.clone(), m.jit.find, 0x14000000u32), (t.losts.clone(), m.jit.lost, 0x94000000u32), (t.vu_losts.clone(), m.jit.vu_lost, 0x94000000u32), (t.vu_divided.clone(), m.jit.vu_divided, 0x94000000u32), (t.divided.clone(), m.jit.divided, 0x94000000u32)] {
         for from in list {
             let here = at + from.to_u64()
             if m.jit.arm { code.put_u32_le(from.to_u64(), aimed(arm, (here - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else { code.put_u32_le(from.to_u64() + 1, (to - here - 5).to_u32()) }

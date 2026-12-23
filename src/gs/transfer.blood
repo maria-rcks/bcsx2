@@ -51,8 +51,7 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
 /// The pages that it reaches. A rectangle that wraps around may be anywhere.
 @overflow(wrap) fn Transfer.pages(t: Transfer) -> (u32, u32) {
     if t.x + t.w > 2048 || t.y + t.h > 2048 { return (0, 512) }
-    let p = t.l.pages(t.base, t.bw, t.y + t.h - 1)
-    (p.0, p.1 + ((t.x + t.w) >> t.l.wide))
+    t.l.pages_of(t.base, t.bw, t.x + t.w, t.y + t.h - 1)
 }
 /// Goes one pixel on. The transfer ends after the last.
 @inline @overflow(wrap) fn Transfer.step(mut t: Transfer) {

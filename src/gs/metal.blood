@@ -5,6 +5,7 @@ namespace bcsx2
 @derive(Copy) @repr(transparent) pub struct Obj { priv raw: u64 }
 
 @repr(C) @derive(Copy) pub struct Part { x: u64, y: u64, w: u64, h: u64 }
+@repr(C) @derive(Copy) pub struct Color { r: f64, g: f64, b: f64, a: f64 }
 @repr(C) @derive(Copy) pub struct Range { at: u64, n: u64 }
 @repr(C) @derive(Copy) pub struct Extent { w: u64, h: u64, d: u64 }
 
@@ -43,6 +44,7 @@ pub shareable extern service Metal {
     @objc("renderPassDescriptor") fn pass(cls: Obj) -> Obj
     @objc("setTexture:") fn set_texture(a: Obj, t: Obj)
     @objc("setLoadAction:") fn set_load(a: Obj, action: u64)
+    @objc("setClearColor:") fn set_clear(a: Obj, move color: Color)
     @objc("setStoreAction:") fn set_store(a: Obj, action: u64)
     @objc("renderCommandEncoderWithDescriptor:") fn encoder(commands: Obj, pass: Obj) -> Obj
     @objc("setRenderPipelineState:") fn use_pipeline(e: Obj, p: Obj)
@@ -334,8 +336,8 @@ pub fn card_open(vram: u64, memory: u64) -> Gpu needs { std.Unsafe, Metal } {
 }
 
 /// One pass: `part` of the picture into the tiles, unless it is `fresh`, the primitives in `runs`, and
-/// back. The numbers are offsets in the card's memory.
-fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places: u64, w: u32, h: u32, move part: Part, fresh: bool, runs: Vec<Run>) needs { std.Unsafe, Metal } {
+/// back. With `clear`, the tiles begin with that color and depth. The numbers are offsets in the card's memory.
+fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places: u64, w: u32, h: u32, move part: Part, fresh: bool, clear: Option<(u32, u32)>, runs: Vec<Run>) needs { std.Unsafe, Metal } {
     if std.os.target() is .MacOs {
         let pool = Metal.pool_push()
         defer Metal.pool_pop(pool)
@@ -361,7 +363,11 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         for i in 0u64..2u64 {
             let a = Metal.at(Metal.attachments(how), i)
             Metal.set_texture(a, if i == 0 { c.color } else { c.depth })
-            Metal.set_load(a, 0)
+            if clear is .Some(x) {
+                // The tiles hold whole numbers, and a double has room for all of them.
+                Metal.set_load(a, 2)
+                Metal.set_clear(a, Color { r: (if i == 0 { x.0 } else { x.1 }).to_f64(), g: 0.0, b: 0.0, a: 0.0 })
+            } else { Metal.set_load(a, 0) }
             Metal.set_store(a, 0)
         }
         let n: u32 = 0
@@ -391,6 +397,7 @@ fn Gpu.pass(mut c: Gpu, memory: u64, prims: u64, states: u64, pass: u64, places:
         }
         let first: u64 = 0
         for r in runs {
+            if r.n == 0 { continue }
             Metal.use_pipeline(e, if r.kind == 1 { c.flat } else if r.pipeline != 0 { Obj { raw: r.pipeline } } else if r.kind == 2 { c.any_triangles } else { c.any })
             // Each run counts its primitives from 0.
             if first > 0 {

@@ -427,17 +427,18 @@ fn Work.float(mut w: Work, op: u32) {
                 is_zero = true
                 let here = w.a.here()
                 w.a.aim(some, here)
-                w.a.get64(y, AT_DIVIDER)
-                w.a.f_to_bits(x, n)
-                w.a.word_at(true, x, y, VU_DIVIDE)
-                w.a.f_to_bits(x, m)
-                w.a.word_at(true, x, y, VU_DIVIDE + 4)
+                w.a.f_mov(0, n)
+                w.a.f_mov(1, m)
+                w.divided.push(w.a.here())
+                let _ = w.a.subroutine()
             }
-            w.vu_divided.push(w.a.here())
-            let _ = w.a.subroutine()
-            w.a.get64(y, AT_DIVIDER)
-            w.a.word_at(false, x, y, VU_Q_NEW)
-            w.a.f_from_bits(2, x)
+            if f == 4 {
+                w.vu_divided.push(w.a.here())
+                let _ = w.a.subroutine()
+                w.a.get64(y, AT_DIVIDER)
+                w.a.word_at(false, x, y, VU_Q_NEW)
+                w.a.f_from_bits(2, x)
+            }
             w.f_check_big(2)
             w.a.f_to_bits(x, 2)
             w.a.word_and(x, 0x7f800000)
@@ -510,3 +511,102 @@ fn Work.f_order(mut w: Work, d: u32, v: u32) {
 }
 fn Asm.bits_of_double(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e660000 | (s << 5) | d) } else { a.sse(0x66, 0x7e, true, s, d) } }
 fn Asm.double_of_bits(mut a: Asm, d: u32, s: u32) { if a.arm { a.i(0x9e670000 | (s << 5) | d) } else { a.sse(0x66, 0x6e, true, d, s) } }
+
+/// v2 = v0 / v1 as the console divides, for numbers that are neither zero nor at the upper limit. Like
+/// `vu_quotient_routine`, which says why this is right, but with everything in registers and without
+/// taking the numbers apart: the host's quotient, cut off to a float, is right or the next one is.
+/// Keeps all registers but t0 to t2, v0 and v1. The result can be 0 when it is too small.
+/// `whole` is where the routine for all digits begins.
+@overflow(wrap)
+fn Asm.quotient_routine(mut a: Asm, whole: u32) {
+    let t0 = a.plan.t0
+    let t1 = a.plan.t1
+    let t2 = a.plan.t2
+    let d = a.pool(0)
+    let q = a.pool(1)
+    let u = a.pool(2)
+    let counts = a.pool(3)
+    for i in 0u32..4u32 { a.put64(a.pool(i), AT_SPARE + i * 8) }
+    a.f_to_bits(t0, 0)
+    a.f_to_bits(t2, 1)
+    a.f_widen(0, 0)
+    a.f_widen(1, 1)
+    a.f_op(.Div, true, 2, 0, 1)
+    a.bits_of_double(q, 2)
+    a.f_narrow(2, 2)
+    for (to, from) in [(d, t2), (t0, t0)] {
+        a.shift(.Left, true, to, from, 41)
+        a.shift(.Right, true, to, to, 41)
+        a.alu_imm(.Add, to, to, 0x800000)
+    }
+    // 24 bits behind the point: the double has 24 behind its first one, which is one too many below 1.
+    a.shift(.Left, true, q, q, 12)
+    a.shift(.Right, true, q, q, 40)
+    a.alu_imm(.Add, q, q, 0x1000000)
+    a.shift(.Right, true, t2, q, 1)
+    a.compare(t0, d)
+    a.move_if(.Lt, q, t2)
+    // From 1 on, the last bit is behind the float's, and one more only counts when it is set.
+    a.alu_imm(.Xor, counts, q, 1)
+    a.shift(.Right, true, t2, q, 24)
+    a.alu(.And, counts, counts, t2)
+    a.alu_imm(.Xor, counts, counts, 1)
+    // The rest
+    a.shift(.Left, true, u, t0, 24)
+    a.multiply(false, t2, q, d)
+    a.alu(.Sub, u, u, t2)
+    a.alu_imm(.Add, q, q, 0x2000000)
+    let back = a.here()
+    a.compare_imm(q, 1)
+    let first = a.jump_if(.Eq)
+    a.alu_imm(.And, t0, q, 1)
+    a.alu(.Sub, t2, d, u)
+    a.alu_imm(.Add, t2, t2, 0x27ffff)
+    // The two limits below don't need t1 on arm64, because their last 12 bits are zero.
+    a.alu(.Add, t1, u, d)
+    a.compare_imm(t0, 0)
+    a.move_if(.Eq, t2, u)
+    a.move_if(.Eq, t1, u)
+    a.compare_imm(t2, 0x600000)
+    let decides = a.jump_if(.Ge)
+    a.shift(.Right, true, u, t1, 1)
+    a.shift(.Right, true, q, q, 1)
+    let round = a.jump()
+    a.aim(round, back)
+    let here_decides = a.here()
+    a.aim(decides, here_decides)
+    a.compare_imm(t2, 0x680000)
+    let unsure = a.jump_if(.Lt)
+    a.alu_imm(.Xor, t0, t0, 1)
+    a.alu(.And, t0, t0, counts)
+    a.f_to_bits(t2, 2)
+    a.alu(.Add, t2, t2, t0)
+    a.f_from_bits(2, t2)
+    let out = a.here()
+    a.aim(first, out)
+    for i in 0u32..4u32 { a.get64(a.pool(i), AT_SPARE + i * 8) }
+    a.back()
+    // Unsure, which only matters where one more counts. Then all digits are worked out.
+    let maybe = a.here()
+    a.aim(unsure, maybe)
+    a.compare_imm(counts, 0)
+    let same = a.jump_if(.Eq)
+    a.aim(same, out)
+    for i in 0u32..4u32 { a.get64(a.pool(i), AT_SPARE + i * 8) }
+    // On arm64 the way back is in a register, which waits in v2.
+    if a.arm { a.double_of_bits(2, 30) }
+    a.get64(t1, AT_DIVIDER)
+    a.f_narrow(0, 0)
+    a.f_narrow(1, 1)
+    a.f_to_bits(t0, 0)
+    a.word_at(true, t0, t1, VU_DIVIDE)
+    a.f_to_bits(t0, 1)
+    a.word_at(true, t0, t1, VU_DIVIDE + 4)
+    let call = a.subroutine()
+    if a.arm { a.out.put_u32_le(call.to_u64(), aimed(0x94000000, call, whole)) } else { a.out.put_u32_le(call.to_u64() + 1, whole - call - 5) }
+    if a.arm { a.bits_of_double(30, 2) }
+    a.get64(t1, AT_DIVIDER)
+    a.word_at(false, t0, t1, VU_Q_NEW)
+    a.f_from_bits(2, t0)
+    a.back()
+}
