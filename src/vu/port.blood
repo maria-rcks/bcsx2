@@ -11,6 +11,10 @@ pub struct VuPort {
     pub kick_at: u32 = 0
     pub kick_left: u32 = 0
     pub kick_held: bool = false
+    /// Compare every block with its plan, and what was wrong first.
+    pub checks: bool = false
+    pub wrong: str = ""
+    pub checked: u64 = 0
 }
 
 /// How long a unit runs at a time, in cycles, while nobody asks for its state.
@@ -48,7 +52,7 @@ fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Ho
             m.vu_kick()
         }
         let mem = m.mem
-        let halt = m.vu.unit[w].run(mem, until)
+        let halt = if m.vu.checks { m.vu_checked(w, mem, until) } else { m.vu.unit[w].run(mem, until) }
         match halt {
             .Time => return
             .Kick => if m.vu.kick_left > 0 { m.vu.kick_held = true } else { m.vu_kick() }
@@ -57,6 +61,15 @@ fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Ho
         }
         if !m.vu.unit[w].running { m.vu_ended(which) }
     }
+}
+
+fn Machine.vu_checked(mut m: Machine, w: u64, mem: Mem, until: u64) -> Halt needs { std.Unsafe } {
+    let why = ""
+    let blocks: u64 = 0
+    let halt = m.vu.unit[w].run_checked(mem, until, mut why, mut blocks)
+    m.vu.checked += blocks
+    if m.vu.wrong.is_empty() && !why.is_empty() { m.vu.wrong = why }
+    halt
 }
 
 fn Machine.vu_ended(mut m: Machine, which: u32) needs { std.Unsafe, Host } {

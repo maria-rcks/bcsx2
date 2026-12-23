@@ -121,16 +121,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             check.iop_boot()
             let .Some(again) = check.load_elf(file) else { return 1 }
             check.start(again)
+            // Both, so that they stop at the same places.
+            m.vu.checks = true
+            check.vu.checks = true
             let done: u64 = 0
             while !m.stopped && done < seconds * 60 {
                 let why = m.run_compared(mut check, 4920038)
+                if why.is_empty() { why = check.vu.wrong.clone() }
                 if !why.is_empty() {
                     std.sys.Stdio.eprintln("DIFFERENT $why")
                     return 4
                 }
                 done += 1
             }
-            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks")
+            std.sys.Stdio.eprintln("same: ${m.cpu.cycles / 1000} thousand cycles, ${m.jit.translated} blocks, ${check.vu.checked} blocks of the vector units as planned")
             return 0
         }
         m.jit.count = log
