@@ -360,3 +360,24 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
     }
     let _ = pc
 }
+
+/// What is different between VU0 in two consoles, for `--compare`. Works on copies, so that nothing that
+/// was put off is done by looking. While a program runs, or a quotient is on its way, they may have come
+/// to different places.
+pub fn vu0_differs(a: Vu, b: Vu) -> str {
+    if a.running || b.running || a.q_at != 0 || b.q_at != 0 || a.q_soon != 0 || b.q_soon != 0 { return "" }
+    let x = a
+    let y = b
+    x.flush()
+    y.flush()
+    x.gather()
+    y.gather()
+    for i in 0u64..128u64 { if x.vf[i] != y.vf[i] { return "VU0's VF${i / 4} field ${i & 3} is ${hex(x.vf[i])} and should be ${hex(y.vf[i])}" } }
+    for i in 0u64..16u64 { if x.vi[i] != y.vi[i] { return "VU0's VI$i is ${hex(x.vi[i])} and should be ${hex(y.vi[i])}" } }
+    if x.acc != y.acc { return "VU0's accumulator" }
+    if x.status != y.status { return "VU0's status is ${hex(x.status)} and should be ${hex(y.status)}" }
+    if x.mac != y.mac { return "VU0's flags are ${hex(x.mac)} and should be ${hex(y.mac)}" }
+    if x.clip != y.clip { return "VU0's clip flags are ${hex(x.clip)} and should be ${hex(y.clip)}" }
+    if x.q != y.q || x.i != y.i || x.r != y.r { return "VU0's Q, I or R" }
+    ""
+}
