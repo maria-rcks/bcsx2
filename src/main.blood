@@ -7,6 +7,7 @@ const HELP: str = """
                  [--png FILE] [--tape FILE [--tape-from N]] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
                  [--window | --background] [--mute] [--metal | --hands N]
                  [FILE.elf | FILE.irx]
+           bcsx2 library [--support DIR] [--add PATH]... [--png FILE [--light | --dark] [--size WxH]] [--try play | quit]
            bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --card | --hands N] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
       --disc IMAGE the disc to start or to have in the drive
@@ -31,6 +32,9 @@ const HELP: str = """
       --messages   answer like a developer's machine, and write down what the program sends there
       --vif-log    write down the last 200 things that VIF1 did, when it meets an unknown command
       --page FILE  write in plain words what the program asked for and didn't get. In a Mac's window it is in the menu
+      --support DIR  keep the memory card, the page and the library in DIR
+      --title NAME what the window is called
+      --from-library  the menu has a way back to the library, and the end says whether it was taken (0) or not (70)
       --rest-at N  after N pictures in the window, wait for a second as if it were minimised
       --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac. In a window it does anyway, and the menu changes it
@@ -87,6 +91,9 @@ pub struct Options {
     first: u64 = 0
     rest_at: u64 = 0
     page: str = ""
+    support: str = ""
+    title: str = ""
+    from_library: bool = false
     cards: Vec<str> = []
     /// From this picture on, these buttons.
     presses: Vec<(u64, u64)> = []
@@ -116,7 +123,7 @@ fn options(args: Vec<str>) -> Options {
         } else if args[i] == "--trace-new" && more {
             o.trace = true
             o.trace_new = std.num.parse_u64(next) ?? 200
-        } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--tape-from" && more { o.tape_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--window-from" && more { o.window_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--first" && more { o.first = std.num.parse_u64(next) ?? 0 } else if args[i] == "--page" && more { o.page = next } else if args[i] == "--rest-at" && more { o.rest_at = std.num.parse_u64(next) ?? 0 } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--ask" && more { o.ask = std.num.parse_u64(next) ?? 0 } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--counts-to" && more { o.counts = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--cache" && more { o.cache = next } else if args[i] == "--scale" && more { o.scale = if next == "2" { 2 } else if next == "3" { 3 } else { 1 } } else if args[i] == "--press" && more {
+        } else if args[i] == "--tape" && more { o.tape = next } else if args[i] == "--tape-from" && more { o.tape_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--window-from" && more { o.window_from = std.num.parse_u64(next) ?? 0 } else if args[i] == "--first" && more { o.first = std.num.parse_u64(next) ?? 0 } else if args[i] == "--page" && more { o.page = next } else if args[i] == "--support" && more { o.support = next } else if args[i] == "--title" && more { o.title = next } else if args[i] == "--rest-at" && more { o.rest_at = std.num.parse_u64(next) ?? 0 } else if args[i] == "--disc" && more { o.disc = next } else if args[i] == "--wav" && more { o.wav = next } else if args[i] == "--memory" && more { o.memory = next } else if args[i] == "--ask" && more { o.ask = std.num.parse_u64(next) ?? 0 } else if args[i] == "--times-to" && more { o.times = next } else if args[i] == "--counts-to" && more { o.counts = next } else if args[i] == "--card" && more { o.cards.push(next) } else if args[i] == "--cache" && more { o.cache = next } else if args[i] == "--scale" && more { o.scale = if next == "2" { 2 } else if next == "3" { 3 } else { 1 } } else if args[i] == "--press" && more {
             // From picture N on, these buttons: a number with a bit for each, as a controller sends them.
             let parts = next.split(":")
             if parts.len() == 2 { o.presses.push((std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)) }
@@ -125,14 +132,14 @@ fn options(args: Vec<str>) -> Options {
             if parts.len() == 3 { o.parts.push((parts[0].clone(), std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0)) }
         } else {
             took = false
-            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--messages" { o.messages = true } else if args[i] == "--vif-log" { o.vif_log = true } else if args[i] == "--one-thread" { o.thread = false } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
+            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--messages" { o.messages = true } else if args[i] == "--vif-log" { o.vif_log = true } else if args[i] == "--one-thread" { o.thread = false } else if args[i] == "--from-library" { o.from_library = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
                 o.window = true
                 o.background = true
             } else { o.path = args[i].clone() }
         }
         i += if took { 2 } else { 1 }
     }
-    // Without anything it was started from the desktop: a window, and there a choice of discs.
+    // Without anything it was started from the desktop, and a disc lies in the app: `library_asked` has looked.
     if args.is_empty() && std.os.target() is .MacOs { o.window = true }
     if o.window && o.disc.is_empty() && !o.path.is_empty() && !o.path.ends_with(".elf") && !o.path.ends_with(".irx") { o.disc = std.mem.take(mut o.path) }
     o
@@ -141,12 +148,12 @@ fn options(args: Vec<str>) -> Options {
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
     if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, CoresMac, Metal, Window, std.tasks.PoolTasks } { return play(args) } } }
+    provide { Library } { if library_asked(args) { provide { std.Unsafe } { provide { Host, HostFile, Unmap, std.tasks.PoolTasks } { return library(args) } } } }
     let o = options(args)
-    if o.window && !o.background && o.cards.is_empty() && std.os.target() is .MacOs {
+    if o.window && (!o.background || !o.support.is_empty()) && o.cards.is_empty() && std.os.target() is .MacOs {
         // One card that is always there, where a Mac keeps such things.
-        let home = std.os.env("HOME") ?? ""
-        if !home.is_empty() {
-            let folder = "$home/Library/Application Support/bcsx2"
+        let folder = if o.support.is_empty() { usual_support() } else { o.support.clone() }
+        if !folder.is_empty() {
             std.sys.Fs.make_dir_all(folder) ?? ()
             o.cards.push("$folder/card-1.ps2")
             if o.page.is_empty() { o.page = "$folder/What's missing.txt" }
@@ -179,12 +186,69 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 let start = try { std.ffi.CStr.from_str(first)? } catch { _ => c"" }
                 if o.mute { Window.mute() }
                 if o.metal { Window.set_card(1) }
+                if !o.title.is_empty() || o.from_library { Window.dress(std.ffi.CStr.from_str(o.title) ?? c"", if o.from_library { 1 } else { 0 }) }
                 Window.run(start, if o.background { 1 } else { 0 })
             }
             code = console.join_ok()
         }
-        code
+        if o.from_library && code == 0 && Window.quitting() != 0 { 70 } else { code }
     } }
+}
+
+/// Where a Mac keeps what belongs to a program. Empty without a home.
+fn usual_support() -> str needs { std.sys.Env } {
+    let home = std.os.env("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/Library/Application Support/bcsx2" }
+}
+/// Whether the library should come: it was asked for, or the app was opened by itself and has no disc inside.
+fn library_asked(args: Vec<str>) -> bool needs { Library } {
+    if args.is_empty() { return std.os.target() is .MacOs && Library.disc_inside() == 0 }
+    args[0] == "library"
+}
+/// The window with all games. A game runs in a process of its own, which this one starts and waits for.
+fn library(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Fs, std.sys.Env, Host, HostFile, Unmap, Library, std.tasks.Tasks } {
+    let support = ""
+    let picture = ""
+    let look: i32 = 0
+    let size: [i32; 2] = [0, 0]
+    // For tests: 1 starts the first game for a few seconds and comes back, 2 quits meanwhile. Without focus or sound.
+    let trial: i32 = 0
+    let first: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--support" => support = next
+            "--png" => picture = next
+            "--add" => first.push(next)
+            "--try" => trial = if next == "quit" { 2 } else { 1 }
+            "--size" => {
+                let parts = next.split("x")
+                if parts.len() == 2 { size = [(std.num.parse_u64(parts[0]) ?? 0).to_i32(), (std.num.parse_u64(parts[1]) ?? 0).to_i32()] }
+            }
+            "--light" => {
+                look = 1
+                i -= 1
+            }
+            "--dark" => {
+                look = 2
+                i -= 1
+            }
+            _ => i -= 1
+        }
+        i += 2
+    }
+    if support.is_empty() { support = usual_support() }
+    if support.is_empty() { return 1 }
+    scope {
+        // The system wants the first thread for the window.
+        let work = fork { library_work(support, first) }
+        provide { std.mem.Arena } {
+            Library.run(std.ffi.CStr.from_str(support) ?? c"", std.ffi.CStr.from_str(picture) ?? c"", look, size[0], size[1], trial)
+        }
+        work.join_ok()
+    }
+    0
 }
 
 fn console_beside(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, CoresMac, Window, Metal, std.tasks.Tasks } {

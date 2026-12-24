@@ -1,0 +1,683 @@
+/// The library: which games there are, what they are called, and in which order they stand. The window with
+/// the covers is the system's (`library.m`). It sends what somebody does there as short texts and gets rows
+/// back, so nothing here knows a window, and nothing there knows a disc.
+///
+/// The files stay where they are. The library only remembers their paths, in `library.json` next to the
+/// memory card. Nothing leaves the computer.
+namespace bcsx2
+
+pub shareable extern service Library {
+    /// Opens the window and stays until the program ends. For the program's first thread.
+    fn run(support: std.ffi.CStr, picture: std.ffi.CStr, look: i32, width: i32, height: i32, trial: i32) = "bcsx2_library_run"
+    /// Waits for the next thing that somebody did. Its length, or 0 when the window is gone.
+    fn next(@ptr mut to: [u8], most: u64) -> u64 = "bcsx2_library_next"
+    /// The games in their order, a row each, and which of them to choose (0 for the one that is chosen already).
+    fn show(@ptr rows: [u8], len: u64, choose: u64) = "bcsx2_library_show"
+    /// Something that somebody has to know: a sentence, and one that says more.
+    fn tell(@ptr text: [u8], len: u64) = "bcsx2_library_tell"
+    /// Games are being looked for (1), or no more (0).
+    fn busy(on: i32) = "bcsx2_library_busy"
+    /// Starts the game `id`: its disc and its name.
+    fn play(id: u64, @ptr text: [u8], len: u64) = "bcsx2_library_play"
+    /// The game `id` isn't where it was.
+    fn gone(id: u64) = "bcsx2_library_gone"
+    /// Everything that was asked for at the start is in the window.
+    fn settled() = "bcsx2_library_settled"
+    /// Whether this program lies in an app that has a disc inside.
+    fn disc_inside() -> i32 = "bcsx2_library_disc_inside"
+    /// All that was to be done is done, so the program may end.
+    fn done() = "bcsx2_library_done"
+}
+shareable extern service Unmap {
+    fn unmap(at: u64, len: u64) -> i32 = "munmap"
+}
+
+/// Between the parts of a text, and between rows. No path has them.
+const PART: str = "\u{1f}"
+const ROW: str = "\u{1e}"
+
+@derive(std.Json) pub struct Game {
+    pub id: u64
+    pub path: str
+    pub title: str
+    /// Such as SLUS-12345, or empty.
+    @std.Json(default: true) pub serial: str
+    /// A higher number was played later. 0 for never.
+    @std.Json(default: true) pub played: u64
+}
+/// What is written down.
+@derive(std.Json) pub struct Shelf {
+    @std.Json(default: true) pub version: u64
+    /// The number that the next game gets, and the one that the next played one gets.
+    @std.Json(default: true) pub next: u64
+    @std.Json(default: true) pub turn: u64
+    @std.Json(default: true) pub games: Vec<Game>
+}
+pub fn Shelf.new() -> Shelf { Shelf { version: 1, next: 1, turn: 1, games: [] } }
+
+/// What a disc says about itself.
+pub struct About { pub serial: str, pub volume: str }
+
+// ---- The disc
+
+/// Looks at an image: `.None` when it has no program for this console.
+pub fn Image.about(mut i: Image) -> Option<About> needs { std.Unsafe, Host } {
+    let room: Vec<u8> = Vec.filled(2048, 0u8)
+    if !i.sector(16, mut room) || room[0] != 1 || room[1] != 'C' || room[2] != 'D' || room[3] != '0' || room[4] != '0' || room[5] != '1' { return .None }
+    let volume = std.text.from_utf8_lossy(room[40..72]).trim()
+    let lsn = u32_at(room, 158)
+    let size = u32_at(room, 166)
+    // The file lies in the main folder. No disc needs a large one.
+    let sectors = if size > 0x40000 { 128 } else { (size + 2047) / 2048 }
+    for s in 0u32..sectors {
+        if lsn > 0x7fffffff || !i.sector(lsn + s, mut room) { return .None }
+        let at: u64 = 0
+        while at + 33 < 2048 {
+            let long = room[at].to_u64()
+            let letters = room[at + 32].to_u64()
+            if long < 34 || at + long > 2048 || 33 + letters > long { break }
+            let name = std.text.from_utf8_lossy(room[at + 33..at + 33 + letters])
+            if upper(bare(name)) == "SYSTEM.CNF" {
+                let from = u32_at(room, at + 2)
+                let bytes = u32_at(room, at + 10).to_u64()
+                if !i.sector(from, mut room) { return .None }
+                let text = std.text.from_utf8_lossy(room[0..if bytes > 2048 { 2048 } else { bytes }])
+                let .Some(program) = started_by(text) else { return .None }
+                return .Some(About { serial: serial_of(program), volume })
+            }
+            at += long
+        }
+    }
+    .None
+}
+/// The program that `BOOT2` names. Discs for the console before this one only have `BOOT`.
+fn started_by(text: str) -> Option<str> {
+    for line in text.lines() {
+        let at = line.find("=") ?? continue
+        if line[..at].trim() == "BOOT2" { return .Some(line[at + 1..].trim()) }
+    }
+    .None
+}
+fn is_letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+/// `cdrom0:\SLUS_123.45;1` is SLUS-12345. Empty when the program has another name.
+pub fn serial_of(program: str) -> str {
+    let parts = program.replace("/", "\\").replace(":", "\\").split("\\")
+    let name = upper(bare(parts[parts.len() - 1]))
+    let letters = std.bytes.Bytes.new()
+    let digits = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if is_letter(c) && digits.len() == 0 { letters.push_byte(c) } else if is_digit(c) { digits.push_byte(c) } else if c != '_' && c != '.' && c != '-' { return "" }
+    }
+    if letters.len() != 4 || digits.len() != 5 { return "" }
+    "${std.text.from_utf8_lossy(letters)}-${std.text.from_utf8_lossy(digits)}"
+}
+
+// ---- Names
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 0x20 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn has_lower(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 'a' && s.byte(i) <= 'z' { return true } }
+    false
+}
+fn has_upper(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 'A' && s.byte(i) <= 'Z' { return true } }
+    false
+}
+/// A word of a name that is written in one size only: the first letter large. Numbers like II and words with a
+/// digit in them stay.
+fn word_like_a_name(w: str) -> str {
+    let up = upper(w)
+    for n in ["II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII", "XIII"] { if up == n { return up } }
+    for i in 0..w.len() { if is_digit(w.byte(i)) { return up } }
+    if w.is_empty() || w.byte(0) >= 0x80 { return w.clone() }
+    let rest: str = lower(w[1..])
+    "${upper(w[..1])}$rest"
+}
+/// Makes a name out of how a file or a disc is called: without underlines and without what stands in brackets,
+/// except which disc of several it is.
+pub fn tidy(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '(' || c == '[' {
+            let end = i + 1
+            while end < raw.len() && raw.byte(end) != ')' && raw.byte(end) != ']' { end += 1 }
+            if end < raw.len() {
+                let inside = lower(std.text.from_utf8_lossy(std.bytes.of_str(raw)[i + 1..end]))
+                if inside.starts_with("disc ") || inside.starts_with("disk ") { out.push_str(" Disc ${upper(inside[5..])}") }
+                out.push_byte(' ')
+                i = end + 1
+                continue
+            }
+        }
+        out.push_byte(if c == '_' || c < 0x20 { ' ' } else { c })
+        i += 1
+    }
+    let text = std.text.from_utf8_lossy(out)
+    if !text.trim().contains(" ") { text = text.replace("-", " ").replace(".", " ") }
+    let one_size = !has_lower(text) || !has_upper(text)
+    let words: Vec<str> = []
+    for w in text.split(" ") { if !w.is_empty() { words.push(if one_size { word_like_a_name(w) } else { w.clone() }) } }
+    std.text.join(words, " ")
+}
+/// Whether a tidy name says anything: some letters, and neither a serial number nor a word for any disc.
+fn says_something(name: str) -> bool {
+    let letters: u64 = 0
+    for i in 0..name.len() { if is_letter(name.byte(i)) || name.byte(i) >= 0x80 { letters += 1 } }
+    if letters < 2 || !serial_of(name.replace(" ", "")).is_empty() { return false }
+    let plain = lower(name)
+    for w in ["disc", "disk", "disc image", "game", "image", "iso", "dvd", "cd", "cdrom", "ps2", "playstation", "playstation2", "start", "backup", "track 1", "untitled", "new volume"] { if plain == w { return false } }
+    true
+}
+fn stem(path: str) -> str {
+    let name = std.path.file_name_in(.Posix, path) ?? path.clone()
+    let bytes = std.bytes.of_str(name)
+    let .Some(at) = std.bytes.rfind_byte(bytes, '.') else { return name }
+    if at == 0 { name } else { std.text.from_utf8_lossy(bytes[0..at]) }
+}
+/// The name of a game. People name files with care, while the name on a disc is short and in capitals. So the
+/// file's comes first, if it says something.
+pub fn title_for(path: str, about: About) -> str {
+    let file = tidy(stem(path))
+    if says_something(file) { return file }
+    let disc = tidy(about.volume)
+    if says_something(disc) { return disc }
+    if !about.serial.is_empty() { about.serial.clone() } else { stem(path) }
+}
+
+// ---- The list
+
+fn Shelf.place(s: Shelf, id: u64) -> Option<u64> {
+    for i in 0..s.games.len() { if s.games[i].id == id { return .Some(i) } }
+    .None
+}
+fn Shelf.with_path(s: Shelf, path: str) -> u64 {
+    for g in s.games { if g.path == path { return g.id } }
+    0
+}
+/// Puts a game in, or finds it. One whose file is gone and that has the same serial number is this one, moved.
+pub fn Shelf.put(mut s: Shelf, path: str, title: str, about: About) -> u64 needs { std.sys.Fs } {
+    let known = s.with_path(path)
+    if known != 0 { return known }
+    if !about.serial.is_empty() {
+        for i in 0..s.games.len() {
+            if s.games[i].serial == about.serial && !there(s.games[i].path) {
+                s.games[i].path = path.clone()
+                return s.games[i].id
+            }
+        }
+    }
+    let id = s.next
+    s.next += 1
+    s.games.push(Game { id, path: path.clone(), title: title.clone(), serial: about.serial.clone(), played: 0 })
+    id
+}
+pub fn Shelf.remove(mut s: Shelf, id: u64) {
+    let .Some(at) = s.place(id) else { return }
+    let _ = s.games.remove(at) ?? return
+}
+pub fn Shelf.rename(mut s: Shelf, id: u64, title: str) {
+    let clean = title.replace("\n", " ").replace(PART, "").replace(ROW, "").trim()
+    let .Some(at) = s.place(id) else { return }
+    if !clean.is_empty() { s.games[at].title = clean }
+}
+/// The last played one first, and those that were never played by name.
+pub fn Shelf.sort(mut s: Shelf) {
+    s.games.sort_by { a, b => if a.played != b.played { b.played.cmp(a.played) } else {
+        let by_name = lower(a.title).cmp(lower(b.title))
+        if by_name is .Equal { a.id.cmp(b.id) } else { by_name }
+    } }
+}
+fn Shelf.play(mut s: Shelf, id: u64) {
+    let .Some(at) = s.place(id) else { return }
+    s.games[at].played = s.turn
+    s.turn += 1
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Pictures that lie next to a disc.
+const PICTURES: [str; 6] = ["png", "jpg", "jpeg", "heic", "webp", "tiff"]
+/// Where the picture that somebody chose for a game is kept. By its serial number, so that a game that is taken out
+/// and comes back has it again.
+fn own_cover(support: str, g: Game) -> str { "$support/covers/${if g.serial.is_empty() { "game-${g.id}" } else { g.serial.clone() }}.png" }
+fn cover_of(support: str, g: Game) -> str needs { std.sys.Fs } {
+    let own = own_cover(support, g)
+    if there(own) { return own }
+    let folder = std.path.parent(g.path) ?? "/"
+    let name = stem(g.path)
+    for x in PICTURES {
+        let beside = "$folder/$name.$x"
+        if there(beside) { return beside }
+    }
+    ""
+}
+/// A row for each game: number, name, path, picture, where its own picture goes, and 1 when the file is gone.
+pub fn Shelf.rows(s: Shelf, support: str) -> str needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for g in s.games { rows.push(std.text.join(["${g.id}", g.title.clone(), g.path.clone(), cover_of(support, g), own_cover(support, g), if there(g.path) { "0" } else { "1" }], PART)) }
+    std.text.join(rows, ROW)
+}
+
+// ---- What is written down
+
+/// Reads the library. One that can't be read is put aside and not written over.
+pub fn load_shelf(support: str) -> Shelf needs { std.sys.Fs } {
+    let path = "$support/library.json"
+    if !there(path) { return Shelf.new() }
+    let s = try { std.json.decode<Shelf>(std.sys.Fs.read_text(path)?)? } catch { _ => {
+        std.sys.Fs.rename(path, "$support/library that can't be read.json") ?? ()
+        return Shelf.new()
+    } }
+    // Whatever somebody changed by hand, numbers are never given twice.
+    for g in s.games {
+        if g.id >= s.next { s.next = g.id + 1 }
+        if g.played >= s.turn { s.turn = g.played + 1 }
+    }
+    if s.next == 0 { s.next = 1 }
+    if s.turn == 0 { s.turn = 1 }
+    s
+}
+/// Writes it beside the old one first, so that there is always a whole one.
+pub fn Shelf.save(s: Shelf, support: str) -> bool needs { std.sys.Fs } {
+    let path = "$support/library.json"
+    try {
+        std.sys.Fs.make_dir_all(support)?
+        std.sys.Fs.write("$path.new", std.bytes.of_str(std.json.encode(s)))?
+        std.sys.Fs.rename("$path.new", path)?
+        true
+    } catch { _ => false }
+}
+
+// ---- Finding discs
+
+fn ending(path: str) -> str { lower(std.path.extension_in(.Posix, path) ?? "") }
+fn is_disc_name(path: str) -> bool {
+    let e = ending(path)
+    e == "iso" || e == "cso" || e == "chd" || e == "bin" || e == "img" || e == "cue"
+}
+/// Up to the first space, or what stands in quotes.
+fn first_word(s: str) -> str {
+    let quoted = s.starts_with("\"")
+    let from: u64 = if quoted { 1 } else { 0 }
+    let end = s.find_from(if quoted { "\"" } else { " " }, from) ?? s.len()
+    let out: str = s[from..end]
+    out
+}
+/// The file that a .cue names first, next to it.
+pub fn cue_file(cue: str, text: str) -> str {
+    for line in text.lines() {
+        let l = line.trim()
+        if !upper(l).starts_with("FILE ") { continue }
+        let name = first_word(l[5..].trim())
+        if name.is_empty() || name.contains("/") || name.contains("\\") { continue }
+        return "${std.path.parent(cue) ?? "."}/$name"
+    }
+    ""
+}
+/// How deep folders are looked through, and how many entries at most: enough for a shelf of games, and an end
+/// for somebody who drops a whole disk.
+const FOLDERS_DEEP: u64 = 6
+const FOLDER_ENTRIES: u64 = 50000
+/// All files below `path` that could be discs.
+fn gather(path: str, depth: u64, mut seen: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(path) ?? []
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    for e in all {
+        seen += 1
+        if seen > FOLDER_ENTRIES { return }
+        if e.name.starts_with(".") { continue }
+        let full = std.path.join(path, e.name)
+        if e.kind is .Dir {
+            if depth < FOLDERS_DEEP { gather(full, depth + 1, mut seen, mut out) }
+        } else if is_disc_name(e.name) { out.push(full) }
+    }
+}
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false } }
+
+/// Opens a disc image and asks it who it is.
+fn look_at(path: str) -> Option<About> needs { std.Unsafe, std.sys.Fs, Host, HostFile, Unmap } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { _ => return .None }
+    let at: u64 = provide { std.mem.Arena } {
+        let name = try { std.ffi.CStr.from_str(path)? } catch { _ => return .None }
+        map_file(name, size, false)
+    }
+    if at == 0 { return .None }
+    let about: Option<About> = .None
+    if Image.open(at, size) is .Some(i) {
+        let image = move i
+        about = image.about()
+    }
+    let _ = Unmap.unmap(at, size)
+    about
+}
+
+// ---- The thread behind the window
+
+struct Desk {
+    support: str
+    shelf: Shelf
+    /// The rows that the window has. An empty library has to be told too, so this begins as something else.
+    shown: str = ROW
+}
+
+/// Shows the list as it is now, if that is something new.
+fn Desk.show(mut d: Desk, choose: u64) needs { std.sys.Fs, Library } {
+    d.shelf.sort()
+    let rows = d.shelf.rows(d.support)
+    if rows == d.shown && choose == 0 { return }
+    Library.show(std.bytes.of_str(rows), rows.len(), choose)
+    d.shown = rows
+}
+fn tell_them(text: str, more: str) needs { Library } {
+    let all = "$text$PART$more"
+    Library.tell(std.bytes.of_str(all), all.len())
+}
+fn Desk.keep(d: Desk) needs { std.sys.Fs, Library } {
+    if !d.shelf.save(d.support) { tell_them("The library couldn’t be saved", "Check whether the disk is full.") }
+}
+
+/// Puts everything in that somebody dropped. The number of the first game, or 0.
+fn Desk.add(mut d: Desk, paths: Vec<str>) -> u64 needs { std.Unsafe, std.sys.Fs, Host, HostFile, Unmap, Library } {
+    let files: Vec<str> = []
+    let seen: u64 = 0
+    let folders: u64 = 0
+    for p in paths {
+        let whole = std.path.resolve(p) ?? p.clone()
+        if is_folder(whole) {
+            folders += 1
+            gather(whole, 0, mut seen, mut files)
+        } else { files.push(whole) }
+    }
+    if files.len() > 1 { Library.busy(1) }
+    let first: u64 = 0
+    let refused: u64 = 0
+    let new: u64 = 0
+    // A .cue only leads to its file. That one has the .cue's name then, and is looked at once.
+    let named: Map<str, str> = Map.new()
+    let discs: Vec<str> = []
+    for f in files {
+        if ending(f) == "cue" {
+            let leads = cue_file(f, std.sys.Fs.read_text(f) ?? "")
+            if leads.is_empty() || !there(leads) { refused += 1 } else {
+                named.insert(leads.clone(), stem(f))
+                if !discs.contains(leads) { discs.push(leads) }
+            }
+        } else if !discs.contains(f) { discs.push(f.clone()) }
+    }
+    for f in discs {
+        let known = d.shelf.with_path(f)
+        if known != 0 {
+            if first == 0 { first = known }
+            continue
+        }
+        let .Some(about) = look_at(f) else {
+            refused += 1
+            continue
+        }
+        let title = if named.lookup(f) is .Some(n) { title_for("$n.bin", about) } else { title_for(f, about) }
+        let id = d.shelf.put(f, title, about)
+        if first == 0 { first = id }
+        new += 1
+        // Many take a while, so they come in one after the other.
+        if new % 16 == 0 { d.show(0) }
+    }
+    if files.len() > 1 { Library.busy(0) }
+    if new > 0 { d.keep() }
+    d.show(first)
+    if first == 0 {
+        if folders > 0 { tell_them("No games found", "Nothing in there is a disc image of a PlayStation 2 game.") } else if refused > 1 { tell_them("These files aren’t PlayStation 2 discs", "") } else { tell_them("This file isn’t a PlayStation 2 disc", "") }
+    }
+    first
+}
+
+/// A game was found again. Others that were next to it have probably moved with it.
+fn Desk.locate(mut d: Desk, id: u64, path: str) needs { std.Unsafe, std.sys.Fs, Host, HostFile, Unmap, Library } {
+    let .Some(at) = d.shelf.place(id) else { return }
+    let whole = std.path.resolve(path) ?? path.clone()
+    if ending(whole) == "cue" { whole = cue_file(whole, std.sys.Fs.read_text(whole) ?? "") }
+    let title = d.shelf.games[at].title.clone()
+    let .Some(about) = look_at(whole) else { return tell_them("This file isn’t a PlayStation 2 disc", "") }
+    if about.serial != d.shelf.games[at].serial { return tell_them("This is another game", "The disc isn’t “$title”.") }
+    let old = std.path.parent(d.shelf.games[at].path) ?? ""
+    let new = std.path.parent(whole) ?? ""
+    d.shelf.games[at].path = whole
+    for i in 0..d.shelf.games.len() {
+        let was = d.shelf.games[i].path.clone()
+        if (std.path.parent(was) ?? "") != old || there(was) { continue }
+        let now = std.path.join(new, std.path.file_name_in(.Posix, was) ?? "")
+        if !there(now) || d.shelf.with_path(now) != 0 { continue }
+        if look_at(now) is .Some(a) && a.serial == d.shelf.games[i].serial { d.shelf.games[i].path = now }
+    }
+    d.keep()
+    d.show(id)
+}
+
+fn Desk.start(mut d: Desk, id: u64) needs { std.sys.Fs, Library } {
+    let .Some(at) = d.shelf.place(id) else { return }
+    let path = d.shelf.games[at].path.clone()
+    if !there(path) {
+        d.show(0)
+        return Library.gone(id)
+    }
+    let text = "$path$PART${d.shelf.games[at].title}"
+    d.shelf.play(id)
+    d.keep()
+    Library.play(id, std.bytes.of_str(text), text.len())
+}
+
+/// Reads the list, puts in what was asked for at the start, and then does what the window says until it is gone.
+pub fn library_work(support: str, first: Vec<str>) needs { std.Unsafe, std.sys.Fs, Host, HostFile, Unmap, Library } {
+    let d = Desk { support: support.clone(), shelf: load_shelf(support) }
+    d.show(0)
+    if !first.is_empty() { let _ = d.add(first) }
+    Library.settled()
+    let room: Vec<u8> = Vec.filled(65536, 0u8)
+    let dropped: Vec<str> = []
+    loop {
+        let n = Library.next(mut room, 65536)
+        if n == 0 { break }
+        let parts = std.text.from_utf8_lossy(room[0..n]).split(PART)
+        let id = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+        let text = if parts.len() > 2 { parts[2].clone() } else { "" }
+        match parts[0] {
+            // One path after the other, and then what to do with them.
+            "path" => dropped.push(if parts.len() > 1 { parts[1].clone() } else { "" })
+            "add" => { let _ = d.add(std.mem.take(mut dropped)) }
+            "open" => {
+                let game = d.add(std.mem.take(mut dropped))
+                if game != 0 { d.start(game) }
+            }
+            "start" => d.start(id)
+            "locate" => d.locate(id, text)
+            "rename" => {
+                d.shelf.rename(id, text)
+                d.keep()
+                d.show(0)
+            }
+            "remove" => {
+                d.shelf.remove(id)
+                d.keep()
+                d.show(0)
+            }
+            "uncover" => {
+                if d.shelf.place(id) is .Some(at) { std.sys.Fs.remove(own_cover(d.support, d.shelf.games[at])) ?? () }
+                d.show(0)
+            }
+            // Files may have come and gone while nobody looked.
+            _ => d.show(0)
+        }
+    }
+    Library.done()
+}
+
+// ---- Tests
+
+fn both32(mut d: Vec<u8>, at: u64, x: u32) { for i in 0u32..4u32 { d[at + i.to_u64()] = (x >> (i * 8)).to_u8() } }
+fn write_at(mut d: Vec<u8>, at: u64, text: str) { for i in 0..text.len() { d[at + i] = text.byte(i) } }
+/// A disc of our own with a main folder in sector 18 and its SYSTEM.CNF in 19.
+fn made_up(volume: str, name: str, cnf: str) -> Vec<u8> {
+    let d: Vec<u8> = Vec.filled(20 * 2048, 0u8)
+    let v = 16u64 * 2048
+    d[v] = 1
+    write_at(mut d, v + 1, "CD001")
+    write_at(mut d, v + 40, "                                ")
+    write_at(mut d, v + 40, volume)
+    both32(mut d, v + 158, 18)
+    both32(mut d, v + 166, 2048)
+    let e = 18u64 * 2048
+    d[e] = 34
+    d[e + 32] = 1
+    let f = e + 34
+    d[f] = (33 + name.len()).to_u8()
+    both32(mut d, f + 2, 19)
+    both32(mut d, f + 10, cnf.len().to_u32())
+    d[f + 32] = name.len().to_u8()
+    write_at(mut d, f + 33, name)
+    write_at(mut d, 19 * 2048, cnf)
+    d
+}
+fn about_of(move d: Vec<u8>) -> Option<About> needs { std.Unsafe, Host } {
+    let bytes = move d
+    let at = Host.copy_out(mut bytes, 0, 0)
+    let .Some(i) = Image.open(at, bytes.len()) else { return .None }
+    let image = move i
+    image.about()
+}
+
+test "a disc says its serial number and its name" {
+    provide { std.Unsafe } { provide { Host } {
+        let .Some(a) = about_of(made_up("PAPER_KITES", "SYSTEM.CNF;1", "BOOT2 = cdrom0:\\SLUS_999.01;1\r\nVER = 1.00\r\n")) else { assert false; return }
+        assert a.serial == "SLUS-99901"
+        assert a.volume == "PAPER_KITES"
+        assert about_of(made_up("OLD", "SYSTEM.CNF;1", "BOOT = cdrom:\\SLUS_999.01;1\r\n")) is .None
+        assert about_of(made_up("MUSIC", "README.TXT;1", "hello")) is .None
+        assert about_of(Vec.filled(100, 0u8)) is .None
+    } }
+}
+test "a damaged disc is no game and no crash" {
+    provide { std.Unsafe } { provide { Host } {
+        for at in [158u64, 159, 161, 166, 169] {
+            let d = made_up("X", "SYSTEM.CNF;1", "BOOT2 = cdrom0:\\A.ELF;1")
+            d[16 * 2048 + at] = 0xff
+            let _ = about_of(move d)
+        }
+        for at in [34u64, 36, 39, 44, 47, 66] {
+            let d = made_up("X", "SYSTEM.CNF;1", "BOOT2 = cdrom0:\\A.ELF;1")
+            d[18 * 2048 + at] = 0xff
+            let _ = about_of(move d)
+        }
+    } }
+}
+test "serial numbers" {
+    assert serial_of("cdrom0:\\SLES_123.45;1") == "SLES-12345"
+    assert serial_of("cdrom0:\\MAIN.ELF;1") == ""
+    assert serial_of("") == ""
+}
+test "names" {
+    assert tidy("Paper Kites (Europe) (En,Fr) [v1.01]") == "Paper Kites"
+    assert tidy("Paper Kites (USA) (Disc 2)") == "Paper Kites Disc 2"
+    assert tidy("paper_kites_ii") == "Paper Kites II"
+    assert tidy("PAPER-KITES") == "Paper Kites"
+    assert tidy("Spider-Kite 2") == "Spider-Kite 2"
+    assert tidy("(unfinished") == "(unfinished" || tidy("(unfinished") == "(Unfinished"
+    let a = About { serial: "SLUS-99901", volume: "PAPER_KITES" }
+    assert title_for("/g/Kites over Paper.iso", a) == "Kites over Paper"
+    assert title_for("/g/SLUS_999.01.iso", a) == "Paper Kites"
+    assert title_for("/g/disc.iso", a) == "Paper Kites"
+    assert title_for("/g/disc.iso", About { serial: "SLUS-99901", volume: "" }) == "SLUS-99901"
+    assert title_for("/g/disc.iso", About { serial: "", volume: "SLUS_99901" }) == "disc"
+    assert title_for("/g/Übermäßig.iso", a) == "Übermäßig"
+}
+test "the order: last played first, then by name" {
+    let s = Shelf.new()
+    provide { std.sys.MemFs } { for n in ["cork", "Amber", "birch"] { let _ = s.put("/g/$n.iso", n, About { serial: "", volume: "" }) } }
+    s.sort()
+    assert s.games[0].title == "Amber" && s.games[1].title == "birch" && s.games[2].title == "cork"
+    s.play(1)
+    s.play(3)
+    s.sort()
+    assert s.games[0].title == "birch" && s.games[1].title == "cork" && s.games[2].title == "Amber"
+}
+test "a game that moved keeps its place, and the same file is there once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/old.iso", b"x")?
+        std.sys.Fs.write("/new.iso", b"x")?
+        let s = Shelf.new()
+        let a = s.put("/old.iso", "Kites", About { serial: "SLUS-99901", volume: "" })
+        assert s.put("/old.iso", "Kites", About { serial: "SLUS-99901", volume: "" }) == a
+        // Both are there: two copies.
+        assert s.put("/new.iso", "Kites", About { serial: "SLUS-99901", volume: "" }) != a
+        s.remove(2)
+        std.sys.Fs.remove("/old.iso")?
+        assert s.put("/new.iso", "Other", About { serial: "SLUS-99901", volume: "" }) == a
+        assert s.games.len() == 1 && s.games[0].path == "/new.iso" && s.games[0].title == "Kites"
+    }
+}
+test "it is written down and read again" {
+    provide { std.sys.MemFs } {
+        let s = Shelf.new()
+        let _ = s.put("/g/a \"b\".iso", "Käfer “2”", About { serial: "SLUS-99901", volume: "" })
+        s.play(1)
+        s.rename(1, "  New\nname ")
+        s.rename(1, "   ")
+        assert s.save("/s")
+        let t = load_shelf("/s")
+        assert t.games.len() == 1 && t.games[0].path == "/g/a \"b\".iso" && t.games[0].title == "New name"
+        assert t.next == 2 && t.turn == 2 && t.games[0].played == 1
+        assert !there("/s/library.json.new")
+    }
+}
+test "a library from another version is read, and a broken one is kept" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.Fs.write("/s/library.json", b"{\"version\":9,\"new\":[1],\"games\":[{\"id\":7,\"path\":\"/a.iso\",\"title\":\"A\",\"color\":3}]}")?
+        let s = load_shelf("/s")
+        assert s.games.len() == 1 && s.next == 8 && s.turn == 1
+        std.sys.Fs.write("/s/library.json", b"{\"games\":[{")?
+        assert load_shelf("/s").games.is_empty()
+        assert !there("/s/library.json") && there("/s/library that can't be read.json")
+        assert load_shelf("/nowhere").games.is_empty()
+    }
+}
+test "pictures: the chosen one before the one beside the disc" {
+    provide { std.sys.MemFs } {
+        for p in ["/g", "/s/covers"] { std.sys.Fs.make_dir_all(p)? }
+        std.sys.Fs.write("/g/Kites.iso", b"x")?
+        let s = Shelf.new()
+        let _ = s.put("/g/Kites.iso", "Kites", About { serial: "SLUS-99901", volume: "" })
+        assert cover_of("/s", s.games[0]) == ""
+        std.sys.Fs.write("/g/Kites.jpg", b"x")?
+        assert cover_of("/s", s.games[0]) == "/g/Kites.jpg"
+        std.sys.Fs.write("/s/covers/SLUS-99901.png", b"x")?
+        assert cover_of("/s", s.games[0]) == "/s/covers/SLUS-99901.png"
+        let row = s.rows("/s").split(PART)
+        assert row.len() == 6 && row[0] == "1" && row[5] == "0"
+        std.sys.Fs.remove("/g/Kites.iso")?
+        assert s.rows("/s").ends_with("1")
+    }
+}
+test "a folder is looked through, and a .cue leads to its file" {
+    provide { std.sys.MemFs } {
+        for p in ["/g/deep/er", "/g/.hidden"] { std.sys.Fs.make_dir_all(p)? }
+        for p in ["/g/b.ISO", "/g/a.txt", "/g/deep/er/c.chd", "/g/.hidden/d.iso", "/g/._b.iso"] { std.sys.Fs.write(p, b"x")? }
+        let seen: u64 = 0
+        let out: Vec<str> = []
+        gather("/g", 0, mut seen, mut out)
+        assert out.len() == 2 && out[0] == "/g/b.ISO" && out[1] == "/g/deep/er/c.chd"
+    }
+    assert cue_file("/g/a.cue", "FILE \"a b.bin\" BINARY\r\n  TRACK 01 MODE2/2352\r\n") == "/g/a b.bin"
+    assert cue_file("/g/a.cue", "file x.bin BINARY") == "/g/x.bin"
+    assert cue_file("/g/a.cue", "FILE \"../../secret\" BINARY") == ""
+    assert cue_file("/g/a.cue", "") == ""
+}
