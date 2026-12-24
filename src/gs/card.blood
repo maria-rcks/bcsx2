@@ -497,7 +497,11 @@ fn card_ended(team: u64, at: u64, pace: Sharing) needs { std.Unsafe } {
     let behind = micros() - peek32(at + ENDED_AT)
     let counted = behind.to_u64()
     poke64(team + CARD_BEHIND, peek64(team + CARD_BEHIND) + behind.to_u64())
-    if peek32(team + CARD_COUNTS) != 0 { poke64(team + CARD_COUNTED, peek64(team + CARD_COUNTED) + time_to_count(mut counted)) }
+    if peek32(team + CARD_COUNTS) != 0 {
+        poke64(team + CARD_COUNTED, peek64(team + CARD_COUNTED) + time_to_count(mut counted))
+        // Without a use for the result, the compiler leaves out the loop.
+        poke64(team + CARD_COUNTED + 8, counted)
+    }
     if behind > pace.late { show(team + CARD_LATE, peek32(team + CARD_LATE) + 1) }
 }
 /// The console's picture is over. One that is shown ends with that, and any other ends here, so that what it brought gets to the card.
