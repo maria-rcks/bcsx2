@@ -52,7 +52,7 @@ typedef void (*IMP)(void); typedef struct objc_method *Method; Method class_getC
 typedef NSString *NSNotificationName;
 @interface NSNotification (More) @property (readonly) id object; @property (readonly) NSDictionary *userInfo; @end
 @interface NSNotificationCenter : NSObject @property (class, readonly) NSNotificationCenter *defaultCenter; - (void)addObserver:(id)o selector:(SEL)s name:(NSNotificationName)n object:(id)x; @end
-@interface NSCache<K, V> : NSObject @property NSUInteger totalCostLimit; - (V)objectForKey:(K)k; - (void)setObject:(V)v forKey:(K)k cost:(NSUInteger)c; - (void)removeObjectForKey:(K)k; @end
+@interface NSCache<K, V> : NSObject @property NSUInteger totalCostLimit; - (V)objectForKey:(K)k; - (void)setObject:(V)v forKey:(K)k cost:(NSUInteger)c; - (void)removeAllObjects; - (void)removeObjectForKey:(K)k; @end
 typedef enum : NSInteger { NSQualityOfServiceUserInitiated = 0x19 } NSQualityOfService;
 @interface NSOperationQueue : NSObject @property NSInteger maxConcurrentOperationCount; @property NSQualityOfService qualityOfService; - (void)addOperationWithBlock:(void (^)(void))b; @end
 typedef enum : NSInteger { NSTaskTerminationReasonExit = 1, NSTaskTerminationReasonUncaughtSignal = 2 } NSTaskTerminationReason;
@@ -74,10 +74,10 @@ REF(CGImage); REF(CGContext); REF(CGColorSpace); REF(CGImageSource); REF(CGImage
 typedef const struct __attribute__((objc_bridge(NSString))) __CFString *CFStringRef; typedef const struct __attribute__((objc_bridge(NSURL))) __CFURL *CFURLRef; typedef const struct __attribute__((objc_bridge(NSDictionary))) __CFDictionary *CFDictionaryRef;
 typedef const struct __attribute__((objc_bridge(NSData))) __CFData *CFDataRef; typedef struct __attribute__((objc_bridge_mutable(NSMutableData))) __CFData *CFMutableDataRef; typedef const void *CFTypeRef;
 void CFRelease(CFTypeRef); static inline id CFBridgingRelease(CFTypeRef __attribute__((cf_consumed)) x) { return (__bridge_transfer id)x; }
-typedef uint32_t CGBitmapInfo; enum { kCGImageAlphaPremultipliedFirst = 2, kCGBitmapByteOrder32Host = 0x2000 }; typedef enum { kCGInterpolationHigh = 3 } CGInterpolationQuality;
+typedef uint32_t CGBitmapInfo; enum { kCGImageAlphaPremultipliedLast = 1, kCGImageAlphaPremultipliedFirst = 2, kCGBitmapByteOrder32Host = 0x2000 }; typedef enum { kCGInterpolationHigh = 3 } CGInterpolationQuality;
 CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef); void CGColorSpaceRelease(CGColorSpaceRef); extern const CFStringRef kCGColorSpaceSRGB;
 CGContextRef CGBitmapContextCreate(void *, size_t, size_t, size_t, size_t, CGColorSpaceRef, uint32_t); CGImageRef CGBitmapContextCreateImage(CGContextRef) CF_RETURNS_RETAINED;
-void CGContextRelease(CGContextRef); void CGImageRelease(CGImageRef); size_t CGImageGetWidth(CGImageRef); size_t CGImageGetHeight(CGImageRef);
+CGImageRef CGImageCreateWithImageInRect(CGImageRef, CGRect) CF_RETURNS_RETAINED; void CGContextRelease(CGContextRef); void CGImageRelease(CGImageRef); size_t CGImageGetWidth(CGImageRef); size_t CGImageGetHeight(CGImageRef);
 void CGContextSetInterpolationQuality(CGContextRef, CGInterpolationQuality); void CGContextDrawImage(CGContextRef, CGRect, CGImageRef); void CGContextSetRGBFillColor(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat); void CGContextFillRect(CGContextRef, CGRect);
 void CGContextSaveGState(CGContextRef); void CGContextRestoreGState(CGContextRef); void CGContextSetAlpha(CGContextRef, CGFloat); void CGContextBeginTransparencyLayer(CGContextRef, CFDictionaryRef); void CGContextEndTransparencyLayer(CGContextRef);
 void CGContextTranslateCTM(CGContextRef, CGFloat, CGFloat); void CGContextScaleCTM(CGContextRef, CGFloat, CGFloat);
@@ -94,7 +94,7 @@ typedef struct { CGFloat m[16]; } CATransform3D; CATransform3D CATransform3DConc
 @interface CAAnimation : NSObject @property CFTimeInterval duration; @property CAMediaTimingFunction *timingFunction; + (instancetype)animation; @end
 @interface CATransition : CAAnimation @end
 @interface CABasicAnimation : CAAnimation + (instancetype)animationWithKeyPath:(NSString *)k; @property id fromValue, toValue; @end
-@interface CALayer (More) @property CATransform3D transform; @property (getter=isGeometryFlipped) BOOL geometryFlipped; - (instancetype)presentationLayer; - (void)addAnimation:(CAAnimation *)a forKey:(NSString *)k; @end
+@interface CALayer (More) @property id contents; @property CATransform3D transform; @property (getter=isGeometryFlipped) BOOL geometryFlipped; - (instancetype)presentationLayer; - (void)addAnimation:(CAAnimation *)a forKey:(NSString *)k; @end
 
 // ---- AppKit: drawing
 typedef enum : NSInteger { NSLineBreakByWordWrapping = 0 } NSLineBreakMode; typedef enum : NSInteger { NSStringDrawingUsesLineFragmentOrigin = 1, NSStringDrawingTruncatesLastVisibleLine = 32 } NSStringDrawingOptions; typedef CGFloat NSFontWeight;
@@ -192,3 +192,8 @@ enum : NSUInteger { NSTerminateNow = 1, NSTerminateLater = 2 };
 // ---- Controllers
 @class GCControllerElement; extern const NSNotificationName GCControllerDidConnectNotification, GCControllerDidDisconnectNotification;
 @interface GCExtendedGamepad (More) @property (copy) void (^valueChangedHandler)(GCExtendedGamepad *, GCControllerElement *); @end
+
+// ---- Run loops and memory
+typedef struct __CFRunLoop *CFRunLoopRef; extern const CFStringRef kCFRunLoopCommonModes; CFRunLoopRef CFRunLoopGetMain(void); void CFRunLoopWakeUp(CFRunLoopRef); void CFRunLoopPerformBlock(CFRunLoopRef, CFTypeRef, void (^)(void));
+typedef struct { uint64_t phys_footprint; } task_vm_info_data_t; typedef int *task_info_t; enum { TASK_VM_INFO = 22, TASK_VM_INFO_COUNT = 93 }; int task_info(unsigned, unsigned, task_info_t, mach_msg_type_number_t *); unsigned mach_task_self(void);
+size_t malloc_zone_pressure_relief(void *, size_t);

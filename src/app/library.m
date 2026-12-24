@@ -9,6 +9,8 @@
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <objc/runtime.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -45,6 +47,12 @@ static void say(NSArray<NSString *> *parts) {
 @end
 
 static void on_window(void (^what)(void)) { dispatch_async(dispatch_get_main_queue(), what); }
+// What macOS counts as this program's own memory, in MB.
+static double memory(void) {
+  task_vm_info_data_t x;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&x, &n) ? 0 : x.phys_footprint / 1048576.0;
+}
 static BOOL calm(void) { return hushed || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 
 // ---- Covers, made off the main thread
@@ -53,7 +61,22 @@ static NSCache<NSString *, id> *covers;
 static NSOperationQueue *makers;
 static int making;   // for the main thread
 
-// A picture of any shape in the shape of a cover. What doesn't fit stands whole in front of its own blurred colors.
+// Fills `where` with the mean color of a part of the picture.
+static void fill_like(CGContextRef to, CGRect where, CGImageRef image, CGRect part, CGColorSpaceRef space) {
+  uint8_t one[4] = { 0 };
+  CGImageRef edge = CGImageCreateWithImageInRect(image, part);
+  CGContextRef dot = CGBitmapContextCreate(one, 1, 1, 8, 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+  if (edge && dot) {
+    CGContextSetInterpolationQuality(dot, kCGInterpolationHigh);
+    CGContextDrawImage(dot, CGRectMake(0, 0, 1, 1), edge);
+  }
+  if (dot) CGContextRelease(dot);
+  if (edge) CGImageRelease(edge);
+  CGContextSetRGBFillColor(to, one[0] / 255.0, one[1] / 255.0, one[2] / 255.0, 1);
+  CGContextFillRect(to, where);
+}
+// A picture of any shape in the shape of a cover. One that doesn't fit stays whole, and the room beside it goes on in the
+// colors of its edges.
 static CGImageRef make_cover(NSString *path) CF_RETURNS_RETAINED;
 static CGImageRef make_cover(NSString *path) {
   CGImageSourceRef from = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
@@ -73,17 +96,16 @@ static CGImageRef make_cover(NSString *path) {
     CGContextSetInterpolationQuality(to, kCGInterpolationHigh);
     if (fill / fit < 1.25) CGContextDrawImage(to, all, image);
     else {
-      // Made tiny and large again, which blurs it.
-      CGContextRef tiny = CGBitmapContextCreate(NULL, 10, 14, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
-      if (tiny) {
-        CGContextDrawImage(tiny, CGRectMake(all.origin.x / 36, all.origin.y / 36, all.size.width / 36, all.size.height / 36), image);
-        CGImageRef soft = CGBitmapContextCreateImage(tiny);
-        CGContextDrawImage(to, CGRectMake(-36, -36, COVER_WIDE + 72, COVER_HIGH + 72), soft);
-        CGImageRelease(soft);
-        CGContextRelease(tiny);
+      // The picture's own rows are counted from its top, the cover's from its bottom.
+      if (w * COVER_HIGH > h * COVER_WIDE) {
+        CGFloat strip = MAX(1, floor(h / 40));
+        fill_like(to, CGRectMake(0, COVER_HIGH / 2, COVER_WIDE, COVER_HIGH / 2), image, CGRectMake(0, 0, w, strip), space);
+        fill_like(to, CGRectMake(0, 0, COVER_WIDE, COVER_HIGH / 2), image, CGRectMake(0, h - strip, w, strip), space);
+      } else {
+        CGFloat strip = MAX(1, floor(w / 40));
+        fill_like(to, CGRectMake(0, 0, COVER_WIDE / 2, COVER_HIGH), image, CGRectMake(0, 0, strip, h), space);
+        fill_like(to, CGRectMake(COVER_WIDE / 2, 0, COVER_WIDE / 2, COVER_HIGH), image, CGRectMake(w - strip, 0, strip, h), space);
       }
-      CGContextSetRGBFillColor(to, 0, 0, 0, 0.3);
-      CGContextFillRect(to, CGRectMake(0, 0, COVER_WIDE, COVER_HIGH));
       CGContextDrawImage(to, CGRectMake((COVER_WIDE - w * fit) / 2, (COVER_HIGH - h * fit) / 2, w * fit, h * fit), image);
     }
     done = CGBitmapContextCreateImage(to);
@@ -173,6 +195,9 @@ static BOOL keep_cover(NSURL *file, NSData *data, NSString *to) {
   self.needsDisplay = YES;
 }
 
+// While a game runs, nobody looks at this.
+- (void)forget { _game = nil; image = nil; self.layer.contents = nil; }
+
 - (void)setChosen:(BOOL)x { if (_chosen != x) { _chosen = x; self.needsDisplay = YES; } }
 - (void)setAimed:(BOOL)x { if (_aimed != x) { _aimed = x; self.needsDisplay = YES; } }
 - (void)setOver:(BOOL)x { if (_over != x) { _over = x; self.needsDisplay = YES; [self settle]; } }
@@ -196,6 +221,7 @@ static BOOL keep_cover(NSURL *file, NSData *data, NSString *to) {
 
 // A calm color of its own for each name, the same every time.
 - (void)drawMadeUpCover:(NSRect)c {
+  // The name stands on the tile here, and not below it as well.
   uint32_t h = 2166136261u;
   for (const char *p = self.game.title.UTF8String; p && *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
   CGFloat hue = (h >> 8) % 360 / 360.0;
@@ -204,10 +230,14 @@ static BOOL keep_cover(NSURL *file, NSData *data, NSString *to) {
   NSMutableParagraphStyle *lines = [NSMutableParagraphStyle new];
   lines.lineBreakMode = NSLineBreakByWordWrapping;
   lines.hyphenationFactor = 0;
+  // Below it is when a picture is on its way, and when the tile is too pale to read it.
+  if (self.game.gone || self.game.cover.length) return;
   NSString *title = self.game.title;
   NSRect room = NSInsetRect(c, 14, 14);
   // The longest word has to fit on a line.
-  CGFloat size = 20;
+  CGFloat size = 20, whole = [title sizeWithAttributes:@{ NSFontAttributeName : [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold] }].width;
+  // Rather a little smaller than a single word on a second line.
+  if (whole > room.size.width && whole * 0.8 <= room.size.width) size = floor(20 * room.size.width / whole);
   NSDictionary *look;
   for (;; size -= 1) {
     look = @{ NSFontAttributeName : [NSFont systemFontOfSize:size weight:NSFontWeightSemibold], NSForegroundColorAttributeName : [NSColor colorWithWhite:1 alpha:0.94], NSParagraphStyleAttributeName : lines };
@@ -232,7 +262,7 @@ static BOOL keep_cover(NSURL *file, NSData *data, NSString *to) {
   NSShadow *shadow = [NSShadow new];
   shadow.shadowColor = [NSColor colorWithWhite:0 alpha:self.over && !self.down ? 0.38 : 0.25];
   shadow.shadowBlurRadius = 5;
-  shadow.shadowOffset = NSMakeSize(0, -1.5);
+  shadow.shadowOffset = NSMakeSize(0, 0);
   [shadow set];
   [NSColor.darkGrayColor setFill];
   [shape fill];
@@ -259,11 +289,12 @@ static BOOL keep_cover(NSURL *file, NSData *data, NSString *to) {
     ring.lineWidth = 3;
     [ring stroke];
   }
+  if (!g.cover.length && !g.gone) return;
   NSMutableParagraphStyle *line = [NSMutableParagraphStyle new];
   line.lineBreakMode = NSLineBreakByWordWrapping;
   [g.title drawWithRect:NSMakeRect(c.origin.x + 1, NSMaxY(c) + 9, c.size.width - 2, NAME - 9)
                 options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
-             attributes:@{ NSFontAttributeName : [NSFont systemFontOfSize:13], NSForegroundColorAttributeName : g.gone ? NSColor.tertiaryLabelColor : NSColor.labelColor, NSParagraphStyleAttributeName : line }
+             attributes:@{ NSFontAttributeName : [NSFont systemFontOfSize:13], NSForegroundColorAttributeName : g.gone ? NSColor.secondaryLabelColor : NSColor.labelColor, NSParagraphStyleAttributeName : line }
                 context:nil];
 }
 - (NSView *)keeperView { NSView *v = self.superview; while (v && ![v isKindOfClass:NSCollectionView.class]) v = v.superview; return v; }
@@ -305,7 +336,7 @@ static BOOL keep_cover(NSURL *file, NSData *data, NSString *to) {
 @implementation LibraryItem
 - (void)loadView { self.view = [[LibraryTile alloc] initWithFrame:NSMakeRect(0, 0, 170, 270)]; }
 - (void)setSelected:(BOOL)x { [super setSelected:x]; ((LibraryTile *)self.view).chosen = x; }
-- (void)prepareForReuse { [super prepareForReuse]; LibraryTile *t = (LibraryTile *)self.view; t.over = t.down = t.aimed = NO; }
+- (void)prepareForReuse { [super prepareForReuse]; LibraryTile *t = (LibraryTile *)self.view; [t forget]; t.over = t.down = t.aimed = NO; }
 @end
 
 // ---- The grid and what lies around it
@@ -538,7 +569,8 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   listed = YES;
 }
 - (void)arrange:(NSArray<NSNumber *> *)changed {
-  if (!source) return;   // the rows were faster than the window, which asks for them once it is built
+  // The rows were faster than the window, or a game runs. Both ask for them later.
+  if (!source || aside) return;
   NSString *want = [find.searchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
   NSMutableArray<NSNumber *> *list = [NSMutableArray array];
   for (LibraryGame *g in games) if (!want.length || [g.title localizedStandardContainsString:want]) [list addObject:@(g.number)];
@@ -614,9 +646,11 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   t.arguments = @[ @"--window", @"--from-library", @"--support", support, @"--title", title, @"--disc", path ];
   t.terminationHandler = ^(NSTask *ended) {
     int how = ended.terminationReason == NSTaskTerminationReasonExit ? ended.terminationStatus : -1;
-    dispatch_async(dispatch_get_main_queue(), ^{ [self ended:how title:title]; });
+    // Not on the main queue: that one stands still when quitting began on it and waits for this.
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ [self ended:how title:title]; });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
   };
-  if (trial) t.arguments = [t.arguments arrayByAddingObjectsFromArray:@[ @"--background", @"--mute", @"--seconds", trial == 2 ? @"60" : @"3" ]];
+  if (trial) t.arguments = [t.arguments arrayByAddingObjectsFromArray:@[ @"--background", @"--mute", @"--seconds", trial == 2 ? @"60" : @"6" ]];
   left = CACurrentMediaTime();
   NSError *why = nil;
   playing = number;
@@ -639,6 +673,17 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   // One icon in the Dock is enough, and that is the game's.
   if (!hushed) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
   [self.window makeFirstResponder:grid];
+  // The covers are made again afterwards. The memory is better used by the game.
+  double before = memory();
+  for (NSCollectionViewItem *i in grid.visibleItems) [(LibraryTile *)i.view forget];
+  NSDiffableDataSourceSnapshot<NSNumber *, NSNumber *> *empty = [NSDiffableDataSourceSnapshot new];
+  [source applySnapshot:empty animatingDifferences:NO];
+  shown = @[];
+  [covers removeAllObjects];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    malloc_zone_pressure_relief(NULL, 0);
+    if (trial) { printf("the library takes %.0f MB beside the game, %.0f before\n", memory(), before); fflush(stdout); }
+  });
 }
 - (void)ended:(int)how title:(NSString *)title {
   game = nil;
@@ -648,6 +693,7 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   if (how == QUIT) { [NSApp terminate:nil]; return; }
   if (aside) {
     aside = NO;
+    [self arrange:@[]];
     if (hushed) [self.window orderBack:nil];
     else {
       [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -890,7 +936,7 @@ static BOOL is_picture(id<NSDraggingInfo> what) {
   // Covers come one after the other. When none is on its way for a while, all are there.
   if (making > 0) turns = 0;
   if (turns < 10) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self takePictureAfter:turns + 1]; }); return; }
-  double took = CACurrentMediaTime() - began - 0.2;
+  double took = CACurrentMediaTime() - began - 0.2, own = memory();
   NSView *all = root.superview;
   [all layoutSubtreeIfNeeded];
   NSBitmapImageRep *to = [all bitmapImageRepForCachingDisplayInRect:all.bounds];
@@ -909,7 +955,7 @@ static BOOL is_picture(id<NSDraggingInfo> what) {
     struct rusage b;
     getrusage(RUSAGE_SELF, &b);
     double busy = (b.ru_utime.tv_sec - a.ru_utime.tv_sec + b.ru_stime.tv_sec - a.ru_stime.tv_sec) * 1e3 + (b.ru_utime.tv_usec - a.ru_utime.tv_usec + b.ru_stime.tv_usec - a.ru_stime.tv_usec) / 1e3;
-    printf("%s: %lu games, %lu tiles in sight, %s, all there after %.0f ms, %.1f ms of work in 2 s of rest, %ld MB at most%s\n", picture.lastPathComponent.UTF8String, (unsigned long)self->games.count, (unsigned long)self->grid.visibleItems.count, self->nothing.hidden ? "not called empty" : "called empty", took * 1e3, busy, b.ru_maxrss >> 20, good ? "" : ", NOT WRITTEN");
+    printf("%s: %lu games, %lu tiles in sight, %s, all there after %.0f ms, %.1f ms of work in 2 s of rest, %.0f MB of its own, %ld MB at most with what is shared%s\n", picture.lastPathComponent.UTF8String, (unsigned long)self->games.count, (unsigned long)self->grid.visibleItems.count, self->nothing.hidden ? "not called empty" : "called empty", took * 1e3, busy, own, b.ru_maxrss >> 20, good ? "" : ", NOT WRITTEN");
     fflush(stdout);
     [NSApp terminate:nil];
   });
@@ -986,7 +1032,7 @@ void bcsx2_library_run(const char *folder, const char *png, int32_t look, int32_
     hushed = picture || trial;
     if (hushed) name_exceptions();
     covers = [NSCache new];
-    covers.totalCostLimit = 64 << 20;
+    covers.totalCostLimit = 32 << 20;
     makers = [NSOperationQueue new];
     makers.maxConcurrentOperationCount = 3;
     makers.qualityOfService = NSQualityOfServiceUserInitiated;
