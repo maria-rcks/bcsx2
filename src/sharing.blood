@@ -30,8 +30,9 @@ pub shareable extern service CoresMac {
     /// The quality of service of the drawing thread, the card's worker and the builder of pipelines, or 0 for what they have.
     pub drawing: u32 = 0x21
     pub card: u32 = 0x09
-    /// A picture that is through so many microseconds after the console was makes the card's worker late. See `GsPort.look_after`.
-    pub late: u32 = 4000
+    /// A picture that is through so many microseconds after the console was makes the card's worker late. See `GsPort.look_after`. With
+    /// 4000 the worker was lifted four times in 14 s of a game that didn't need it, and with 8000 never.
+    pub late: u32 = 8000
     pub builder: u32 = 0
     /// In a window: 1, the drawing thread promises macOS its share of a picture's time as the console's does. 2, both also join a
     /// workgroup with a deadline for each picture.
