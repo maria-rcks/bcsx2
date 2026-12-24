@@ -32,9 +32,10 @@ pub shareable extern service CoresMac {
     pub vu1: u32 = 0
     /// How often VU1's thread looks for the next program before it sleeps. It has hundreds in a picture, so it would wake as often.
     pub vu1_spin: u32 = 20000
-    /// VU1 has no thread of its own.
-    pub vu1_stays: bool = false
-    pub drawing: u32 = 0
+    /// VU1 has no thread of its own. In a fight of a game on an M2 it hardly gained anything: most of its programs run while the main
+    /// thread has nothing else to do but wait for them.
+    pub vu1_stays: bool = true
+    pub drawing: u32 = 0x21
     pub card: u32 = 0x09
     /// A picture that is through so many microseconds after the console was makes the card's worker late. See `GsPort.look_after`.
     pub late: u32 = 4000
@@ -42,9 +43,10 @@ pub shareable extern service CoresMac {
     /// In a window: 1, the drawing thread and VU1's promise macOS their share of a picture's time as the console's does. 2, all also join a
     /// workgroup with a deadline for each picture.
     pub group: u32 = 0
-    /// What the console's thread asks macOS for in a window: 0, 8 ms of work in every 14. 1, 14 in every 16. 2, no such promise but the
-    /// class for what somebody waits for. 3, a fixed high priority.
-    pub main: u32 = 0
+    /// What the console's thread asks macOS for in a window. 0: 8 ms of work in every 14. 1: 14 in every 16. 2: no such promise, but
+    /// the class for what somebody waits for. 3: a fixed high priority. A promise that is broken costs all: a fight of a game needs
+    /// 14 ms and more, and with 8 promised macOS put the thread at priority 0 and on slow cores.
+    pub main: u32 = 2
     /// The drawing thread counts on which cores it was.
     pub log: bool = false
 }
@@ -90,7 +92,7 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
             "vu1" => {
                 p.vu1 = class
                 p.vu1_stays = value == "off"
-                class != 0 || p.vu1_stays
+                class != 0 || value == "on" || p.vu1_stays
             }
             "drawing" => {
                 p.drawing = class

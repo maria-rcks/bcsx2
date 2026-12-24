@@ -444,7 +444,8 @@ void bcsx2_app_rest(void) {
   bcsx2_app_interval(0);
   leave_group();
   thread_standard_policy_data_t p = { 0 };
-  thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_STANDARD_POLICY, (thread_policy_t)&p, THREAD_STANDARD_POLICY_COUNT);
+  // A thread with a class keeps it: after this call macOS would refuse to give it one again.
+  if (asked != 2) thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_STANDARD_POLICY, (thread_policy_t)&p, THREAD_STANDARD_POLICY_COUNT);
   @autoreleasepool {
     if (activity) [NSProcessInfo.processInfo endActivity:activity];
     activity = nil;

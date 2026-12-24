@@ -34,7 +34,7 @@ const HELP: str = """
       --rest-at N  after N pictures in the window, wait for a second as if it were minimised
       --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac. In a window it does anyway, and the menu changes it
-      --pace LIST  for measuring: spin=N,batch=BYTES,orders=N,commits=few|many,late=US,group=none|time|work,main=time|long|interactive|fixed,vu1spin=N,vu1=CLASS|off,drawing=CLASS,card=CLASS,builder=CLASS
+      --pace LIST  for measuring: spin=N,batch=BYTES,orders=N,commits=few|many,late=US,group=none|time|work,main=time|long|interactive|fixed,vu1spin=N,vu1=on|off|CLASS,drawing=CLASS,card=CLASS,builder=CLASS
       --one-thread keep all of the graphics' preparation on the main thread
       --hands N    let the processor draw, with N more cores. 3 without it
       --scale N    with the graphics card: draw 2 or 3 times as fine
