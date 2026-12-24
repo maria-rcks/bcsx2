@@ -7,8 +7,9 @@ namespace bcsx2
 /// instruction is written yet, and calls of shared routines.
 /// `calls` go to the routine for lost carries, `divides` to the one for quotients.
 /// With `slots`, a result can stand for an underflow, and `unders` are the jumps for that: the fields
-/// are all ones in register 3 then. Without, an underflow is a way out.
-pub struct VuMade { pub outs: Vec<u32>, pub calls: Vec<u32>, pub divides: Vec<u32>, pub unders: Vec<u32> = [], pub slots: bool = false }
+/// are all ones in register 3 then. Without, an underflow is a way out. On arm64, with `slots` too, `carries` are products that may
+/// have lost a carry: the jump, where it comes back, and which fields count. `vu_carry_far` has to be written for each.
+pub struct VuMade { pub outs: Vec<u32>, pub calls: Vec<u32>, pub divides: Vec<u32>, pub unders: Vec<u32> = [], pub slots: bool = false, pub carries: Vec<(u32, u32, u32)> = [] }
 
 /// The order in which machine code sees the fields: x is bit 0, not bit 3.
 @inline fn lanes(dest: u32) -> u32 { ((dest >> 3) & 1) | ((dest >> 1) & 2) | ((dest << 1) & 4) | ((dest << 3) & 8) }
@@ -40,6 +41,8 @@ const KEPT_DOWN: u32 = 13
 /// at most as large as the second one.
 const KEPT_MOVE: u32 = 14
 const KEPT_USUAL: u32 = 15
+/// Free on arm64 beside 0 to 5, within one instruction of a unit's own programs.
+const VW_NOT_ZERO: u32 = 7
 /// Register d = `x` in all four fields, through whole-number register `t`. Only for arm64.
 fn Asm.vu_keep(mut a: Asm, d: u32, t: u32, x: u32) {
     a.imm(t, x.to_u64())
@@ -69,7 +72,10 @@ fn Asm.vu_with(mut a: Asm, op: Vop, d: u32, n: u32, state: u32, off: u32) {
 /// Jumps when no field in `mask` (x lowest) of `n` is set, or with `any` when one is. Each field is
 /// all ones or all zeros. Uses register 4 and t0.
 @overflow(wrap)
-fn Asm.vu_test(mut a: Asm, any: bool, n: u32, mask: u32) -> u32 {
+fn Asm.vu_test(mut a: Asm, any: bool, n: u32, mask: u32) -> u32 { a.vu_test_half(false, any, n, mask) }
+/// The same, but on arm64 a field also counts as set when only its upper half has bits, with `high`, or only its lower.
+@overflow(wrap)
+fn Asm.vu_test_half(mut a: Asm, high: bool, any: bool, n: u32, mask: u32) -> u32 {
     let t0 = a.plan.t0
     if !a.arm {
         // movmskps, then test al
@@ -81,7 +87,8 @@ fn Asm.vu_test(mut a: Asm, any: bool, n: u32, mask: u32) -> u32 {
         return a.jump_if(if any { .Ne } else { .Eq })
     }
     // Four halves in one register: xtn v4.4h, n.4s; fmov x16, d4
-    a.i(0x0e612800 | (n << 5) | 4)
+    // Or the upper ones: shrn v4.4h, n.4s, #16
+    a.i((if high { 0x0f108400u32 } else { 0x0e612800 }) | (n << 5) | 4)
     a.i(0x9e660000 | (4u32 << 5) | t0)
     if mask == 15 {
         // cbnz x16 or cbz x16
@@ -123,23 +130,22 @@ fn Asm.vu_product(mut a: Asm, state: u32, mask: u32, round: bool, mut made: VuMa
     a.q(.FMul, 2, 2, 0, 1)
     if round { return }
     a.q_multiply_words(3, 0, 1)
+    if a.arm && made.slots {
+        // cmtst: v3 = where one of the bits 16 to 22 is set, v5 = where the first factor isn't zero. The low halves of v4 are
+        // those of the second factor where a carry may be lost. All others are done here.
+        a.rrr(0x4ea08c00, 3, 3, KEPT_CARRY)
+        a.rrr(0x4ea08c00, 5, 0, 0)
+        a.q(.AndNot, 2, 4, 1, 3)
+        a.q(.And, 2, 4, 4, 5)
+        let from = a.vu_test(true, 4, mask)
+        made.carries.push((from, a.here(), mask))
+        return
+    }
     if a.arm {
         // cmtst: v3 = where one of the bits 16 to 22 is set. shl, cmeq: v5 = where the first factor has no digits
         // besides its hidden one.
         a.rrr(0x4ea08c00, 3, 3, KEPT_CARRY)
-        a.q_shift(.Left, 2, 5, 0, 9)
-        a.i(0x4ea09800 | (5u32 << 5) | 5)
-        // The low halves of v3 are those of the second factor for which the routine is needed.
-        a.q(.AndNot, 2, 3, 1, 3)
-        a.q(.AndNot, 2, 3, 3, 5)
-        // v5 = where it is a power of two and the second factor has a bit at an odd place: cmtst with the exponent,
-        // movi v4.16b, #0xaa, ushr and cmtst.
-        a.q(.And, 2, 5, 5, 0)
-        a.rrr(0x4ea08c00, 5, 5, KEPT_EXPONENT)
-        a.i(0x4f05e544)
-        a.q_shift(.Right, 2, 4, 4, 16)
-        a.rrr(0x4ea08c00, 4, 1, 4)
-        a.q(.And, 2, 5, 5, 4)
+        a.vu_carry_apart()
     } else {
         a.vu_with(.And, 3, 3, state, VU_CARRY)
         a.vu_with(.And, 4, 1, state, VU_LOW)
@@ -155,6 +161,28 @@ fn Asm.vu_product(mut a: Asm, state: u32, mask: u32, round: bool, mut made: VuMa
         a.q_zero(4)
         a.q(.Greater, 2, 5, 5, 4)
     }
+    a.vu_carry_ends(state, mask, mut made)
+}
+
+/// Only for arm64. v3 says where one of the bits 16 to 22 of the exact product is set. Then its low halves are those of the second
+/// factor for which the routine is needed, and v5 is all ones where the product is one less without it.
+fn Asm.vu_carry_apart(mut a: Asm) {
+    a.q_shift(.Left, 2, 5, 0, 9)
+    a.i(0x4ea09800 | (5u32 << 5) | 5)
+    // The low halves of v3 are those of the second factor for which the routine is needed.
+    a.q(.AndNot, 2, 3, 1, 3)
+    a.q(.AndNot, 2, 3, 3, 5)
+    // v5 = where it is a power of two and the second factor has a bit at an odd place: cmtst with the exponent,
+    // movi v4.16b, #0xaa, ushr and cmtst.
+    a.q(.And, 2, 5, 5, 0)
+    a.rrr(0x4ea08c00, 5, 5, KEPT_EXPONENT)
+    a.i(0x4f05e544)
+    a.q_shift(.Right, 2, 4, 4, 16)
+    a.rrr(0x4ea08c00, 4, 1, 4)
+    a.q(.And, 2, 5, 5, 4)
+}
+/// Takes one off where a carry is lost, by the routine if v3 asks for it.
+fn Asm.vu_carry_ends(mut a: Asm, state: u32, mask: u32, mut made: VuMade) {
     // The test uses register 4.
     let on = a.vu_test(false, 3, mask)
     a.mov(a.plan.t1, state)
@@ -166,14 +194,25 @@ fn Asm.vu_product(mut a: Asm, state: u32, mask: u32, round: bool, mut made: VuMa
     a.aim(on, there)
     a.q(.Add, 2, 2, 2, 5)
 }
+/// The long way for a product of `carries`, apart from the code that everybody runs. Goes on at `back`.
+fn Asm.vu_carry_far(mut a: Asm, state: u32, mask: u32, back: u32, mut made: VuMade) {
+    a.vu_carry_apart()
+    a.vu_carry_ends(state, mask, mut made)
+    // As in the short way.
+    a.rrr(0x4ea08c00, 5, 0, 0)
+    let to = a.jump()
+    a.aim(to, back)
+}
 
 /// v2 = v0 + v1. First each loses the bits that the console's adder doesn't see: those more than one
 /// place below the last one of the other, if that is larger. x86-64 does it with a mask.
 ///
 /// arm64 moves both by the same power of two, so that the larger one's last bit is worth 2. Then what
 /// has to go is what stands behind the point, `frintz` drops it, and the sum is moved back. Only for
-/// exponents from 25 on: below, the powers don't exist. `vu_check` sends such results out.
-fn Asm.vu_sum(mut a: Asm, state: u32) {
+/// exponents from 25 on: below, the powers don't exist. `vu_check` sends such results out. Register `huge`, if it isn't 0, is all ones
+/// then where one of the numbers is so large that it may have been cut to the host's largest. With `exact`, `VW_NOT_ZERO` is all zeros
+/// where both are zero, and then so is the sum.
+fn Asm.vu_sum(mut a: Asm, state: u32, huge: u32, exact: bool) {
     if !a.arm {
         a.vu_with(.And, 2, 0, state, VU_EXPONENT)
         a.vu_with(.And, 3, 1, state, VU_EXPONENT)
@@ -190,9 +229,12 @@ fn Asm.vu_sum(mut a: Asm, state: u32) {
     a.q(.And, 2, 3, 0, KEPT_EXPONENT)
     a.q(.And, 2, 4, 1, KEPT_EXPONENT)
     a.q(.Max, 2, 3, 3, 4)
+    if exact { a.rrr(0x4ea08c00, VW_NOT_ZERO, 3, 3) }
     a.q(.Max, 2, 3, 3, KEPT_LEAST)
     a.q(.Sub, 2, 4, KEPT_UP, 3)
     a.q(.Add, 2, 5, 3, KEPT_DOWN)
+    // cmge: the larger exponent is 254 or more.
+    if huge != 0 { a.rrr(0x4ea03c00, huge, 5, KEPT_MOVE) }
     a.q(.FMul, 2, 2, 0, 4)
     a.q(.FMul, 2, 4, 1, 4)
     a.q_cut(2, 2)
@@ -225,10 +267,12 @@ fn Asm.vu_large(mut a: Asm, state: u32) {
 }
 
 /// Register 3 = where v2 is above the largest usual number or too small: zero, and on arm64 all that
-/// `vu_sum` can't be trusted with.
-fn Asm.vu_unusual(mut a: Asm, state: u32) {
+/// `vu_sum` can't be trusted with. Register `factor`, if it isn't 0, gets the result's size as well.
+fn Asm.vu_unusual(mut a: Asm, state: u32, factor: u32) {
     a.vu_size(3, 2, state)
     if a.arm {
+        // Zero times one of the console's largest numbers isn't zero here.
+        if factor != 0 { a.q(.Or, 2, factor, factor, 3) }
         a.q(.Add, 2, 3, 3, KEPT_MOVE)
         return a.q(.Greater, 2, 3, 3, KEPT_USUAL)
     }
@@ -239,12 +283,15 @@ fn Asm.vu_unusual(mut a: Asm, state: u32) {
 /// Leaves when a field of v2 is at the limit of the host's numbers, because the console's go further,
 /// or when it is an underflow. A lost carry may have taken one off the largest. `sum` says that v2 is
 /// the sum of v0 and v1, and else it is their product. `also` is a register with fields that have to
-/// leave too, or 0 for none.
-fn Asm.vu_check(mut a: Asm, state: u32, mask: u32, sum: bool, also: u32, mut made: VuMade) {
+/// leave too, or 0 for none. `exact` is one with zeros for fields that are surely right, or 0.
+fn Asm.vu_check(mut a: Asm, state: u32, mask: u32, sum: bool, also: u32, exact: u32, mut made: VuMade) {
     // One comparison finds both: less the smallest normal number, what is below it wraps round.
-    a.vu_unusual(state)
+    let product = !sum && exact != 0
+    a.vu_unusual(state, if product { exact } else { 0 })
+    // Matrices are full of zeros. What comes from those is exact.
+    if exact != 0 { a.q(.And, 2, 3, 3, exact) }
     if also != 0 { a.q(.Or, 2, 3, 3, also) }
-    let fine = a.vu_test(false, 3, mask)
+    let fine = a.vu_test_half(product, false, 3, mask)
     a.vu_large(state)
     if also != 0 { a.q(.Or, 2, 3, 3, also) }
     made.outs.push(a.vu_test(true, 3, mask))
@@ -261,7 +308,7 @@ fn Asm.vu_check(mut a: Asm, state: u32, mask: u32, sum: bool, also: u32, mut mad
         a.q(.Or, 2, 4, 4, 5)
     }
     // Those with an exponent aren't zeros. For a sum on arm64 they have to leave too.
-    if sum && a.arm { a.vu_unusual(state) } else {
+    if sum && a.arm { a.vu_unusual(state, 0) } else {
         a.vu_with(.And, 3, 2, state, VU_EXPONENT)
         a.q_zero(5)
         a.q(.Equal, 2, 3, 3, 5)
@@ -408,25 +455,31 @@ fn Asm.vu_flags_later(mut a: Asm, state: u32, dest: u32, first: bool) {
 /// `acc` in the state, or in register `held` if that isn't 0. Leaves for whatever the host can't do
 /// like the console. `spare` is a vector register to use, or 0 for none.
 fn Asm.vu_math(mut a: Asm, math: Math, state: u32, mask: u32, round: bool, held: u32, spare: u32, mut made: VuMade) {
+    let exact = a.arm && made.slots
+    let zeros = if exact { VW_NOT_ZERO } else { 0 }
     match math {
-        .Add => a.vu_sum(state)
+        .Add => a.vu_sum(state, 0, exact)
         .Sub => {
             a.vu_negate(1, state)
-            a.vu_sum(state)
+            a.vu_sum(state, 0, exact)
         }
         .Mul => a.vu_product(state, mask, round, mut made)
         _ => {
             a.vu_product(state, mask, round, mut made)
-            a.vu_large(state)
-            if spare != 0 { a.q_mov(spare, 3) } else { made.outs.push(a.vu_test(true, 3, mask)) }
+            // On arm64 the sum finds a product that is too large by itself.
+            let later = a.arm && spare != 0
+            if !later { a.vu_large(state) }
+            if later {} else if spare != 0 { a.q_mov(spare, 3) } else { made.outs.push(a.vu_test(true, 3, mask)) }
             a.q_mov(1, 2)
             if math == .Msub { a.vu_negate(1, state) }
             if held != 0 { a.q_mov(0, held) } else { a.q_get_at(0, state, VU_ACC) }
-            a.vu_sum(state)
-            return a.vu_check(state, mask, true, spare, mut made)
+            a.vu_sum(state, if later { spare } else { 0 }, exact)
+            return a.vu_check(state, mask, true, spare, zeros, mut made)
         }
     }
-    a.vu_check(state, mask, math != .Mul, 0, mut made)
+    // v5 says where the first factor isn't zero.
+    if exact && math == .Mul && round { a.rrr(0x4ea08c00, 5, 0, 0) }
+    a.vu_check(state, mask, math != .Mul, 0, if !exact { 0 } else if math == .Mul { 5 } else { VW_NOT_ZERO }, mut made)
 }
 
 /// Writes the fields `dest` of v2 at `off` in the state. Uses register 3.
