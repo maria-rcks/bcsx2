@@ -33,6 +33,11 @@ pub shareable extern service CoresMac {
     /// A picture that is through so many microseconds after the console was makes the card's worker late. See `GsPort.look_after`.
     pub late: u32 = 4000
     pub builder: u32 = 0
+    /// In a window: 1, the drawing thread promises macOS its share of a picture's time as the console's does. 2, both also join a
+    /// workgroup with a deadline for each picture.
+    pub group: u32 = 0
+    /// The drawing thread counts on which cores it was.
+    pub log: bool = false
 }
 
 /// When the processor's cores draw, all of them are busy anyway, and what counts is that they begin soon.
@@ -76,6 +81,10 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
             "card" => {
                 p.card = class
                 class != 0
+            }
+            "group" => {
+                p.group = if value == "time" { 1 } else if value == "work" { 2 } else { 0 }
+                value == "none" || p.group != 0
             }
             "builder" => {
                 p.builder = class

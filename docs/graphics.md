@@ -115,6 +115,8 @@ On an Apple M2 each busy fast core lowers the clock of the others, and a thread 
 - At the end of a picture nothing is held back: the console's VBlank sends all that was written to the drawing thread, that sends all its orders to the worker, and the worker gives them to the card.
 - macOS holds `background` back on a low battery, or when others fill the slow cores. When two pictures within a second reach the card more than 4 ms after the console was done with them, the drawing thread lifts the worker for 5 seconds. `--log` says how often.
 
+In a window, `--log` prints a line for each second: how many pictures were late and which thread was the reason, how long each of them worked, and how much of that on slow cores. `--pace group=time` lets the drawing thread promise macOS its share of each picture's time, as the console's thread always does, and `group=work` puts both into a workgroup with a deadline for each picture.
+
 ## On the graphics card
 
 `src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a Mac's window the card draws unless `--hands` asks for the cores, and the menu's "Draw with the Graphics Card" changes between both while a game runs. The card is opened while the window comes up, and a game begins when both are ready. After a second without it, or when no card can, the cores draw.

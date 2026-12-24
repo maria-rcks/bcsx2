@@ -38,6 +38,7 @@ const F_HIRE: u32 = 8
 const F_HIRE_CARD: u32 = 9
 const F_DISMISS: u32 = 10
 const F_RESCALE: u32 = 11
+const F_JOIN: u32 = 12
 
 /// Shared memory for the stream, or 0. With `count`, the other chip counts what it does.
 pub fn front_open(count: bool) -> u64 needs { std.Unsafe, Host } {
@@ -150,6 +151,7 @@ fn GsPort.look_front(mut g: GsPort) needs { std.Unsafe } {
     g.count.waits = peek64(at + 32)
     g.count.pixels = peek64(at + 40)
     g.lifts = peek32(at + 64)
+    g.did = Did { waited: g.did.waited, drawing: peek64(at + 72), worker: peek64(at + 80), card: peek64(at + 88), drawing_cores: [peek64(at + 96), peek64(at + 104)] }
 }
 /// A field ended. The one before has to be through.
 @overflow(wrap)
@@ -157,8 +159,9 @@ fn GsPort.stream_field(mut g: GsPort, n: u64) needs { std.Unsafe, Host } {
     g.stream(F_FIELD, micros(), n)
     g.stream_on()
     g.pipe_fields += 1
-    let begun = g.tally.clock()
+    let begun = std.perf.now_ns()
     while (g.pipe_fields - seen(g.pipe + P_FIELDS)).to_i32() > 1 {}
+    g.did.waited += std.perf.now_ns() - begun
     g.tally.since(T_WAIT_FRONT, begun)
     g.look_front()
 }
@@ -312,6 +315,11 @@ fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { std.Unsafe } {
     poke64(at + 40, g.pixels())
     poke32(at + 64, g.lifts)
     if g.card {
+        g.did.worker = peek64(g.team + CARD_DID + 16)
+        g.did.card = peek64(g.team + CARD_NS)
+    }
+    for (i, x) in [(72u64, g.did.drawing), (80u64, g.did.worker), (88u64, g.did.card), (96u64, g.did.drawing_cores[0]), (104u64, g.did.drawing_cores[1])] { poke64(at + i, x) }
+    if g.card {
         let ns = g.card_time()
         if ns != 0 {
             poke64(at + 56, ns)
@@ -336,7 +344,7 @@ fn front_next(pipe: u64, old: u64, spin: u32) -> u64 needs { std.Unsafe, Host } 
 }
 /// Draws what comes through the stream, until it is closed.
 @overflow(wrap)
-pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host, CoresMac } {
+pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host, CoresMac, Window } {
     if pipe == 0 { return }
     take_quality(pace.drawing)
     let g = GsPort.new(vram)
@@ -346,7 +354,8 @@ pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host,
     while true {
         let ready = front_next(pipe, done, g.now_shared().spin)
         if ready == done { return }
-        let begun = g.tally.clock()
+        let begun = std.perf.now_ns()
+        let counted = begun
         while done != ready {
             let at = pipe + P_DATA + (done & (P_SIZE - 1))
             let kind = peek32(at)
@@ -373,9 +382,21 @@ pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host,
                     g.field(x)
                     g.field_at = a
                     g.end_picture()
+                    // Up to here, so that each picture has its own.
+                    let now = std.perf.now_ns()
+                    g.did.drawing += now - counted
+                    counted = now
+                    if pace.log {
+                        let c = Window.cores()
+                        g.did.drawing_cores = [g.did.drawing_cores[0] + (c >> 32), g.did.drawing_cores[1] + (c & 0xffffffff)]
+                    }
                     g.hand_out()
                     g.tell_lead(pipe)
                     show(pipe + P_FIELDS, peek32(pipe + P_FIELDS) + 1)
+                    done += 16
+                }
+                F_JOIN => {
+                    let _ = Window.join(x, a.to_i32())
                     done += 16
                 }
                 F_SHOW => {
@@ -402,6 +423,7 @@ pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host,
             }
             show_far(pipe + P_TAIL, done)
         }
+        g.did.drawing += std.perf.now_ns() - counted
         g.tally.since(T_FRONT, begun)
     }
 }

@@ -1,6 +1,10 @@
 /// The graphics chip and its interface, as the rest of the console sees them. See docs/parts.md.
 namespace bcsx2
 
+/// What the threads behind the console's did so far, in nanoseconds: how long that one waited for the drawing thread, how long this,
+/// the card's worker and the card worked, and of the drawing thread the microseconds on slow cores and on all.
+@derive(Copy) pub struct Did { pub waited: u64 = 0, pub drawing: u64 = 0, pub worker: u64 = 0, pub card: u64 = 0, pub drawing_cores: [u64; 2] = [0; 2] }
+
 /// What the chip holds. Everything here works without the rest of the console, so that recorded
 /// commands can be drawn again: `Machine` only passes on interrupts and DMA.
 pub struct GsPort {
@@ -135,6 +139,8 @@ pub struct GsPort {
     counted: u64 = 1
     /// The order that ended the last picture, whether it was shown since, and when the console was there, in microseconds.
     pub ended: u32 = 0
+    /// What the threads did so far.
+    pub did: Did = Did {}
     pub showing: bool = false
     pub field_at: u32 = 0
     /// How often the card's worker was late, when it was last, and since when it is lifted, for how long, and how often it was.
