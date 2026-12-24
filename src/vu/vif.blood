@@ -168,7 +168,7 @@ fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
 
 /// The same for data that lies in memory in one piece: `have` bytes from `from` on, with a border
 /// between two quadwords after `border` bytes and every 16 from there. Says how many bytes it used.
-/// Only for vectors that are all read from the stream, without an addition.
+/// Only for vectors that are all read from the stream.
 @overflow(wrap)
 fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quads: u32) -> u32 needs { std.Unsafe } {
     let cl = f.cycle & 0xff
@@ -179,7 +179,7 @@ fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quad
     let n = have / size
     if n > f.num { n = f.num }
     if n == 0 { return 0 }
-    if (f.code & 0x10000000) != 0 { return f.unpack_masked(from, n, border, data, quads) }
+    if (f.code & 0x10000000) != 0 || (f.mode != 0 && kind != 15) { return f.unpack_masked(from, n, border, data, quads) }
     let to = f.to
     let step = f.step
     let at = from
@@ -235,7 +235,8 @@ fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quad
 }
 
 /// `n` vectors of that kind of which not every field is written: for each of the first four lines of a cycle, the mask says
-/// whether a field takes the data, the row, the column's value for that line, or stays. Later lines go by the fourth.
+/// whether a field takes the data, the row, the column's value for that line, or stays. Later lines go by the fourth. Or of which
+/// the row is added to the data, or keeps it.
 @overflow(wrap)
 fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quads: u32) -> u32 needs { std.Unsafe } {
     let cl = f.cycle & 0xff
@@ -249,6 +250,8 @@ fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quad
     let step = f.step
     let at = from
     let x: [u32; 4] = f.last
+    let mask = if (f.code & 0x10000000) != 0 { f.mask } else { 0 }
+    let mode = if kind == 15 { 0 } else { f.mode }
     for i in 0u32..n {
         let there = data + (to & quads).to_u64() * 16
         let cut = fields == 3 && (((i + 1) * size - border) & 15) == 0
@@ -272,10 +275,17 @@ fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quad
             }
         }
         let line = if step < 3 { step } else { 3 }
-        let how = (f.mask >> (line * 8)) & 0xff
+        let how = (mask >> (line * 8)) & 0xff
         for k in 0u64..4u64 {
             match (how >> (k.to_u32() * 2)) & 3 {
-                0 => poke32(there + k * 4, x[k])
+                0 => {
+                    let y = x[k]
+                    if mode != 0 {
+                        if mode != 3 { y += f.row[k] }
+                        if mode != 1 { f.row[k] = y }
+                    }
+                    poke32(there + k * 4, y)
+                }
                 1 => poke32(there + k * 4, f.row[k])
                 2 => poke32(there + k * 4, f.col[line.to_u64()])
                 _ => {}
@@ -300,7 +310,7 @@ fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quad
 fn Vif.is_plain(f: Vif) -> bool {
     let wl = (f.cycle >> 8) & 0xff
     let kind = (f.code >> 24) & 15
-    f.busy && ((f.code >> 24) & 0x60) == 0x60 && wl != 0 && (f.cycle & 0xff) >= wl && (f.mode == 0 || kind == 15) && kind != 3 && kind != 7 && kind != 11
+    f.busy && ((f.code >> 24) & 0x60) == 0x60 && wl != 0 && (f.cycle & 0xff) >= wl && kind != 3 && kind != 7 && kind != 11
 }
 
 /// Words that the interface keeps for itself: 8 quadwords, or 16 on VIF1.
