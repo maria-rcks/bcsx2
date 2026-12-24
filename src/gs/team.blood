@@ -370,8 +370,7 @@ fn GsPort.send_upload(mut g: GsPort, from: u64, size: u64) -> bool needs { std.U
     // Rows have to begin at whole bytes.
     if t.l.bits == 24 || (t.l.bits == 4 && ((t.w | t.at_x) & 1) != 0) || size > SPOOL_MOST { return false }
     // And no place may be written twice, since the rows aren't written in order.
-    let wide = if t.l.wide == 7 { t.bw & ~1 } else { t.bw } * 64
-    if t.x + t.w > wide || t.y + t.h > 2048 || t.pages().1 > 512 { return false }
+    if !t.once() || t.pages().1 > 512 { return false }
     let n = size * 8 / t.l.bits.to_u64()
     let first = t.at_y.to_u64() * t.w.to_u64() + t.at_x.to_u64()
     let left = t.w.to_u64() * t.h.to_u64() - first

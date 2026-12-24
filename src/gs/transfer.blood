@@ -58,6 +58,14 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
     if t.x + t.w > 2048 || t.y + t.h > 2048 { return (0, 512) }
     t.l.pages_of(t.base, t.bw, t.x + t.w, t.y + t.h - 1)
 }
+/// Whether every pixel has a place of its own. Not when a row goes on into the row of pages below its own. Buffers with 8 or 4 bits
+/// count in pages of 128 pixels, so one that is 64 wide has no width at all, and all its rows of pages are the same. Small textures
+/// are often written like that, and lie in a single one.
+@overflow(wrap) fn Transfer.once(t: Transfer) -> bool {
+    if t.x + t.w > 2048 || t.y + t.h > 2048 || t.w == 0 || t.h == 0 { return false }
+    let across = (if t.l.wide == 7 { t.bw >> 1 } else { t.bw }) << t.l.wide
+    t.x + t.w <= across || (t.y >> t.l.high) == ((t.y + t.h - 1) >> t.l.high)
+}
 /// Goes one pixel on. The transfer ends after the last.
 @inline @overflow(wrap) fn Transfer.step(mut t: Transfer) {
     t.at_x += 1

@@ -117,12 +117,15 @@ def many_uses():
         for _ in range(14):
             a=C([x for x in range(5) if x!=last]); z=C([x for x in range(8) if x not in(a,last)]); psm=C([0,1,2,10]); bw=C([4,8]); h=256
             target(0,a,psm,bw,z,h); big(30,0,bw*64,h)
-            k=R.randrange(5)
+            k=R.randrange(6)
             if k==0: b=C([x for x in range(8) if x not in(a,z)]); target(0,b,C([0,2]),4,C([x for x in range(8) if x not in(a,b)]),256); tex(0,a,psm,bw,8,8); big(3,1,256,256)  # what was just drawn, as a texture
             if k==1: b=C([x for x in range(8) if x not in(a,z)]); tex(0,b,0x13,4,8,8,C([x for x in range(8) if x not in(a,b,z)])); big(20,1,bw*64,h); [(up(b,0x13,4,128,64,1), big(20,1,bw*64,h,1)) for _ in range(4)]  # new texels while the old are in use, over and over
             if k==2: target(0,a,psm,12-bw,z,h); big(3,0,(12-bw)*64,h)  # the same memory with another width
             if k==3: up(a,psm,bw,64,64); big(2,0,bw*64,h)  # an upload over the picture
             if k==4: S(0x50,a*64*32|bw<<16|psm<<24|(z*64*32)<<32|bw<<48|psm<<56); S(0x51,0); S(0x52,128|64<<32); S(0x53,2)  # a copy of it
+            if k==5:  # small textures of 8 and 4 bits whose buffer is narrower than a page, again and again while they are in use
+                b,c=R.sample([x for x in range(8) if x not in(a,z)],2); p,W,H,B=C([(0x13,64,64,1),(0x13,128,64,1),(0x13,32,32,1),(0x14,64,64,1),(0x14,128,128,1),(0x14,128,64,3),(0x13,256,64,1),(0x13,64,128,1),(0,64,32,1),(2,128,64,1)])
+                n=lambda v:v.bit_length()-1; tex(0,b,p,B,n(W),n(H),c); big(12,1,bw*64,h); [(up(b,p,B,W,H,1), big(12,1,bw*64,h,1)) for _ in range(5)]
             last=a
         flush(); d.extend(b'\3'+w(f))
 
