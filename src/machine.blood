@@ -58,6 +58,8 @@ pub struct Machine {
     /// With a number here only what is new is written down, and no more than so much.
     pub trace_new: u64 = 0
     trace_seen: Map<str, u64>
+    /// Somebody listens to what programs send to a developer's machine.
+    pub listens: bool = false
     /// What the program printed.
     pub out: std.bytes.Bytes
 }

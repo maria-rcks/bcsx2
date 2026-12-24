@@ -72,6 +72,8 @@ pub struct Kernel {
     vsync_csr: u32 = 0
     /// Where a function of the program that replaces one of ours goes back to.
     returns: Vec<Return>
+    /// Channels to a developer's machine that the program opened: its function, that one's argument, and gp.
+    channels: Vec<(u32, u32, u32)>
     /// The owner's settings: bit 4 for not Japanese, 1 from bit 13 for the newer kind, 1 from bit 16 for English.
     config: u32 = 0x12010
     /// The program's own functions for exceptions, by their code. 0 where there is none.
@@ -83,7 +85,7 @@ pub struct Kernel {
 }
 
 pub fn Kernel.new() -> Kernel {
-    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], returns: [], args: ["prog"] }
+    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], returns: [], channels: [], args: ["prog"] }
 }
 
 /// No thread can run and no handler does.
@@ -601,6 +603,33 @@ fn Machine.map_memory(mut m: Machine, i: u32, x: [u32; 4]) needs { std.Unsafe, H
     m.follow_maps()
 }
 
+/// The channel to a developer's machine, for `--messages`: open, send, and what the program's function does then. After a request
+/// to send that function is called twice: it hands over its data, and hears that they are gone.
+@overflow(wrap)
+fn Machine.deci2(mut m: Machine, which: u32, a: u32, b: u32, c: u32) needs { std.Unsafe } {
+    let i = (a - 1).to_u64()
+    match which {
+        1 => {
+            m.kernel.channels.push((c, b, m.cpu.w(28)))
+            m.answer(m.kernel.channels.len())
+        }
+        3 | 7 => {
+            if i >= m.kernel.channels.len() || m.kernel.in_handler { return m.answer(FAILED) }
+            let (entry, arg, gp) = m.kernel.channels[i]
+            m.answer(0)
+            m.run_calls([Call { entry, a0: 3, a1: 0, a2: arg, gp }, Call { entry, a0: 4, a1: 0, a2: arg, gp }])
+        }
+        6 => {
+            // 12 bytes say where it goes.
+            let n = c & 0xffff
+            if n > 12 { m.traced.push_str("message: ${m.mem.text(b + 12, n - 12)}\n") }
+            m.answer(n.to_u64())
+        }
+        2 | 4 | 8 | 9 => m.answer(0)
+        _ => m.answer(FAILED)
+    }
+}
+
 // ---- The table
 
 @overflow(wrap)
@@ -814,11 +843,14 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         0x7a => m.answer(sx(m.sif_kernel_reg(a0)))
         // The channel to a developer's machine. There is none, and a program that hears so doesn't wait for it. 10 only prints.
         0x7c => {
-            m.miss("ee.deci2")
-            if a0 == 0x10 {
+            let which = if a0.to_i32() < 0 { 0 - a0 } else { a0 }
+            if which == 0x10 {
                 m.out.push_str(m.mem.text(m.mem.word(a1), 1000))
                 m.answer(0)
-            } else { m.answer(FAILED) }
+            } else if m.listens { m.deci2(which, m.mem.word(a1), m.mem.word(a1 + 4), m.mem.word(a1 + 8)) } else {
+                m.miss("ee.deci2")
+                m.answer(FAILED)
+            }
         }
         0x7e => m.answer(0)
         0x7f => m.answer(RAM_SIZE)

@@ -90,6 +90,7 @@ pub fn Machine.io_write_quad(mut m: Machine, address: u32, x: Q) needs { std.Uns
         poke64(at + 8, x.hi)
         let took = if fifo == 0x10004000 { m.vif_feed(0, at, 1) } else if fifo == 0x10005000 { m.vif_feed(1, at, 1) } else if fifo == 0x10006000 { m.gif_feed(3, at, 1) } else { m.ipu_feed(at, 1) }
         // A program has to look first whether there is room.
+        if fifo < 0x10006000 { m.vif_ring((fifo >> 12) & 1) }
         if took == 0 { m.miss("fifo.${hex(fifo)} was full") }
         return
     }

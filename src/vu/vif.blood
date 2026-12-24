@@ -40,7 +40,13 @@ pub struct Vif {
     /// The channel was told to wait, or was stopped after the current command.
     full: bool = false
     stopping: bool = false
+    /// Quadwords that a transfer has brought in this step, and whether an interrupt waits until they would have come.
+    taken: u32 = 0
+    ring: bool = false
 }
+/// What VIF1 did last, for `--vif-log`: when, what (see `vif_note`), and two numbers.
+pub struct VifLog { pub on: bool = false, last: std.VecDeque<(u64, str, u32, u32)> }
+const VIF_LOG: u64 = 200
 
 const VIF_MARKED: u32 = 0x40
 const VIF_SECOND: u32 = 0x80
@@ -245,7 +251,7 @@ fn Machine.vif_feed_work(mut m: Machine, which: u32, at: u64, n: u32) -> u32 nee
     let w = (which & 1).to_u64()
     let took: u32 = 0
     if m.vu.vif[w].waits { m.vif_run(which) }
-    while took < n {
+    while took < n && !m.vu.vif[w].ring {
         // A packet for the graphics chip goes there straight from memory.
         if w == 1 && m.vu.vif[1].direct() && m.vu.vif[1].count == 0 && !m.vu.vif[1].stalled() {
             let left = m.vu.vif[1].num
@@ -253,7 +259,10 @@ fn Machine.vif_feed_work(mut m: Machine, which: u32, at: u64, n: u32) -> u32 nee
             let gone = m.gif_feed(2, at + took.to_u64() * 16, some)
             took += gone
             m.vu.vif[1].num = left - gone
-            if left == gone { m.vu.vif[1].busy = false }
+            if left == gone {
+                m.vu.vif[1].taken = took
+                m.vif_finish(1)
+            }
             if gone < some { break }
             continue
         }
@@ -278,6 +287,7 @@ fn Machine.vif_feed_work(mut m: Machine, which: u32, at: u64, n: u32) -> u32 nee
                 m.vu.vif[w].used = rest & 3
                 for i in rest / 4..taken * 4 { m.vu.vif[w].push(peek32(here + (i * 4).to_u64())) }
                 took += taken
+                m.vu.vif[w].taken = took
                 m.vif_run(which)
                 continue
             }
@@ -286,10 +296,39 @@ fn Machine.vif_feed_work(mut m: Machine, which: u32, at: u64, n: u32) -> u32 nee
         }
         for i in 0u64..4u64 { m.vu.vif[w].push(peek32(at + took.to_u64() * 16 + i * 4)) }
         took += 1
+        m.vu.vif[w].taken = took
         m.vif_run(which)
     }
-    m.vu.vif[w].full = took < n
+    m.vu.vif[w].taken = 0
+    m.vu.vif[w].full = took < n && !m.vu.vif[w].ring
     took
+}
+
+/// An interrupt from the middle of a transfer, now that the data before it would have come.
+pub fn Machine.vif_ring(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
+    if !m.vu.vif[(which & 1).to_u64()].ring { return }
+    m.vu.vif[(which & 1).to_u64()].ring = false
+    m.raise(4 + which)
+    // What came in the same 16 bytes behind it.
+    m.vif_run(which)
+}
+/// Whether the interface has room for the two words of a DMA tag. If not, the channel goes on when it has.
+pub fn Machine.vif_takes_tag(mut m: Machine, which: u32) -> bool {
+    let w = (which & 1).to_u64()
+    if m.vu.vif[w].count + 2 <= vif_room(which) { return true }
+    m.vu.vif[w].full = true
+    false
+}
+fn Machine.vif_note(mut m: Machine, what: str, a: u32, b: u32) {
+    if !m.vu.log.on { return }
+    if m.vu.log.last.len() >= VIF_LOG { let _ = m.vu.log.last.pop_front() }
+    m.vu.log.last.push_back((m.cpu.cycles, what.clone(), a, b))
+}
+/// Writes it down, once: only the first mistake says something.
+fn Machine.vif_tell(mut m: Machine) {
+    if !m.vu.log.on { return }
+    m.vu.log.on = false
+    for i in 0..m.vu.log.last.len() { if m.vu.log.last.get(i) is .Some(x) { m.traced.push_str("${x.0} vif1 ${x.1} ${hex(x.2)} ${hex(x.3)}\n") } }
 }
 
 /// The upper half of a DMA tag, which goes to the vector interface before the data.
@@ -329,18 +368,29 @@ fn Machine.vif_run(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
             m.vu.vif[w].code = code
             m.vu.vif[w].busy = true
             m.vu.vif[w].num = 0
+            if which == 1 { m.vif_note("command, words behind it", code, m.vu.vif[1].count) }
             m.vif_begin(which, code)
         }
         if m.vu.vif[w].stalled() || !m.vif_go_on(which) { return }
-        m.vu.vif[w].busy = false
-        let code = m.vu.vif[w].code
-        if (code >> 31) != 0 && (m.vu.vif[w].err & 1) == 0 {
-            // It interrupts and stops before the next command, but MARK only interrupts.
-            m.vu.vif[w].stat |= VIF_INT
-            if ((code >> 24) & 0x7f) != 7 { m.vu.vif[w].stat |= VIF_INT_STALL }
-            m.raise(4 + which)
-        }
+        m.vif_finish(which)
+        // What came with the interrupt is at its place in time. The rest comes behind it.
+        if m.vu.vif[w].ring { return }
     }
+}
+/// The command is over.
+@overflow(wrap)
+fn Machine.vif_finish(mut m: Machine, which: u32) {
+    let w = (which & 1).to_u64()
+    m.vu.vif[w].busy = false
+    let code = m.vu.vif[w].code
+    if (code >> 31) == 0 || (m.vu.vif[w].err & 1) != 0 { return }
+    // It interrupts and stops before the next command, but MARK only interrupts.
+    m.vu.vif[w].stat |= VIF_INT
+    if ((code >> 24) & 0x7f) != 7 { m.vu.vif[w].stat |= VIF_INT_STALL }
+    if which == 1 { m.vif_note("interrupt, status", m.vu.vif[1].stat, m.vu.vif[1].taken) }
+    // A transfer brings its data at once, but on the console they take their time, and with them the interrupt. Without
+    // that two of them in one transfer would be one.
+    if m.vu.vif[w].taken > 0 { m.vu.vif[w].ring = true } else { m.raise(4 + which) }
 }
 
 /// What a command does at once, or prepares.
@@ -385,6 +435,7 @@ fn Machine.vif_begin(mut m: Machine, which: u32, code: u32) needs { std.Unsafe, 
         0x50 | 0x51 if one => m.vu.vif[w].num = if imm == 0 { 65536 } else { imm }
         _ => {
             m.miss("vif$which.command ${hex(cmd)}")
+            if which == 1 { m.vif_tell() }
             if (m.vu.vif[w].err & 4) == 0 { m.vu.vif[w].stat |= VIF_BAD }
         }
     }
@@ -541,7 +592,9 @@ pub fn Machine.vif_write(mut m: Machine, address: u32, x: u32) needs { std.Unsaf
         // Only the direction can be set, and only on VIF1.
         0x000 => if w == 1 { m.vu.vif[1].stat = (m.vu.vif[1].stat & 0xff7fffff) | (x & 0x800000) }
         0x010 => {
+            if w == 1 { m.vif_note("FBRST, status before", x, m.vu.vif[1].stat) }
             if (x & 1) != 0 {
+                m.vu.vif[w].ring = false
                 m.vu.vif[w].first = 0
                 m.vu.vif[w].count = 0
                 m.vu.vif[w].used = 0

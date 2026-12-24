@@ -27,6 +27,8 @@ const HELP: str = """
       --first N    say how long each of the first N pictures in the window took, and who drew it
       --trace      write down every kernel call, message and interrupt
       --trace-new N  the same, but each only when it is new, and N lines at most
+      --messages   answer like a developer's machine, and write down what the program sends there
+      --vif-log    write down the last 200 things that VIF1 did, when it meets an unknown command
       --page FILE  write in plain words what the program asked for and didn't get. In a Mac's window it is in the menu
       --rest-at N  after N pictures in the window, wait for a second as if it were minimised
       --mute       begin without sound, which the menu can turn on
@@ -42,6 +44,8 @@ pub struct Options {
     log: bool = false
     trace: bool = false
     trace_new: u64 = 0
+    messages: bool = false
+    vif_log: bool = false
     interpret: bool = false
     compare: bool = false
     single: bool = false
@@ -100,7 +104,7 @@ fn options(args: Vec<str>) -> Options {
             if parts.len() == 3 { o.parts.push((parts[0].clone(), std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0)) }
         } else {
             took = false
-            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
+            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--messages" { o.messages = true } else if args[i] == "--vif-log" { o.vif_log = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
                 o.window = true
                 o.background = true
             } else { o.path = args[i].clone() }
@@ -201,6 +205,8 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     let m = Machine.new(mem)
     m.trace = o.trace
     m.trace_new = o.trace_new
+    m.listens = o.messages
+    m.vu.log.on = o.vif_log
     m.iop.spu.keep = o.window || !o.wav.is_empty()
     let wrong = begin(mut m, o, disc, o.cards)
     if !wrong.is_empty() {

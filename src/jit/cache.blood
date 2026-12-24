@@ -92,6 +92,7 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     m.jit.table = table
     m.jit.faults = (area + FAULT_STACK - 1) & ~(FAULT_STACK - 1)
     m.cpu.table = table
+    m.jit_empty_table()
     m.cpu.vu0 = m.vu_address(0)
     m.cpu.divider = Host.vu_address(mut m.vu.divider, 0, 0)
     poke64(m.jit.faults, MAGIC)
@@ -196,6 +197,9 @@ fn Machine.connect(mut m: Machine, at: u64, to: u64) needs { Host, CacheLinux, C
     m.write_code(at, out)
 }
 
+/// No entry fits any address of the console then. With zeros the first one would fit address 0, and lead nowhere.
+fn Machine.jit_empty_table(mut m: Machine) needs { Host } { let _ = Host.fill(m.jit.table, -1, TABLE_ENTRIES * 16) }
+
 /// Drops all translated code, also that of the vector units: it lies in the same memory. Whoever
 /// keeps a list of blocks compares `m.jit.resets` with the value from when it was made.
 fn Machine.forget_all(mut m: Machine) needs { std.Unsafe, Host } {
@@ -205,7 +209,7 @@ fn Machine.forget_all(mut m: Machine) needs { std.Unsafe, Host } {
     m.jit.by_pc.clear()
     m.jit.joins.clear()
     m.jit.sites.clear()
-    let _ = Host.fill(m.jit.table, 0, TABLE_ENTRIES * 16)
+    m.jit_empty_table()
     poke64(m.jit.faults + 16, 0)
     m.jit.resets += 1
 }
@@ -228,6 +232,7 @@ pub fn Machine.code_changed(mut m: Machine) needs { std.Unsafe, Host } {
 /// The machine code for `pc`, translated now if need be, or 0.
 @overflow(wrap)
 fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, CacheLinux, CacheMac } {
+    if pc < FIRST_PLACE { return 0 }
     if m.jit.by_pc.get_cloned(pc) is .Some(n) { return if n == 0 { 0 } else { m.jit.blocks[(n - 1).to_u64()].code } }
     if m.jit.used + 0x10000 > CODE_SIZE || m.jit.sites.len() + 512 > 0x100000 { m.forget_all() }
     let words: Vec<u32> = []

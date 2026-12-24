@@ -15,6 +15,7 @@ pub struct VuPort {
     pub kick_held: bool = false
     pub kick_last: bool = false
     pub native: VuNative = VuNative.off()
+    pub log: VifLog = VifLog { last: std.VecDeque.new() }
 }
 
 /// How long a unit runs at a time, in cycles, while nobody asks for its state.

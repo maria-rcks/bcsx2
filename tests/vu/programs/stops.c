@@ -1,4 +1,5 @@
-// The D and T bits: a unit that stops for them says so, interrupts the main processor and can go on later.
+// The D and T bits: a unit that stops for them says so, interrupts the main processor and can go on later. And the interrupt bit
+// of VIF1's commands: which of them stop it, and that each interrupt comes by itself, as programs count them.
 #include "units.h"
 #define STATE() CFC2(29, ".ni")
 #define GS_CSR (*(volatile u64_ *)0x12001000)
@@ -21,6 +22,72 @@ static const u64_ d1[] = { PROGRAM1(D_BIT) }, t1[] = { PROGRAM1(T_BIT) };
 // XGKICK of quadword 16, and the bit in the pair behind it
 static const u64_ kicks[] = { PAIR(UP, IADDIU(1, 0, 16)), PAIR(UP, LOW), PAIR(UP, XGKICK(1)), PAIR(UP | D_BIT, LOW), PAIR(UP, LOW), END };
 #define SEEN1 VU1_DATA[32 * 4]
+
+// ---- The interrupt bit. A list lies in `list`, four words a line, and goes to VIF1 by channel 1.
+#define VIF1_STAT (*(reg *)0x10003c00)
+#define VIF1_FBRST (*(reg *)0x10003c10)
+#define VIF1_MARK (*(reg *)0x10003c30)
+#define VIF1_CODE (*(reg *)0x10003c80)
+#define LABELS() (*(volatile unsigned *)0x12001084)
+#define CH(n, r) (*(reg *)(0x10008000 + (n) * 0x1000 + (r)))
+#define BIT 0x80000000u
+#define MARK(n) (0x07000000u | (n))
+#define FLUSH 0x11000000u
+#define DIRECT(n) (0x50000000u | (n))
+static unsigned list[4096 * 4] __attribute__((aligned(16))), third[8] __attribute__((aligned(16)));
+static int lines, seen, others;
+static volatile unsigned codes[8];
+static void line(unsigned a, unsigned b, unsigned c, unsigned d) { unsigned *p = list + lines++ * 4; p[0] = a; p[1] = b; p[2] = c; p[3] = d; }
+static void nothing(int n) { while (n--) line(0, 0, 0, 0); }
+// A packet for the graphics chip that writes one bit to LABEL
+static void label(unsigned bit) { line(0x8001, 0x10000000, 0xe, 0); line(bit, bit, 0x62, 0); }
+static void clean(void) {
+	VIF1_FBRST = 1; lines = seen = others = 0; memset((void *)codes, 0, sizeof codes); memset(list, 0, sizeof list);
+	volatile unsigned *q = VU1_DATA; q[0] = 0x8001; q[1] = 0x10000000; q[2] = 0xe; q[3] = 0; q[4] = 0; q[5] = 0xff; q[6] = 0x62; q[7] = 0;
+	FlushCache(0); static unsigned none[8] __attribute__((aligned(16))) = { 0x8001, 0x10000000, 0xe, 0, 0, 0xff, 0x62, 0 };
+	CH(2, 0x10) = (unsigned)none; CH(2, 0x20) = 2; CH(2, 0) = 0x101; while (CH(2, 0) & 0x100); rest(500);
+}
+static void send(void) { FlushCache(0); CH(1, 0x10) = (unsigned)list; CH(1, 0x20) = lines; CH(1, 0) = 0x101; }
+static void chain(void) { FlushCache(0); CH(1, 0x20) = 0; CH(1, 0x30) = (unsigned)list; CH(1, 0) = 0x145; }
+static int note(int c) { (void)c; codes[seen++ & 7] = VIF1_CODE; ExitHandler(); return 0; }
+// As a game does it: a FLUSH stops the interface until its own work is done. Of the others every second one starts a picture's
+// data on path 3 and lets VIF1 go on, and the first one is only counted.
+static int pairs(int c) {
+	(void)c; unsigned code = VIF1_CODE; codes[seen++ & 7] = code;
+	if (code == (FLUSH | BIT)) VIF1_FBRST = 8; else if (++others == 2) { others = 0; CH(2, 0x10) = (unsigned)third; CH(2, 0x20) = 2; CH(2, 0) = 0x101; VIF1_FBRST = 8; }
+	ExitHandler(); return 0;
+}
+static void interrupts(void) {
+	int id = AddIntcHandler(5, note, 0); EnableIntc(5);
+	clean(); line(MARK(5) | BIT, 0, 0, MARK(6)); send(); rest(2000);
+	SAY("MARK with the bit interrupts and doesn't stop", seen == 1 && VIF1_MARK == 6 && !(VIF1_STAT & 0x400) && !(CH(1, 0) & 0x100));
+	clean(); line(FLUSH | BIT, MARK(7), 0, 0); send(); rest(2000);
+	SAY("FLUSH with it stops before the next command", seen == 1 && codes[0] == (FLUSH | BIT) && VIF1_MARK != 7 && (VIF1_STAT & 0xc00) == 0xc00);
+	VIF1_FBRST = 8; rest(500);
+	SAY("which comes when it is let go", seen == 1 && VIF1_MARK == 7 && !(VIF1_STAT & 0xc00));
+	clean(); line(0, 0, 0, DIRECT(2) | BIT); label(1); line(MARK(8), 0, 0, 0); send(); rest(2000);
+	SAY("DIRECT with it sends its packet, interrupts and stops", seen == 1 && LABELS() == 1 && VIF1_MARK != 8 && codes[0] == (DIRECT(2) | BIT));
+	VIF1_FBRST = 8; rest(500); SAY("and goes on", seen == 1 && VIF1_MARK == 8);
+	clean(); line(MARK(1) | BIT, 0, 0, 0); nothing(3000); line(MARK(2) | BIT, 0, 0, 0); nothing(900); line(0, 0, 0, MARK(3) | BIT); send(); rest(30000);
+	SAY("three far apart in one transfer are three interrupts", seen == 3 && VIF1_MARK == 3);
+	clean(); line(FLUSH | BIT, 0, 0, 0); nothing(100); send(); rest(3000); int held = CH(1, 0) & 0x100; VIF1_FBRST = 8; rest(3000);
+	SAY("the channel waits while it stands, and then ends", held && !(CH(1, 0) & 0x100) && seen == 1);
+	RemoveIntcHandler(5, id); id = AddIntcHandler(5, pairs, 0);
+
+	// The same with commands in the tags, and a game's order: twice counted, twice let go.
+	static const unsigned packet[8] = { 0x8001, 0x10000000, 0xe, 0, 0x10, 0x10, 0x62, 0 }; memcpy(third, packet, sizeof packet);
+	clean();
+	line(0x10000000 | 1200, 0, MARK(1) | BIT, 0); nothing(1200);
+	line(0x10000002, 0, FLUSH, DIRECT(2) | BIT); label(1);
+	line(0x10000002, 0, FLUSH | BIT, DIRECT(2)); label(2);
+	line(0x10000000 | 1200, 0, MARK(2) | BIT, 0); nothing(1200);
+	line(0x10000000, 0, FLUSH | BIT, 0x10000000 | BIT);
+	line(0x70000002, 0, 0, DIRECT(2)); label(4);
+	chain(); rest(60000);
+	SAY("a list with all of it, as a game counts them, comes to its end", !(CH(1, 0) & 0x100) && !(VIF1_STAT & 0xc00) && seen == 6 && !others);
+	SAY("in the right order, with path 3 beside", LABELS() == 0x17 && (codes[1] >> 24) == 0xd0 && codes[2] == (FLUSH | BIT) && codes[4] == (FLUSH | BIT));
+	RemoveIntcHandler(5, id); VIF1_FBRST = 1;
+}
 
 int main(void) {
 	int x, bits;
@@ -57,5 +124,6 @@ int main(void) {
 	q[0] = 0x8001; q[1] = 0x10000000; q[2] = 0xe; q[3] = 0; q[4] = 1; q[5] = 1; q[6] = 0x60; q[7] = 0; __asm__ volatile("sync.l");
 	GS_CSR = 1; clear(); CTC2(0x400, 28, ".ni"); CTC2(32, 31, ".ni"); rest(2000);
 	SAY("a packet right before the stop still goes out", rang[1] == 1 && (GS_CSR & 1));
+	interrupts();
 	return over();
 }

@@ -94,10 +94,12 @@ pub fn Machine.dma_write(mut m: Machine, address: u32, x: u32) needs { std.Unsaf
                 if (x & 0x100) == 0 {
                     m.dmac.ch[i].chcr = x
                     m.dmac.ch[i].at = NEVER
+                    if i <= VIF1 { m.vif_ring(i.to_u32()) }
                 }
                 return
             }
             m.dmac.ch[i].chcr = x
+            if i == VIF1 { m.vif_note("channel starts, TADR", x, m.dmac.ch[1].tadr) }
             if (x & 0x100) != 0 { m.dma_start(i) }
         }
         // The scratchpad channels have no choice of memory here.
@@ -168,6 +170,7 @@ pub fn Machine.dma_done(mut m: Machine, i: u64) {
 /// One piece of work: move what is left of the current block, or read the next tag.
 @overflow(wrap)
 fn Machine.dma_step(mut m: Machine, i: u64) needs { std.Unsafe, Host } {
+    if i <= VIF1 { m.vif_ring(i.to_u32()) }
     let c = m.dmac.ch[i]
     if (c.chcr & 0x100) == 0 { return }
     // The graphics chip may still be drawing what came before (gs/clock.blood). Then the next piece, or the end,
@@ -188,6 +191,7 @@ fn Machine.dma_step(mut m: Machine, i: u64) needs { std.Unsafe, Host } {
         m.dma_done(i)
         return
     }
+    if i <= VIF1 && (c.chcr & 0x40) != 0 && !m.vif_takes_tag(i.to_u32()) { return }
     m.dma_tag(i)
 }
 
@@ -292,6 +296,7 @@ fn Machine.dma_tag(mut m: Machine, i: u64) needs { std.Unsafe, Host } {
     c.qwc = qwc
     c.last = false
     let id = (tag >> 28) & 7
+    if i == VIF1 && m.vu.log.on { m.vif_note("tag at ${hex(c.tadr)}", tag, address) }
     if to_memory {
         c.sadr = (c.sadr + 16) & 0x3ff0
         c.madr = address & 0xfffffff0

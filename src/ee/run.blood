@@ -60,11 +60,46 @@ pub fn Machine.interpret(mut m: Machine) needs { std.Unsafe, Host } {
 @overflow(wrap)
 pub fn Machine.interpret_one(mut m: Machine) needs { std.Unsafe, Host } {
     let pc = m.cpu.pc
+    if pc < FIRST_PLACE { return m.went_nowhere(pc) }
     let op = m.mem.word(pc)
     m.cpu.pc = m.cpu.next
     m.cpu.next = m.cpu.pc + 4
     m.cpu.cycles += 1
     m.step(op, pc)
+}
+
+/// The console's address translation has nothing below this for a program, so nobody can run there.
+const FIRST_PLACE: u32 = 0x80000
+
+/// The program jumped to an address where nothing is, mostly 0: a function that nobody has set.
+@overflow(wrap)
+fn Machine.went_nowhere(mut m: Machine, pc: u32) needs { std.Unsafe } {
+    m.cpu.cycles += 1
+    m.cpu.pc = pc + 4
+    if m.except(2, pc, pc) { return }
+    m.cpu.pc = pc
+    let who = if m.kernel.in_handler { "an interrupt's function" } else { "thread ${m.kernel.current}" }
+    m.fault = "the program called address ${hex(pc)}, where nothing is. It was $who, and the last call was before ${hex(m.cpu.w(31))}"
+    m.stopped = true
+    m.last_words()
+    m.look()
+}
+/// For whoever looks for the reason: the registers, and what on the stack looks like a way back, numbers only.
+@overflow(wrap)
+fn Machine.last_words(mut m: Machine) needs { std.Unsafe } {
+    let out = "stopped at ${hex(m.cpu.pc)} after ${m.cpu.cycles} cycles\n"
+    for i in 1u32..32u32 { out = "$out  r$i ${hex(m.cpu.w(i))}${if i % 8 == 0 || i == 31 { "\n" } else { "" }}" }
+    out = "$out  called from:"
+    let found: u32 = 0
+    for i in 0u32..1024u32 {
+        let x = m.mem.word(m.cpu.w(29) + i * 4)
+        if (x & 3) != 0 || x < FIRST_PLACE || x >= RAM_SIZE.to_u32() || found == 16 { continue }
+        let call = m.mem.word(x - 8)
+        if (call >> 26) != 3 && ((call >> 26) != 0 || (call & 63) != 9) { continue }
+        out = "$out ${hex(x - 8)}"
+        found += 1
+    }
+    m.traced.push_str("$out\n")
 }
 
 /// Branches when `yes`. A likely branch that isn't taken skips the instruction after it.
