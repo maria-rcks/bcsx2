@@ -14,12 +14,21 @@ pub struct VuPort {
     /// is over once that is through.
     pub kick_held: bool = false
     pub kick_last: bool = false
+    /// VU1 has run ahead to something that others see: a packet, its end, or both. That happens at `due`, not before.
+    due: u64 = 0
+    kicks: bool = false
+    ends: bool = false
     pub native: VuNative = VuNative.off()
     pub log: VifLog = VifLog { last: std.VecDeque.new() }
 }
 
 /// How long a unit runs at a time, in cycles, while nobody asks for its state.
 pub const SLICE: u64 = 256
+
+/// How far VU1 runs ahead at most. It stops at the first thing that anybody can see. What it reads meanwhile, its data and its
+/// registers, is as it was when it ran, so whoever changes them under a running program comes too late by up to so much. On a console
+/// that is a race too, which is what the double buffer is for.
+const VU1_AHEAD: u64 = 2048
 
 /// How long VU0 stands behind an M bit for a write that doesn't come.
 const M_PATIENCE: u64 = 4096
@@ -31,8 +40,18 @@ pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
     m.vu.native.begins[(which & 1).to_u64()] = true
     if which == 1 { m.gs.tally.add(T_STARTS, 1) }
     if m.trace { m.note("vu$which starts at ${hex(pc)}") }
-    m.plan(.Vu, SLICE)
+    if which == 1 {
+        m.vu_nothing_due()
+        m.vu_look_at(m.cpu.cycles + 4)
+    } else { m.vu_look_at(m.cpu.cycles + SLICE) }
 }
+fn Machine.vu_nothing_due(mut m: Machine) {
+    m.vu.due = 0
+    m.vu.kicks = false
+    m.vu.ends = false
+}
+/// Looks at the units at `at`, or sooner when that is planned.
+fn Machine.vu_look_at(mut m: Machine, at: u64) { if at < m.queue.due[Event.Vu.slot()] { m.plan_at(.Vu, at) } }
 
 /// Where the state of unit `which` is in the host's memory. It stays there while the machine does.
 pub fn Machine.vu_address(mut m: Machine, which: u32) -> u64 needs { Host } { Host.vu_address(mut m.vu.unit[(which & 1).to_u64()], 0, 0) }
@@ -52,10 +71,8 @@ fn Machine.vu_due_work(mut m: Machine) needs { std.Unsafe, Host } {
         let w = which.to_u64()
         if m.vu.vif[w].waits && !m.vu.unit[w].running { m.vif_wake(which) }
     }
-    if m.vu.unit[0].running || m.vu.unit[1].running || m.vu.vif[0].waits || m.vu.vif[1].waits {
-        // Somebody may have asked for an earlier time meanwhile.
-        if m.queue.due[Event.Vu.slot()] > m.cpu.cycles + SLICE { m.plan(.Vu, SLICE) }
-    }
+    // VU1 plans its own times, and wakes its interface at the end.
+    if m.vu.unit[0].running || m.vu.vif[0].waits || m.vu.kick_held || (m.vu.vif[1].waits && !m.vu.unit[1].running) { m.vu_look_at(m.cpu.cycles + SLICE) }
 }
 
 /// Runs unit `which` up to now.
@@ -68,6 +85,7 @@ fn Machine.vu_catch_up_work(mut m: Machine, which: u32) needs { std.Unsafe, Host
 
 fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
+    if w == 1 { return m.vu1_run(until) }
     // VU0 stands behind an M bit until the main processor has written, which is trying again right now. If it never
     // does, because another thread took over, the program goes on after a while.
     if m.vu.unit[w].awaited && m.vu.unit[w].released {
@@ -75,9 +93,42 @@ fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Ho
         m.vu.unit[w].awaited = false
     }
     while m.vu.unit[w].running {
-        // A second packet waits for the first, and the unit with it.
-        if w == 1 && m.vu.kick_held {
-            if m.gs.kicked.len() > 0 { return }
+        let mem = m.mem
+        let halt = if m.vu.native.on { m.vu_run_native(which, until) } else { m.vu.unit[w].run(mem, until, false) }
+        match halt {
+            .Time | .Met => return
+            .Window => m.vu_window()
+            _ => {}
+        }
+        if !m.vu.unit[w].running { m.vu_ended(which) }
+    }
+}
+
+/// VU1 up to `until`. It runs ahead to the next packet or its end, and that waits until its time has come. So both happen exactly
+/// then, and nobody has to look every few cycles whether they have.
+@overflow(wrap)
+fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
+    while m.vu.unit[1].running {
+        if m.vu.due != 0 {
+            if m.vu.due > until { return m.vu_look_at(m.vu.due) }
+            let kicks = m.vu.kicks
+            let ends = m.vu.ends
+            m.vu_nothing_due()
+            if kicks && m.gs.kicked.len() > 0 {
+                // A second packet waits for the first, and the unit with it.
+                m.vu.kick_held = true
+                m.vu.kick_last = ends
+            } else {
+                if kicks { m.vu_kick() }
+                if ends {
+                    m.vu.unit[1].running = false
+                    m.vu_ended(1)
+                    continue
+                }
+            }
+        }
+        if m.vu.kick_held {
+            if m.gs.kicked.len() > 0 { return m.vu_look_at(m.cpu.cycles + SLICE) }
             m.vu.kick_held = false
             m.vu_kick()
             if m.vu.kick_last {
@@ -87,19 +138,15 @@ fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Ho
                 continue
             }
         }
+        let to = until + VU1_AHEAD
+        if m.vu.unit[1].time >= to { return m.vu_look_at(m.vu.unit[1].time - VU1_AHEAD / 2) }
         let mem = m.mem
-        let halt = if m.vu.native.on { m.vu_run_native(which, until) } else { m.vu.unit[w].run(mem, until, w == 1) }
-        match halt {
-            .Time | .Met => return
-            .Kick => if m.gs.kicked.len() > 0 {
-                m.vu.kick_held = true
-                m.vu.kick_last = !m.vu.unit[1].running
-                m.vu.unit[1].running = true
-            } else { m.vu_kick() }
-            .Window => m.vu_window()
-            .Ended => {}
-        }
-        if !m.vu.unit[w].running { m.vu_ended(which) }
+        let halt = if m.vu.native.on { m.vu_run_native(1, to) } else { m.vu.unit[1].run(mem, to, true) }
+        if m.vu.unit[1].running && halt != .Kick { continue }
+        m.vu.kicks = halt == .Kick
+        m.vu.ends = !m.vu.unit[1].running
+        m.vu.unit[1].running = true
+        m.vu.due = if m.vu.unit[1].time == 0 { 1 } else { m.vu.unit[1].time }
     }
 }
 
@@ -329,7 +376,7 @@ fn Machine.control_read(mut m: Machine, r: u32) -> u32 needs { std.Unsafe, Host 
         29 => {
             m.vu_catch_up(1)
             // It can change between two events.
-            if m.vu.unit[0].running || m.vu.unit[1].running { m.unsteady = true }
+            if m.vu.unit[0].running { m.unsteady = true }
             m.vu.unit[0].state() | (m.vu.unit[1].state() << 8)
         }
         31 => m.vu.unit[1].started_at
@@ -379,6 +426,7 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
                     if w == 1 {
                         m.vu.kick_held = false
                         m.vu.kick_last = false
+                        m.vu_nothing_due()
                     }
                     if m.vu.vif[w].waits { m.vif_wake(which) }
                 }

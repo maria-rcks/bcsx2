@@ -26,6 +26,8 @@ Still interpreted: the elementary functions with a series (sine, arc tangent, po
 
 **Not proven by any program from a console:** that a branch sees the old value of a whole-number register calculated right before it. Both the interpreter and the translator do it that way, after Play!.
 
+**When VU1 runs.** It runs ahead, up to 2,048 cycles, until it does something that others can see: a packet or its end. That waits until its time has come (`vu1_run` in `src/vu/port.blood`), and the main loop has one event for exactly then. Before, it was looked at every 256 cycles, and a packet left up to so much late. What a program reads of its memory is as it was when it ran, so data that come under a running program without the double buffer are seen up to 2,048 cycles late. On a console that is a race as well.
+
 **Not like a console yet:** a packet is read as a whole when XGKICK takes effect. A console reads it while it sends it, 16 bytes in two cycles, so a program can still finish the end of a packet that is already on its way. No program at hand does that. And what a break of a unit leaves in VPU-STAT isn't in the documents that were read.
 
 ## What was measured before

@@ -242,7 +242,7 @@ pub fn Machine.gif_feed(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs
     out
 }
 fn Machine.gif_feed_work(mut m: Machine, path: u32, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
-    // Vector unit 1 runs in slices, so it may be a little ahead of the main processor.
+    // A packet of vector unit 1 may be a little ahead of the main processor.
     let ahead = path == 1 && m.vu.unit[1].running && m.vu.unit[1].time > m.cpu.cycles
     m.gs.at_time(if ahead { m.vu.unit[1].time } else { m.cpu.cycles })
     let before = m.gs.coming.len()
