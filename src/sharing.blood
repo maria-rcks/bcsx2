@@ -174,7 +174,9 @@ fn GsPort.look_after(mut g: GsPort) needs { Host, std.Unsafe, CoresMac } {
     if !g.card || g.pace.card == 0 { return }
     g.look_around()
     let late = seen(g.team + CARD_LATE)
-    let again = late != g.late_seen || (g.slowest - g.ended).to_i32() < 0
+    let unfinished = (g.slowest - g.ended).to_i32() < 0
+    if unfinished { g.did.unfinished += 1 }
+    let again = late != g.late_seen || unfinished
     g.late_seen = late
     g.lifts.picture(std.perf.now_ns(), again)
     if std.os.target() is .MacOs {

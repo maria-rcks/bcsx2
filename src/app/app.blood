@@ -279,6 +279,9 @@ fn Machine.begin_playing(mut m: Machine, period: u64) needs { std.Unsafe, Host, 
     drawing_before: u64 = 0
     worker_before: u64 = 0
     card_before: u64 = 0
+    behind_before: u64 = 0
+    over_before: u64 = 0
+    unfinished_before: u64 = 0
     cores_before: [u64; 2] = [0; 2]
     /// Whether the last picture was late, and by how much this one began too late.
     was_late: bool = false
@@ -311,8 +314,8 @@ fn Second.picture(mut s: Second, m: Machine, span: u64, period: u64, late: bool)
     let c = Window.cores()
     let x = Window.level()
     let all = s.main_late + s.drawing_late + s.woken_late + s.after_late
-    std.sys.Stdio.eprintln("second ${s.number}: $n pictures, $all late (main ${s.main_late}, drawing ${s.drawing_late}, woken ${s.woken_late}, after a late one ${s.after_late}) | main ${tenths(s.main / n)} ms, most ${tenths(s.main_most)}, waited ${tenths(s.waited / n)}, ${share(c >> 32, c & 0xffffffff)}, priority ${x & 0xff} of ${(x >> 8) & 0xff}${if (x >> 16) != 0 { " with its promise" } else { "" }} | drawing ${tenths(s.drawing / n)}, most ${tenths(s.drawing_most)}, ${share(d.drawing_cores[0] - s.cores_before[0], d.drawing_cores[1] - s.cores_before[1])} | card's worker ${tenths((d.worker - s.worker_before) / n)} | card ${tenths((d.card - s.card_before) / n)} | lifted ${m.gs.lifts.times} times")
-    s = Second { number: s.number + 1, waited_before: d.waited, drawing_before: d.drawing, worker_before: d.worker, card_before: d.card, cores_before: d.drawing_cores, was_late: late }
+    std.sys.Stdio.eprintln("second ${s.number}: $n pictures, $all late (main ${s.main_late}, drawing ${s.drawing_late}, woken ${s.woken_late}, after a late one ${s.after_late}) | main ${tenths(s.main / n)} ms, most ${tenths(s.main_most)}, waited ${tenths(s.waited / n)}, ${share(c >> 32, c & 0xffffffff)}, priority ${x & 0xff} of ${(x >> 8) & 0xff}${if (x >> 16) != 0 { " with its promise" } else { "" }} | drawing ${tenths(s.drawing / n)}, most ${tenths(s.drawing_most)}, ${share(d.drawing_cores[0] - s.cores_before[0], d.drawing_cores[1] - s.cores_before[1])} | card's worker ${tenths((d.worker - s.worker_before) / n)} | card ${tenths((d.card - s.card_before) / n)}, pictures there ${tenths((d.behind - s.behind_before) * 1000 / n)} after the console's, ${d.over - s.over_before} over the limit, ${d.unfinished - s.unfinished_before} not done a picture later | lifted ${m.gs.lifts.times} times")
+    s = Second { number: s.number + 1, waited_before: d.waited, drawing_before: d.drawing, worker_before: d.worker, card_before: d.card, behind_before: d.behind, over_before: d.over, unfinished_before: d.unfinished, cores_before: d.drawing_cores, was_late: late }
 }
 /// Whether the thread was on fast cores, for the line at the end. Empty where nobody can say.
 fn slow_line() -> str needs { Window } {

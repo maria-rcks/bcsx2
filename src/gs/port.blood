@@ -3,7 +3,7 @@ namespace bcsx2
 
 /// What the threads behind the console's did so far, in nanoseconds: how long that one waited for the drawing thread, how long this,
 /// the card's worker and the card worked, and of the drawing thread the microseconds on slow cores and on all.
-@derive(Copy) pub struct Did { pub waited: u64 = 0, pub drawing: u64 = 0, pub worker: u64 = 0, pub card: u64 = 0, pub drawing_cores: [u64; 2] = [0; 2] }
+@derive(Copy) pub struct Did { pub waited: u64 = 0, pub drawing: u64 = 0, pub worker: u64 = 0, pub card: u64 = 0, pub drawing_cores: [u64; 2] = [0; 2], pub behind: u64 = 0, pub over: u64 = 0, pub unfinished: u64 = 0 }
 
 /// What the chip holds. Everything here works without the rest of the console, so that recorded
 /// commands can be drawn again: `Machine` only passes on interrupts and DMA.

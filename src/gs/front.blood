@@ -146,7 +146,7 @@ fn GsPort.look_front(mut g: GsPort) needs { std.Unsafe } {
     g.count.waits = peek64(at + 32)
     g.count.pixels = peek64(at + 40)
     g.lifts.times = peek32(at + 64)
-    g.did = Did { waited: g.did.waited, drawing: peek64(at + 72), worker: peek64(at + 80), card: peek64(at + 88), drawing_cores: [peek64(at + 96), peek64(at + 104)] }
+    g.did = Did { waited: g.did.waited, drawing: peek64(at + 72), worker: peek64(at + 80), card: peek64(at + 88), drawing_cores: [peek64(at + 96), peek64(at + 104)], behind: peek64(at + 112), over: peek64(at + 120), unfinished: peek32(at + 12).to_u64() }
 }
 /// A field ended. The one before has to be through.
 @overflow(wrap)
@@ -309,11 +309,14 @@ fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { Host, std.Unsafe } {
     poke64(at + 32, g.count.waits)
     poke64(at + 40, g.pixels())
     poke32(at + 64, g.lifts.times)
+    poke32(at + 12, g.did.unfinished.to_u32())
     if g.card {
         g.did.worker = peek64(g.team + CARD_DID + 16)
         g.did.card = peek64(g.team + CARD_NS)
+        g.did.behind = peek64(g.team + CARD_BEHIND)
+        g.did.over = peek32(g.team + CARD_LATE).to_u64()
     }
-    for (i, x) in [(72u64, g.did.drawing), (80u64, g.did.worker), (88u64, g.did.card), (96u64, g.did.drawing_cores[0]), (104u64, g.did.drawing_cores[1])] { poke64(at + i, x) }
+    for (i, x) in [(72u64, g.did.drawing), (80u64, g.did.worker), (88u64, g.did.card), (96u64, g.did.drawing_cores[0]), (104u64, g.did.drawing_cores[1]), (112u64, g.did.behind), (120u64, g.did.over)] { poke64(at + i, x) }
     if g.card {
         let ns = g.card_time()
         if ns != 0 {
