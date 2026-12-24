@@ -163,6 +163,8 @@ fn Machine.prepare(mut m: Machine, end: u64) -> u64 needs { std.Unsafe, Host } {
 pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
     let end = m.cpu.cycles + cycles
     if !m.planned(.VblankOn) { m.plan(.VblankOn, m.video.shown) }
+    // The drawing calculates with floats too. Only when that is on another thread can this one keep the mode.
+    let mode = if m.gs.pipe != 0 { m.jit_mode() } else { 0 }
     while !m.stopped && m.cpu.cycles < end {
         let until = m.prepare(end)
         m.vu_translate_all()
@@ -170,6 +172,7 @@ pub fn Machine.run(mut m: Machine, cycles: u64) needs { std.Unsafe, Host, Code, 
         m.limit = until
         if m.jit.on { m.run_native() } else { m.interpret() }
     }
+    m.jit_mode_ends(mode)
 }
 
 /// Raises interrupt `cause` of the interrupt controller.

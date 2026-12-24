@@ -447,30 +447,61 @@ pub fn aimed(old: u32, from: u32, to: u32) -> u32 {
 /// Entry and end of every visit: `u64 enter(state, memory, left, code)` keeps the caller's registers
 /// and float setting, sets ours and goes to `code`. `state` arrives in the register for the console's
 /// registers and may be any block of state. Whatever jumps to the end returns t0.
-pub fn Asm.visit(mut a: Asm) -> u32 {
+///
+/// Switching the float mode takes an Apple core about 30 ns, twice for each visit, and there are 25,000 in a picture. So there is a second
+/// way in for a thread whose mode is right already (`jit_mode`). Both leave by the same end. Returns that end, the second way in,
+/// and a routine that sets the mode to its second argument and returns the old one.
+pub fn Asm.visit(mut a: Asm) -> (u32, u32, u32) {
     if a.arm {
-        // stp d8,d9,[sp,#-64]! to d14,d15: the numbers that the vector units need stay in v8 to v15.
-        for x in [0x6dbc27e8u32, 0x6d012feau32, 0x6d0237ecu32, 0x6d033feeu32] { a.i(x) }
-        // stp x29,x30,[sp,#-112]! and x19 to x28
-        for x in [0xa9b97bfdu32, 0xa90153f3u32, 0xa9025bf5u32, 0xa90363f7u32, 0xa9046bf9u32, 0xa90573fbu32] { a.i(x) }
-        a.mov(28, 0)
-        a.mov(26, 1)
-        a.mov(27, 2)
-        // The old float setting to [sp,#96]. Then: round toward zero and take tiny numbers as zero.
-        a.i(0xd53b4410)
-        a.i(0xf90033f0)
-        a.imm(16, 0x1c00000)
-        a.i(0xd51b4410)
-        for k in 0u32..8u32 { a.vu_keep(8 + k, 16, VU_KEPT[k.to_u64()]) }
-        a.jump_to_register(3)
+        let second: u32 = 0
+        let tables: Vec<u32> = []
+        for bare in [false, true] {
+            if bare { second = a.here() }
+            // stp d8,d9,[sp,#-64]! to d14,d15: the numbers that the vector units need stay in v8 to v15.
+            for x in [0x6dbc27e8u32, 0x6d012feau32, 0x6d0237ecu32, 0x6d033feeu32] { a.i(x) }
+            // stp x29,x30,[sp,#-112]! and x19 to x28
+            for x in [0xa9b97bfdu32, 0xa90153f3u32, 0xa9025bf5u32, 0xa90363f7u32, 0xa9046bf9u32, 0xa90573fbu32] { a.i(x) }
+            a.mov(28, 0)
+            a.mov(26, 1)
+            a.mov(27, 2)
+            if bare {
+                // str xzr,[sp,#96]: the end leaves the mode alone.
+                a.i(0xf90033ff)
+            } else {
+                // The old float setting plus one to [sp,#96]. Then: round toward zero and take tiny numbers as zero.
+                a.i(0xd53b4410)
+                a.i(0x91000610)
+                a.i(0xf90033f0)
+                a.imm(16, ARM_MODE)
+                a.i(0xd51b4410)
+            }
+            // adr x16 to the numbers behind the code, and ldp q8,q9 to q14,q15
+            tables.push(a.here())
+            a.i(0)
+            for x in [0xad402608u32, 0xad412e0au32, 0xad42360cu32, 0xad433e0eu32] { a.i(x) }
+            a.jump_to_register(3)
+        }
         let end = a.here()
         a.mov(0, 16)
+        // ldr x17,[sp,#96]; cbz x17, over the next two; sub x17, x17, #1; msr fpcr, x17
         a.i(0xf94033f1)
+        a.i(0xb4000071)
+        a.i(0xd1000631)
         a.i(0xd51b4411)
         for x in [0xa94573fbu32, 0xa9446bf9u32, 0xa94363f7u32, 0xa9425bf5u32, 0xa94153f3u32, 0xa8c77bfdu32] { a.i(x) }
         // d8 to d15 again, and ret
         for x in [0x6d433feeu32, 0x6d4237ecu32, 0x6d412feau32, 0x6cc427e8u32, 0xd65f03c0u32] { a.i(x) }
-        return end
+        // mrs x9, fpcr; msr fpcr, x1; mov x0, x9; ret
+        let mode = a.here()
+        for x in [0xd53b4409u32, 0xd51b4401u32, 0xaa0903e0u32, 0xd65f03c0u32] { a.i(x) }
+        while (a.here() & 15) != 0 { a.i(0xd503201f) }
+        let table = a.here()
+        for x in VU_KEPT { for _i in 0..4 { a.i(x) } }
+        for at in tables {
+            let far = table - at
+            a.out.put_u32_le(at.to_u64(), 0x10000010 | ((far & 3) << 29) | ((far >> 2) << 5))
+        }
+        return (end, second, mode)
     }
     // push rbx, rbp, r12 to r15; sub rsp, 24
     for x in [0x53u32, 0x55u32, 0x41u32, 0x54u32, 0x41u32, 0x55u32, 0x41u32, 0x56u32, 0x41u32, 0x57u32, 0x48u32, 0x83u32, 0xecu32, 0x18u32] { a.b(x) }
@@ -483,5 +514,11 @@ pub fn Asm.visit(mut a: Asm) -> u32 {
     let end = a.here()
     // ldmxcsr [rsp + 8]; add rsp, 24; and back
     for x in [0x0fu32, 0xaeu32, 0x54u32, 0x24u32, 0x08u32, 0x48u32, 0x83u32, 0xc4u32, 0x18u32, 0x41u32, 0x5fu32, 0x41u32, 0x5eu32, 0x41u32, 0x5du32, 0x41u32, 0x5cu32, 0x5du32, 0x5bu32, 0xc3u32] { a.b(x) }
-    end
+    // It costs little here, so there is one way in. mov [rsp - 8], esi; stmxcsr [rsp - 4]; ldmxcsr [rsp - 8]; mov eax, [rsp - 4]; ret
+    let mode = a.here()
+    for x in [0x89u32, 0x74u32, 0x24u32, 0xf8u32, 0x0fu32, 0xaeu32, 0x5cu32, 0x24u32, 0xfcu32, 0x0fu32, 0xaeu32, 0x54u32, 0x24u32, 0xf8u32, 0x8bu32, 0x44u32, 0x24u32, 0xfcu32, 0xc3u32] { a.b(x) }
+    (end, 0, mode)
 }
+/// Round toward zero, and tiny numbers are zero.
+const ARM_MODE: u64 = 0x1c00000
+const X64_MODE: u64 = 0xffc0

@@ -40,6 +40,10 @@ pub struct Jit {
     used: u64 = 0
     /// Where the shared pieces are.
     end: u64 = 0
+    /// The way in for now, the one for a thread whose float mode is right, and the routine that sets it. See `Asm.visit`.
+    entry: u64 = 0
+    second: u64 = 0
+    mode: u64 = 0
     find: u64 = 0
     lost: u64 = 0
     /// The same for four floats at once, `vu_carry_routine`.
@@ -120,7 +124,7 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     }
 
     let a = Asm.new(m.jit.arm)
-    let end = a.visit()
+    let (end, second, mode) = a.visit()
     let find = a.here()
     let t0 = a.plan.t0
     let t1 = a.plan.t1
@@ -157,6 +161,9 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     a.quotient_routine(every)
     m.write_code(base, a.out)
     m.jit.end = base + end.to_u64()
+    m.jit.entry = base
+    m.jit.second = base + second.to_u64()
+    m.jit.mode = base + mode.to_u64()
     m.jit.find = base + find.to_u64()
     m.jit.lost = base + lost.to_u64()
     m.jit.vu_lost = base + vu_lost.to_u64()
@@ -168,6 +175,19 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     m.jit.on = faults
     m.vu.native.on = true
     true
+}
+
+/// Sets this thread's float mode to that of translated code, and returns the old one, or 0 when there is no such code. Until
+/// `jit_mode_ends` nothing on this thread may calculate with floats, except translated code. Here only the graphics chip does.
+fn Machine.jit_mode(mut m: Machine) -> u64 needs { Host } {
+    if m.jit.base == 0 { return 0 }
+    m.jit.entry = m.jit.second
+    Host.visit(m.jit.mode, 0, if m.jit.arm { ARM_MODE } else { X64_MODE }, 0, 0) + 1
+}
+fn Machine.jit_mode_ends(mut m: Machine, old: u64) needs { Host } {
+    if old == 0 { return }
+    m.jit.entry = m.jit.base
+    let _ = Host.visit(m.jit.mode, 0, old - 1, 0, 0)
 }
 
 /// d = the 64 bits at register n + off.
@@ -330,7 +350,7 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
         poke64(entry, pc.to_u64())
         poke64(entry + 8, code)
     }
-    let answer = Code.visit(m.jit.base, mut m.cpu, m.mem.base, (m.limit - m.cpu.cycles).to_i64(), code)
+    let answer = Code.visit(m.jit.entry, mut m.cpu, m.mem.base, (m.limit - m.cpu.cycles).to_i64(), code)
     m.cpu.cycles = m.limit - m.cpu.left.to_u64()
     m.vu_q_settle()
     let n = answer >> 8

@@ -1104,7 +1104,7 @@ fn Machine.vu_visit_twice(mut m: Machine, which: u32, code: u64, given: u64, sta
     let w = (which & 1).to_u64()
     let old = m.vu.unit[w]
     let _ = Host.copy(m.mem.vram + 0x404000, data, 0x4000)
-    let answer = Host.visit(m.jit.base, state, data, given.to_i64(), code)
+    let answer = Host.visit(m.jit.entry, state, data, given.to_i64(), code)
     m.vu.unit[w].time = m.vu.unit[w].time + given - m.vu.unit[w].left.to_u64()
     let halt = m.vu_came_back(which, answer)
     m.vu_compare(which, old, halt, answer)
@@ -1180,7 +1180,7 @@ fn Machine.vu_run_native(mut m: Machine, which: u32, until: u64) -> Halt needs {
         m.vu.native.entered += 1
         let code = m.vu.native.blocks[(n - 1).to_u64()].code
         let halt = if m.vu.native.twice { m.vu_visit_twice(which, code, given, state, data) } else {
-            let answer = Host.visit(m.jit.base, state, data, given.to_i64(), code)
+            let answer = Host.visit(m.jit.entry, state, data, given.to_i64(), code)
             m.vu.unit[w].time = m.vu.unit[w].time + given - m.vu.unit[w].left.to_u64()
             m.vu_came_back(which, answer)
         }
