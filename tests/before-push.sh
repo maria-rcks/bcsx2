@@ -22,7 +22,8 @@ elfs() { find "$@" -name '*.elf' 2>/dev/null | sort; }
 
 tests/mac/check.sh || { echo "NOT PASSED: the Mac's part is wrong"; exit 1; }
 blood build -o "$w/x64" > "$w/x64.log" 2>&1 || { cat "$w/x64.log"; echo "NOT PASSED: it doesn't build"; exit 1; }
-blood test src/app/library.blood > "$w/library.log" 2>&1 && tests/library.sh "$w/x64" >> "$w/library.log" 2>&1 || { cat "$w/library.log"; echo "NOT PASSED: the library is wrong"; exit 1; }
+# A store that another version of Blood has used can make it refuse the standard library.
+blood --db "$w/library-store" test src/app/library.blood > "$w/library.log" 2>&1 && tests/library.sh "$w/x64" >> "$w/library.log" 2>&1 || { cat "$w/library.log"; echo "NOT PASSED: the library is wrong"; exit 1; }
 # These two are known. Everything else is new.
 cat > "$w/known" <<'END'
 FAIL cpu/ee_fpu/branchdelay: 1 of 4 lines wrong
