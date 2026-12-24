@@ -206,6 +206,7 @@ fn Machine.jit_empty_table(mut m: Machine) needs { Host } { let _ = Host.fill(m.
 /// Drops all translated code, also that of the vector units: it lies in the same memory. Whoever
 /// keeps a list of blocks compares `m.jit.resets` with the value from when it was made.
 fn Machine.forget_all(mut m: Machine) needs { std.Unsafe, Host } {
+    if !m.jit.on { return }
     m.jit.used = m.jit.first
     m.jit.blocks.clear()
     m.jit.source.clear()
