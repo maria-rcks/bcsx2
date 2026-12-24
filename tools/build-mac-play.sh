@@ -19,7 +19,7 @@ here=${BCSX2:-$w/here}
 own=$!
 blood --db "${MAC_STORE:-$w/store}" build --target macos-arm64 --emit ir -o "$w/ir" >/dev/null
 tools/mac-objects.sh "$w/ir" "$out/o"
-cp src/app/mac.m "$out/"
+cp src/app/mac.m src/app/library.m "$out/"
 wait $own
 mkdir -p "$out/programs"
 for t in "${tapes[@]}"; do
@@ -40,7 +40,7 @@ cat > "$out/run.sh" <<'END'
 # how long the cores and the card need. The last line is the result.
 cd "$(dirname "$0")" || exit 1
 renice -n 5 $$ >/dev/null 2>&1
-clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m o/*.o -lobjc -o bcsx2 -framework Foundation -framework AppKit \
+clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m library.m o/*.o -lobjc -o bcsx2 -framework ImageIO -framework Foundation -framework AppKit \
   -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers || { echo "RESULT: it could not be linked"; exit 2; }
 SECONDS=0; same=0; bad=0
 for z in tapes/*.tape.gz; do [ -f "${z%.gz}" ] || gunzip -k "$z"; done

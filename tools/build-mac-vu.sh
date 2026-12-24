@@ -15,7 +15,7 @@ rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 tests/vu/run.sh source "$w/src"
 NAMED=vu tools/blood-ir.sh macos-arm64 "$w/ir" "${MAC_STORE:-}" "$w/src"
 tools/mac-objects.sh "$w/ir" "$out/parts"
-cp src/app/mac.m "$out/"
+cp src/app/mac.m src/app/library.m "$out/"
 cp "${files[@]}" "$out/programs/"
 grep -v '^#' tests/vu/seeds | awk '{print $1, $2, $3}' > "$out/seeds"
 echo "$(basename "${files[0]}")" > "$out/load"
@@ -24,7 +24,7 @@ cat > "$out/run.sh" <<'END'
 # At most 40 s. The speed is measured at normal priority, alone and in a few seconds, because at a low one
 # macOS may use a slow core. Everything after it runs at low priority. The last line is the result.
 cd "$(dirname "$0")" || exit 2
-[ -x bcsx2 ] || clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m parts/*.o -lobjc -o bcsx2 -framework Foundation -framework AppKit \
+[ -x bcsx2 ] || clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m library.m parts/*.o -lobjc -o bcsx2 -framework ImageIO -framework Foundation -framework AppKit \
   -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers || { echo "RESULT: it could not be linked"; exit 2; }
 SECONDS=0
 rm -rf out; mkdir out
