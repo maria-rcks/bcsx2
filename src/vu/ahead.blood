@@ -18,7 +18,7 @@
 /// The main thread never goes past a time for which it doesn't know what VU1 does. So nothing depends on which thread is faster.
 namespace bcsx2
 
-// The shared memory. The number of the last job, the lock and the bell are where front.blood has them for its stream.
+// The shared memory. The number of the last job and what wakes the thread are where front.blood has them for its stream.
 /// How many bytes of notes there are, up to when nothing else happens, the last finished job, and whether the thread can work.
 const V_NOTED: u64 = 2048
 const V_REACHED: u64 = 2176
@@ -77,8 +77,7 @@ const VU1_STEP: u64 = 512
 pub fn vu1_open(count: bool) -> u64 needs { std.Unsafe, Host } {
     let room = Host.map(0, V_SIZE, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
     if room == std.u64.MAX { return 0 }
-    let _ = Host.lock_init(room + P_LOCK, 0)
-    let _ = Host.bell_init(room + P_BELL, 0)
+    nap_open(room + P_NAP)
     poke32(room + V_COUNTS + 64, if count { 1 } else { 0 })
     room
 }

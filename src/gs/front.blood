@@ -14,9 +14,8 @@ namespace bcsx2
 const P_HEAD: u64 = 0
 const P_TAIL: u64 = 128
 const P_CLOSED: u64 = 256
-const P_ASLEEP: u64 = 384
-const P_LOCK: u64 = 512
-const P_BELL: u64 = 640
+/// As `NAP` in team.blood.
+const P_NAP: u64 = 576
 /// The number of the last order that was answered, and how many fields are through.
 const P_ANSWER: u64 = 768
 const P_FIELDS: u64 = 776
@@ -44,8 +43,7 @@ const F_RESCALE: u32 = 11
 pub fn front_open(count: bool) -> u64 needs { std.Unsafe, Host } {
     let pipe = Host.map(0, P_DATA + P_SIZE, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
     if pipe == std.u64.MAX { return 0 }
-    let _ = Host.lock_init(pipe + P_LOCK, 0)
-    let _ = Host.bell_init(pipe + P_BELL, 0)
+    nap_open(pipe + P_NAP)
     poke32(pipe + P_COUNTED + 512, if count { 1 } else { 0 })
     pipe
 }
@@ -55,14 +53,7 @@ pub fn front_close(pipe: u64) needs { std.Unsafe, Host } {
     show(pipe + P_CLOSED, 1)
     front_wake(pipe)
 }
-fn front_wake(pipe: u64) needs { std.Unsafe, Host } {
-    // Either this sees the sleeper, or the sleeper sees the new number before it lies down.
-    std.sync.fence(.SeqCst)
-    if peek32(pipe + P_ASLEEP) == 0 { return }
-    let _ = Host.lock(pipe + P_LOCK)
-    let _ = Host.ring(pipe + P_BELL)
-    let _ = Host.unlock(pipe + P_LOCK)
-}
+fn front_wake(pipe: u64) needs { std.Unsafe, Host } { nap_over(pipe + P_NAP) }
 @inline fn seen_far(at: u64) -> u64 needs { std.Unsafe } {
     let x = peek64(at)
     std.sync.fence(.Acquire)
@@ -335,12 +326,12 @@ fn front_next(pipe: u64, old: u64, spin: u32) -> u64 needs { std.Unsafe, Host } 
         let now = seen_far(pipe + P_HEAD)
         if now != old || peek32(pipe + P_CLOSED) != 0 { return now }
     }
-    let _ = Host.lock(pipe + P_LOCK)
-    poke32(pipe + P_ASLEEP, 1)
-    std.sync.fence(.SeqCst)
-    while peek64(pipe + P_HEAD) == old && peek32(pipe + P_CLOSED) == 0 { let _ = Host.wait(pipe + P_BELL, pipe + P_LOCK) }
-    poke32(pipe + P_ASLEEP, 0)
-    let _ = Host.unlock(pipe + P_LOCK)
+    while true {
+        nap_begins(pipe + P_NAP)
+        if peek64(pipe + P_HEAD) != old || peek32(pipe + P_CLOSED) != 0 { break }
+        nap(pipe + P_NAP)
+    }
+    poke32(pipe + P_NAP, 0)
     seen_far(pipe + P_HEAD)
 }
 /// Draws what comes through the stream, until it is closed.

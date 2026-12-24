@@ -80,12 +80,16 @@ pub struct GsPort {
     pub listing: bool = false
     pub dots: Vec<(i32, i32, u32)> = []
     /// The uploads on the ring that may not be in the graphics memory yet, for palettes: number `ring_first` up to `ring_uploads`,
-    /// and for each page one more than the newest that reaches it. `ring_lost` when there were too many to note.
+    /// counted without end. `ring_lost` when there were too many to note. Everything up to order `through` is done.
     pub on_ring: Vec<Sent> = []
-    pub ring_first: u32 = 0
-    pub ring_uploads: u32 = 0
+    pub ring_first: u32 = 1
+    pub ring_uploads: u32 = 1
     pub ring_lost: bool = false
-    pub sent_to: [u32; 512] = [0; 512]
+    pub through: u32 = 0
+    /// For each block the newest upload that writes into it, and where that is noted. The notes lead on to the ones before.
+    pub block_last: Vec<(u32, u32)> = []
+    pub touches: Vec<Touch> = []
+    pub touched_all: u32 = 0
     /// For each page, how many orders there were when a primitive last wrote to it.
     pub drawn_at: [u32; 512] = [0; 512]
     /// Jobs on the ring so far, and how many the slowest worker has surely done.
@@ -181,7 +185,11 @@ pub fn GsPort.field(mut g: GsPort, n: u64) needs { std.Unsafe, Host } {
     if g.pipe == 0 && g.tally.on {
         g.tally.n[T_COUNTING_DRAWING] += time_to_count(mut g.counted)
         if g.card { for i in 0u64..3u64 { g.tally.n[T_CARD_PASSES + i] = peek64(g.team + CARD_DID + i * 8) } }
-        if g.card { g.tally.n[T_CARD_BEHIND] = peek64(g.team + CARD_BEHIND) }
+        if g.card {
+            g.tally.n[T_CARD_BEHIND] = peek64(g.team + CARD_BEHIND)
+            g.tally.n[T_CARD_BEHIND + 1] = peek64(g.team + CARD_COUNTED)
+            poke32(g.team + CARD_COUNTS, 1)
+        }
     }
 }
 

@@ -61,8 +61,10 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
     let how = g.r[0x1c]
     let bw = if straight { (how & 0x3f).to_u32() } else { 1 }
     let p = c.pages(from, bw, if straight { ((how >> 12) & 0x3ff).to_u32() } else { 15 })
-    // Which of its blocks lie in the team's room, a bit for each.
+    // Which of its blocks lie in the team's room, a bit for each, and which in the data of an upload.
     let apart: u32 = 0
+    let in_data: u32 = 0
+    let data: [(u64, u64); 4] = [(0u64, 0u64); 4]
     let size = c.block_size()
     if g.in_use((p.0, p.1 + 16), false) {
         // Mostly something else in its pages is on the ring, or it was just uploaded. Neither needs a wait.
@@ -70,15 +72,21 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
         let k: u32 = 0
         while known && k < (if n == 256 { 256 / (size.0 * size.1) } else { 1 }) {
             let block = (c.at(c.row(from, bw, ((k * size.0) >> 4) * size.1), (k * size.0) & 15) >> (c.units - 14)) & 0x3fff
-            match g.block_after(block, g.team + PALETTE_ROOM + k.to_u64() * 256) {
+            let room = g.team + PALETTE_ROOM + k.to_u64() * 256
+            match g.block_after(if c.bits == 24 { 0xff } else { c.psm }, block, room) {
                 0 => known = false
                 1 => {}
+                3 => {
+                    in_data |= 1u32 << k
+                    data[k.to_u64()] = (peek64(room), peek64(room + 8))
+                }
                 _ => apart |= 1u32 << k
             }
             k += 1
         }
         if !known {
             apart = 0
+            in_data = 0
             g.tally.add(if straight { T_PALETTE_ROWS } else if g.drawn_at[((from >> 5) & 511).to_u64()] != 0 { T_PALETTE_DRAWN } else { T_PALETTE_SENT }, 1)
             g.why = T_WAIT_PALETTE
             g.catch_up()
@@ -97,9 +105,15 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
             x = (i & 7) | ((i >> 1) & 8)
             y = ((i >> 4) & 14) | ((i >> 3) & 1)
         }
-        let at = c.at(c.row(from, bw, y), x)
-        let k = if apart == 0 { 0 } else { (y / size.1) * (16 / size.0) + x / size.0 }
-        let color = if ((apart >> k) & 1) != 0 { c.get(g.team + PALETTE_ROOM + k.to_u64() * 256, at & ((1u32 << (c.units - 14)) - 1)) } else { c.get(g.vram, at) }
+        let k = if (apart | in_data) == 0 { 0 } else { (y / size.1) * (16 / size.0) + x / size.0 }
+        let color: u32 = 0
+        if ((in_data >> k) & 1) != 0 {
+            let here = data[k.to_u64()].0 + (y & (size.1 - 1)).to_u64() * data[k.to_u64()].1
+            color = if c.bits == 16 { peek16(here + (x & (size.0 - 1)).to_u64() * 2).to_u32() } else { peek32(here + (x & (size.0 - 1)).to_u64() * 4) }
+        } else {
+            let at = c.at(c.row(from, bw, y), x)
+            color = if ((apart >> k) & 1) != 0 { c.get(g.team + PALETTE_ROOM + k.to_u64() * 256, at & ((1u32 << (c.units - 14)) - 1)) } else { c.get(g.vram, at) }
+        }
         let to = first + i
         if c.bits == 16 { g.clut[(to & 511).to_u64()] = color.to_u16() } else {
             g.clut[(to & 255).to_u64()] = color.to_u16()
