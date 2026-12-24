@@ -32,14 +32,20 @@ static int where(int id) {
 	return ReferModuleStatus(id, &s) == 0 ? (int)s.text_addr : 0;
 }
 
+// The global pointer that this code was started with, and the module's own.
+extern char _gp[];
+static inline unsigned gp(void) { unsigned x; __asm__ volatile("move %0, $28" : "=r"(x)); return x; }
+
 int _start(int argc, char **argv) {
 	int res = 0, r, all, ids[64];
+	unsigned mine = gp();
 
 	int one = LoadModule(PART("part1.irx"));
 	SAY("a module is loaded and not started", one > 0 && is(one, "tmod1", 0x101, 1));
 	SAY("so it can't be stopped", StopModule(one, 0, 0, &res) == -207);
 	r = StartModule(one, "path", 8, "one\0two", &res);
 	SAY("then it is started, and can be removed", r == one && res == 2 && is(one, "tmod1", 0x101, 0x13));
+	SAY("a module begins with its own global pointer, and keeps it when it starts another", mine == (unsigned)_gp && gp() == mine);
 	SAY("not twice", StartModule(one, "path", 0, 0, &res) == -206);
 	SAY("and not removed while it runs", UnloadModule(one) == -210);
 	*(unsigned *)&late = 0x41e00000;

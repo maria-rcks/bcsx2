@@ -194,8 +194,37 @@ fn Machine.lib_ioman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             m.iop_ret(0)
             if at != 0 { m.iop_run(m.iop_word(m.iop_word(at + 16) + 4), [at, 0, 0, 0], Frame { after: .Answer }) }
         }
+        31 => m.io_devctl(a)
         _ => m.iop_unknown(17, n)
     }
+}
+
+/// `devctl`: an order to a device itself, with data in both directions. Drivers of the newer kind have a function for it. Ours
+/// have none, so the page says which order it was.
+@overflow(wrap)
+fn Machine.io_devctl(mut m: Machine, a: [u32; 4]) needs { std.Unsafe, Host } {
+    let sp = m.iop.cpu.r[29]
+    let .Some((device, unit, _rest)) = path_parts(m.iop_text(a[0], 255)) else { return m.iop_ret(err(19)) }
+    let .Some(d) = m.iop.k.device_at(device) else {
+        m.miss("iop.device.$device")
+        return m.iop_ret(err(19))
+    }
+    let at = m.iop.k.devices[d].at
+    if m.iop.k.devices[d].kind != .Module || (m.iop_word(at + 4) & 0x10000000) == 0 {
+        m.miss("iop.devctl $device ${hex(a[1])}")
+        return m.iop_ret(err(22))
+    }
+    let i = m.iop.k.free_file()
+    if i == 0 { return m.iop_ret(err(24)) }
+    let guest = m.memory_take(1, 16, 0)
+    for (k, x) in [(0u32, 0u32), (4u32, unit), (8u32, at), (12u32, 0u32)] { m.iop_set_word(guest + k, x) }
+    m.iop.k.files[i] = OpenFile { kind: .Module, used: true, guest, list: [] }
+    // The last three lie on the stack, in the 32 bytes that `iop_run` takes.
+    m.iop_set_word(sp - 16, a[3])
+    m.iop_set_word(sp - 12, m.iop_word(sp + 16))
+    m.iop_set_word(sp - 8, m.iop_word(sp + 20))
+    let name = a[0] + (m.iop_text(a[0], 255).find(":") ?? 0).to_u32() + 1
+    m.iop_run(m.iop_word(m.iop_word(at + 16) + 23 * 4), [guest, name, a[1], a[2]], Frame { after: .Driver, a: 23, b: i.to_u32(), c: 1 })
 }
 
 /// What a driver of a module answered to operation `f.a` on file `f.b`.

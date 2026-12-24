@@ -28,6 +28,8 @@ pub struct IopThread {
     entry: u32 = 0
     stack: u32 = 0
     stack_size: u32 = 0
+    /// The global pointer of whoever made it.
+    gp: u32 = 0
     first_priority: u32 = 0
     priority: u32 = 0
     waits_on: u32 = 0
@@ -166,7 +168,7 @@ pub fn Machine.thread_create(mut m: Machine, attr: u32, option: u32, entry: u32,
     if stack == 0 { return err(400) }
     let _ = Host.fill(m.mem.iop + stack.to_u64(), 0xff, whole.to_u64())
     let id = m.iop.k.new_id()
-    let t = IopThread { id, status: T_DORMANT, attr, option, entry, stack, stack_size: whole, first_priority: priority, frames: [] }
+    let t = IopThread { id, status: T_DORMANT, attr, option, entry, stack, stack_size: whole, gp: m.iop.cpu.r[28], first_priority: priority, frames: [] }
     for i in 1..m.iop.k.threads.len() {
         if m.iop.k.threads[i].status == 0 {
             m.iop.k.threads[i] = move t
@@ -185,6 +187,7 @@ pub fn Machine.thread_begin(mut m: Machine, i: u64, a0: u32, a1: u32, room: u32)
     c.r[4] = a0
     c.r[5] = a1
     c.r[29] = (m.iop.k.threads[i].stack + m.iop.k.threads[i].stack_size - room - 0x28) & 0xfffffff8
+    c.r[28] = m.iop.k.threads[i].gp
     c.r[30] = c.r[29]
     c.r[31] = m.iop_stub(0, CALL_THREAD_END)
     m.iop.k.threads[i].saved = c

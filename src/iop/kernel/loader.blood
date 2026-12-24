@@ -408,12 +408,15 @@ pub fn Machine.module_start(mut m: Machine, id: u32, path: str, args: [u8], resu
     if (flags & 15) != M_LOADED { return m.iop_ret(err(206)) }
     m.module_set_flags(info, (flags & 0xfff0) | M_STARTING)
     let (count, at) = m.module_args(path, args)
-    m.iop_run(m.iop.k.modules[i].entry, [count, at, 0, info], Frame { after: .Module, a: id, b: result, c: at })
+    m.iop_run(m.iop.k.modules[i].entry, [count, at, 0, info], Frame { after: .Module, a: id, b: result, c: at, d: m.iop.cpu.r[28] })
+    // Its own global pointer, for its functions and for the threads that it makes.
+    m.iop.cpu.r[28] = m.iop_word(info + 20)
 }
 
 /// A module's start function is back. With an odd answer the module doesn't stay.
 @overflow(wrap)
 fn Machine.module_started(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe, Host } {
+    m.iop.cpu.r[28] = f.d
     let _ = m.memory_give(f.c)
     if f.b != 0 { m.iop_set_word(f.b, x) }
     m.iop_ret(f.a)
@@ -827,6 +830,7 @@ pub fn Machine.iop_start_alone(mut m: Machine, d: [u8], path: str) -> bool needs
     m.iop.k.alone = t
     let k = m.iop.k.thread(t)
     if k == 0 { return false }
+    m.iop.k.threads[k].gp = m.iop_word(m.iop.k.modules[i].info + 20)
     let name = m.memory_take(1, 0x100, 0)
     m.iop_put(name + 8, path)
     m.iop_set_word(name, name + 8)

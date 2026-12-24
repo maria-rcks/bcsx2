@@ -155,6 +155,7 @@ fn in_words(what: str) -> (u64, str) {
     }
     if what.starts_with("video.mode ") { return (3, "the video mode ${video_name((std.num.parse_u64(what.split(" ")[1]) ?? 0).to_u32())}") }
     if what.starts_with("sif.bind.") { return (1, "the server of ${server_name(what[9..])} (${what[9..]}), which wasn't there") }
+    if what.starts_with("iop.devctl ") { return (2, "the order ${what.split(" ")[2]} to the device ${what.split(" ")[1]} itself") }
     if what == "ee.deci2" { return (0, "the channel to a developer's machine, over which programs report mistakes") }
     if what.starts_with("fifo.") {
         let device = match what[5..13] { "10004000" => "vector unit 0", "10005000" => "vector unit 1", "10006000" => "the graphics chip", _ => "the video decoder" }

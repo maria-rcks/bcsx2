@@ -370,7 +370,9 @@ fn Machine.image_module(mut m: Machine, name: str) -> bool needs { std.Unsafe, H
     m.module_set_flags(m.iop.k.modules[k].info, M_STARTED)
     let t = m.thread_create(0x02000000, 0, entry, 0x1000, 8)
     let (count, at) = m.module_args("rom0:$name", [])
-    m.thread_begin(m.iop.k.thread(t), count, at, 0)
+    let place = m.iop.k.thread(t)
+    m.iop.k.threads[place].gp = m.iop_word(m.iop.k.modules[k].info + 20)
+    m.thread_begin(place, count, at, 0)
     m.schedule_iop()
     true
 }
