@@ -20,7 +20,11 @@ pub struct Vif {
     pub stat: u32 = 0
     pub err: u32 = 0
     pub mark: u32 = 0
-    pub cycle: u32 = 0
+    /// How many lines of each write cycle take data (bits 0 to 7), and how long it is (from bit 8). No document says what a console
+    /// has here when a program begins, and a reset doesn't change it. But the console's own start has used the interface before,
+    /// and there are games that unpack data before they set this. With any two equal numbers that works line by line. 0 would be
+    /// a cycle of 256 without data, as a console's results for STCYCL show.
+    pub cycle: u32 = 0x101
     pub mode: u32 = 0
     /// Vectors, words or quadwords left.
     pub num: u32 = 0

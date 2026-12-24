@@ -57,6 +57,18 @@ static int pairs(int c) {
 	if (code == (FLUSH | BIT)) VIF1_FBRST = 8; else if (++others == 2) { others = 0; CH(2, 0x10) = (unsigned)third; CH(2, 0x20) = 2; CH(2, 0) = 0x101; VIF1_FBRST = 8; }
 	ExitHandler(); return 0;
 }
+// Before any STCYCL, as a program begins. Then a cycle of 0, which means 256: only its first lines take data.
+#define STCYCL(cl, wl) (0x01000000u | (wl) << 8 | (cl))
+#define UNPACK(n) (0x6c000000u | (n) << 16)
+static void unpacks(void) {
+	volatile unsigned *q = VU1_DATA; clean();
+	line(0, 0, 0, UNPACK(2)); line(0x45000000, 2, 3, 4); line(5, 6, 7, 0x45000008); line(MARK(9), 0, 0, 0); send(); rest(2000);
+	SAY("an UNPACK before any STCYCL takes its data", q[0] == 0x45000000 && q[3] == 4 && q[4] == 5 && q[7] == 0x45000008 && VIF1_MARK == 9 && !(VIF1_STAT & 0x2000));
+	clean(); line(0, 0, STCYCL(2, 0), UNPACK(4)); line(11, 12, 13, 14); line(21, 22, 23, 24); line(MARK(10), STCYCL(1, 1), 0, 0); send(); rest(2000);
+	SAY("a write cycle of 0 is one of 256, and fills", q[0] == 11 && q[4] == 21 && q[8] == 21 && q[15] == 24 && VIF1_MARK == 10);
+	clean(); line(0, 0, 0, UNPACK(2)); line(31, 32, 33, 34); line(41, 42, 43, 44); line(MARK(11), 0, 0, 0); send(); rest(2000);
+	SAY("a reset leaves the cycle as it is", q[0] == 31 && q[4] == 41 && VIF1_MARK == 11);
+}
 static void interrupts(void) {
 	int id = AddIntcHandler(5, note, 0); EnableIntc(5);
 	clean(); line(MARK(5) | BIT, 0, 0, MARK(6)); send(); rest(2000);
@@ -124,6 +136,7 @@ int main(void) {
 	q[0] = 0x8001; q[1] = 0x10000000; q[2] = 0xe; q[3] = 0; q[4] = 1; q[5] = 1; q[6] = 0x60; q[7] = 0; __asm__ volatile("sync.l");
 	GS_CSR = 1; clear(); CTC2(0x400, 28, ".ni"); CTC2(32, 31, ".ni"); rest(2000);
 	SAY("a packet right before the stop still goes out", rang[1] == 1 && (GS_CSR & 1));
+	unpacks();
 	interrupts();
 	return over();
 }

@@ -264,6 +264,7 @@ pub fn Machine.gif_read(mut m: Machine, address: u32) -> u32 {
 }
 pub fn Machine.gif_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe, Host } {
     m.gs.at_time(m.cpu.cycles)
+    if (address & 0xff) == 0 { m.vif_note("GIF_CTRL is written, from", x, m.cpu.pc) }
     m.gs.gif.write(address, x)
     if (address & 0xff) == 0 && (x & 1) != 0 { m.gs.kicked = [] }
     if m.gs.tape.on { m.gs.tape.interface(address, x) }
