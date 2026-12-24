@@ -5,7 +5,7 @@
 ## How it works
 
 - **Plan first** (`plan.blood`). A block is planned for its address and for what is still on its way in the pipelines when it begins, packed into two numbers (`VuShape`). From that, every wait, the arrival of Q and P, and which flags an instruction sees are fixed. So the same instructions can be several blocks, and a jump goes straight to the one that fits.
-- **Arithmetic** (`emit.blood`). Sums and products of four floats, exact to the bit: the adder's cut with shifts per field, or on arm64 with `frintz` after moving both numbers by a power of two, and the multiplier's lost carry in a shared routine that is only called when the low bits of the product allow one. COP2 in the main processor's blocks uses the same code.
+- **Arithmetic** (`emit.blood`). Sums and products of four floats, exact to the bit: the adder's cut with shifts per field, or on arm64 with `frintz` after moving both numbers by a power of two, and the multiplier's lost carry in a shared routine that is only called when the low bits of the product allow one. COP2 in the main processor's blocks uses the same code. On arm64 the units' own programs keep the rare parts away from what every calculation runs: a product that may have lost a carry goes to the end of the block and back, and zeros that come from zeros don't count as numbers that need a second look.
 - **Division and roots** in a shared routine with the results of `f_quotient` and `f_root`. It starts from the host's exact quotient or root and goes back from the last digit (`docs/floats.md`).
 - **Registers** of the units stay in host registers across a block.
 - **Flags** of an instruction are kept as its result in one of 8 slots, and turned into bits when something reads them or the block ends.

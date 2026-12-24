@@ -580,8 +580,8 @@ fn VuWork.function(mut w: VuWork, op: u32, free: u32, state: VuSide) {
         for f in 1u32..count {
             w.a.q_mov(0, 2)
             w.a.q_words(1, VW_OLD, [f, f, f, f])
-            w.a.vu_sum(cpu, 0)
-            w.a.vu_check(cpu, 1, true, 0, mut w.made)
+            w.a.vu_sum(cpu, 0, false)
+            w.a.vu_check(cpu, 1, true, 0, 0, mut w.made)
         }
         w.a.vu_field(t0, 2, 0)
     }
