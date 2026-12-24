@@ -757,6 +757,9 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
     let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
     // Cycles at which each step could have begun without waiting: the interpreter waits itself.
     let free: u32 = 0
+    let start = m.jit.base + m.jit.used
+    let unit = if which == 0 { "vu0" } else { "vu1" }
+    let since: u64 = 0
     for i in 0..plan.steps.len() {
         let s = plan.steps[i]
         let immediate = (s.upper >> 31) != 0
@@ -791,11 +794,23 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
         // A branch right behind may ask for the old value, or the next block.
         k.keeps_old = i + 1 == plan.steps.len() || plan.steps[i + 1].late != 0
         if !immediate && (s.lower >> 31) != 0 && (s.lower & 63) >= 0x3c && vu_is_function(special(s.lower)) { k.function(s.lower, free, state) }
+        if m.jit.mapped {
+            m.jit.note(start + since, start + k.a.here().to_u64(), "${unit}_flags")
+            since = k.a.here().to_u64()
+        }
         k.upper(s, free, state)
+        if m.jit.mapped {
+            m.jit.note(start + since, start + k.a.here().to_u64(), "${unit}_upper")
+            since = k.a.here().to_u64()
+        }
         if immediate {
             k.a.imm(k.r(1), s.lower.to_u64())
             k.a.put32(k.r(1), VU_I)
         } else { k.lower(s) }
+        if m.jit.mapped {
+            m.jit.note(start + since, start + k.a.here().to_u64(), "${unit}_lower")
+            since = k.a.here().to_u64()
+        }
         free = s.at + 1
     }
     let last = plan.steps[plan.steps.len() - 1]
@@ -846,6 +861,10 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
         let _ = k.a.jump()
     }
     let _ = first_join
+    if m.jit.mapped {
+        m.jit.note(start + since, start + k.a.here().to_u64(), "${unit}_end")
+        since = k.a.here().to_u64()
+    }
     for (from, back, mask) in std.mem.take(mut k.made.carries) {
         let here = k.a.here()
         k.a.aim(from, here)
@@ -881,6 +900,7 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
         }
         k.leave(spent, VN_INTERPRET | (n << 8), mut ends)
     }
+    if m.jit.mapped { m.jit.note(start + since, start + k.a.here().to_u64(), "${unit}_far") }
     let bytes = std.mem.take(mut k.a.out)
     for e in ends {
         let here = at + e.to_u64()

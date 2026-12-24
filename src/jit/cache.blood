@@ -44,6 +44,9 @@ pub struct Jit {
     entry: u64 = 0
     second: u64 = 0
     mode: u64 = 0
+    /// For `--map`: which part of the translation the code at each place is, as its start, its end and a name.
+    pub mapped: bool = false
+    pub map: Vec<(u64, u64, str)> = []
     find: u64 = 0
     lost: u64 = 0
     /// The same for four floats at once, `vu_carry_routine`.
@@ -177,6 +180,18 @@ pub fn Machine.jit_open(mut m: Machine, faults: bool) -> bool needs { std.Unsafe
     true
 }
 
+/// Notes for `--map` what the code from `from` to `to` is.
+fn Jit.note(mut j: Jit, from: u64, to: u64, what: str) { if j.mapped && to > from { j.map.push((from, to, what.clone())) } }
+/// All those notes, one in a line. They hold no code and nothing of the program that runs.
+pub fn Machine.map_lines(m: Machine) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let j = m.jit
+    let first = "${hex((j.base >> 32).to_u32())}${hex(j.base.to_u32())} ${hex((j.end >> 32).to_u32())}${hex(j.end.to_u32())} enter\n${hex((j.end >> 32).to_u32())}${hex(j.end.to_u32())} ${hex((j.lost >> 32).to_u32())}${hex(j.lost.to_u32())} leave_and_find\n${hex((j.lost >> 32).to_u32())}${hex(j.lost.to_u32())} ${hex(((j.base + j.first) >> 32).to_u32())}${hex((j.base + j.first).to_u32())} routines\n"
+    out.push_str(first)
+    for x in j.map { out.push_str("${hex((x.0 >> 32).to_u32())}${hex(x.0.to_u32())} ${hex((x.1 >> 32).to_u32())}${hex(x.1.to_u32())} ${x.2}\n") }
+    out
+}
+
 /// Sets this thread's float mode to that of translated code, and returns the old one, or 0 when there is no such code. Until
 /// `jit_mode_ends` nothing on this thread may calculate with floats, except translated code. Here only the graphics chip does.
 fn Machine.jit_mode(mut m: Machine) -> u64 needs { Host } {
@@ -306,6 +321,7 @@ fn Machine.code_for(mut m: Machine, pc: u32) -> u64 needs { std.Unsafe, Host, Ca
     let source = m.jit.source.len().to_u32()
     for i in 0u32..t.words { m.jit.source.push(words[i.to_u64()]) }
     m.jit.blocks.push(Translation { pc, words: t.words, source, code: at })
+    m.jit.note(at, m.jit.base + m.jit.used, "main_processor")
     m.jit.by_pc.insert(pc, n + 1)
     m.jit.translated += 1
     at

@@ -34,6 +34,7 @@ const HELP: str = """
       --rest-at N  after N pictures in the window, wait for a second as if it were minimised
       --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac. In a window it does anyway, and the menu changes it
+      --map FILE   write at the end which part of the translation lies at which address, for profiles
       --pace LIST  for measuring: spin=N,batch=BYTES,orders=N,commits=few|many,late=US,group=none|time|work,main=time|long|interactive|fixed,drawing=CLASS,card=CLASS,builder=CLASS
       --one-thread keep all of the graphics' preparation on the main thread
       --hands N    let the processor draw, with N more cores. 3 without it
@@ -68,6 +69,7 @@ pub struct Options {
     odd_pace: str = ""
     times: str = ""
     counts: str = ""
+    map: str = ""
     hands: u32 = USUAL_HANDS
     metal: bool = false
     /// The processor should draw, also in a Mac's window.
@@ -101,7 +103,7 @@ fn options(args: Vec<str>) -> Options {
         if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more {
             o.hands = (std.num.parse_u64(next) ?? 0).to_u32()
             o.cores = true
-        } else if args[i] == "--pace" && more {
+        } else if args[i] == "--map" && more { o.map = next } else if args[i] == "--pace" && more {
             let (pace, odd) = sharing_from(next)
             o.pace = pace
             o.odd_pace = odd
@@ -236,6 +238,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     }
     if !o.interpret && !m.jit_open(true) { std.sys.Stdio.eprintln("bcsx2: ${m.jit.refused}, error ${last_error()}, so this will be slow") }
     m.jit.single = o.single
+    m.jit.mapped = !o.map.is_empty()
     if o.compare {
         let .Some(second) = Mem.open(mut why) else {
             std.sys.Stdio.eprintln("bcsx2: the system gave no memory for the second console: $why")
@@ -407,6 +410,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     }
     if !o.tape.is_empty() { save(o.tape, m.gs.tape.data) }
     if !o.times.is_empty() { save(o.times, spent_lines(rows)) }
+    if !o.map.is_empty() { save(o.map, m.map_lines()) }
     if !o.counts.is_empty() {
         save(o.counts, std.bytes.of_str(counts))
         std.sys.Stdio.eprintln(m.most_called())
