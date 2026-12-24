@@ -198,6 +198,16 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
             p.left -= run
             i += run
         } else if p.kind == 0 {
+            if g.pipe != 0 && p.next == 0 {
+                let whole = (n - i) / p.count
+                let rounds = if whole < p.left { whole } else { p.left }
+                if rounds > 0 && g.walk_triangles(here, p.list, p.count, rounds) {
+                    i += rounds * p.count
+                    p.left -= rounds
+                    if p.left == 0 && p.last { p.open = false }
+                    continue
+                }
+            }
             let lo = peek64(here)
             let hi = peek64(here + 8)
             let reg = ((p.list >> (p.next * 4)) & 15).to_u32()

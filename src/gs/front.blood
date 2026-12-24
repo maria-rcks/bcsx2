@@ -205,6 +205,109 @@ fn GsPort.settle_light(mut g: GsPort) {
     g.draw.off_y = field(offset, 32, 16).to_i32()
 }
 
+/// Which registers a tag may have for `walk_triangles`: colors, texture coordinates, fog and corners. The others change what the
+/// next triangle is, or say something.
+const WALKS: u32 = 0x843e
+
+/// `rounds` times the `count` registers in `list` for triangles, of which only the time counts here: where the corners are, whether
+/// they draw, and when each 16 bytes came. The rest of each corner is for the other chip, and stays as it was in this one. False
+/// when the tag has something else in it, and then nothing has happened.
+///
+/// The same as `arrive`, `vertex` and `triangle_takes` for each, with everything that can't change meanwhile worked out once.
+@overflow(wrap)
+fn GsPort.walk_triangles(mut g: GsPort, at: u64, list: u64, count: u32, rounds: u32) -> bool needs { std.Unsafe } {
+    let kind = (g.r[0] & 7).to_u32()
+    if kind < 3 || kind > 5 { return false }
+    for k in 0u32..count { if ((WALKS >> ((list >> (k * 4)) & 15).to_u32()) & 1) == 0 { return false } }
+    if g.stale { g.settle_light() }
+    let textured = (g.draw.mode & TEXTURED) != 0
+    let shortest = if textured { TEXTURED_TRIANGLE } else { TRIANGLE }
+    let d_left = g.draw.left
+    let d_right = g.draw.right
+    let d_top = g.draw.top
+    let d_bottom = g.draw.bottom
+    let off_x = g.draw.off_x
+    let off_y = g.draw.off_y
+    let ax = g.queue[0].x.to_i32() - off_x
+    let ay = g.queue[0].y.to_i32() - off_y
+    let bx = g.queue[1].x.to_i32() - off_x
+    let by = g.queue[1].y.to_i32() - off_y
+    let queued = g.queued
+    let arrived = g.arrived
+    let clock = g.clock
+    let begun = g.begun
+    let arrivals = g.arrivals
+    let prims: u64 = 0
+    let here = at
+    for _round in 0u32..rounds {
+        let regs = list
+        for _k in 0u32..count {
+            arrived += GS_CYCLE
+            if clock < arrived { clock = arrived }
+            g.passed[arrivals & (AHEAD - 1)] = clock
+            arrivals += 1
+            let reg = (regs & 15).to_u32()
+            regs >>= 4
+            if reg == 4 || reg == 5 {
+                let place = peek64(here)
+                let cx = (place & 0xffff).to_i32() - off_x
+                let cy = ((place >> 32) & 0xffff).to_i32() - off_y
+                if queued == 0 {
+                    ax = cx
+                    ay = cy
+                    queued = 1
+                } else if queued == 1 {
+                    bx = cx
+                    by = cy
+                    queued = 2
+                } else {
+                    if (peek32(here + 12) & 0x8000) == 0 {
+                        prims += 1
+                        let area = (bx - ax).to_i64() * (cy - ay).to_i64() - (cx - ax).to_i64() * (by - ay).to_i64()
+                        let pixels = (if area < 0 { 0 - area } else { area }).to_u64() >> 9
+                        let left = up(least(ax, bx, cx))
+                        let right = up(greatest(ax, bx, cx))
+                        let top = up(least(ay, by, cy))
+                        let bottom = up(greatest(ay, by, cy))
+                        let across = (if right - 1 < d_right { right - 1 } else { d_right }) - (if left > d_left { left } else { d_left }) + 1
+                        let rows = (if bottom - 1 < d_bottom { bottom - 1 } else { d_bottom }) - (if top > d_top { top } else { d_top }) + 1
+                        if across <= 0 || rows <= 0 {
+                            pixels = 0
+                            rows = 0
+                        } else if across < right - left || rows < bottom - top {
+                            pixels = (pixels * ((across.to_u64() << 8) / (right - left).to_u64())) >> 8
+                            pixels = (pixels * ((rows.to_u64() << 8) / (bottom - top).to_u64())) >> 8
+                        }
+                        let time = if textured { pixels * TEXTURED_PIXEL } else { pixels * PIXEL + rows.to_u64() * TRIANGLE_ROW }
+                        begun = clock
+                        clock += if time < shortest { shortest } else { time }
+                    }
+                    if kind == 3 { queued = 0 } else {
+                        if kind == 4 {
+                            ax = bx
+                            ay = by
+                        }
+                        bx = cx
+                        by = cy
+                    }
+                }
+            }
+            here += 16
+        }
+    }
+    g.queue[0].x = (ax + off_x).to_u32()
+    g.queue[0].y = (ay + off_y).to_u32()
+    g.queue[1].x = (bx + off_x).to_u32()
+    g.queue[1].y = (by + off_y).to_u32()
+    g.queued = queued
+    g.arrived = arrived
+    g.clock = clock
+    g.begun = begun
+    g.arrivals = arrivals
+    g.count.prims += prims
+    true
+}
+
 // ---- The other thread
 
 /// Tells the main thread how it stands here.
