@@ -1085,6 +1085,20 @@ fn Machine.vu_steps(mut m: Machine, steps: u64, until: u64) -> Option<Halt> need
     .None
 }
 
+/// One visit whose block then runs in the interpreter too, from the same state. By itself, because room for a whole unit costs time
+/// in every visit otherwise.
+@overflow(wrap)
+fn Machine.vu_visit_twice(mut m: Machine, which: u32, code: u64, given: u64, state: u64, data: u64) -> Halt needs { std.Unsafe, Host } {
+    let w = (which & 1).to_u64()
+    let old = m.vu.unit[w]
+    let _ = Host.copy(m.mem.vram + 0x404000, data, 0x4000)
+    let answer = Host.visit(m.jit.base, state, data, given.to_i64(), code)
+    m.vu.unit[w].time = m.vu.unit[w].time + given - m.vu.unit[w].left.to_u64()
+    let halt = m.vu_came_back(which, answer)
+    m.vu_compare(which, old, halt, answer)
+    halt
+}
+
 /// Runs unit `which` in machine code until `until`. VU1 may go a block past it. VU0 never does, because the main
 /// processor can look at its registers and change them at any time: no block begins that doesn't fit.
 @overflow(wrap)
@@ -1144,13 +1158,12 @@ fn Machine.vu_run_native(mut m: Machine, which: u32, until: u64) -> Halt needs {
             given = if room > longest { room - longest } else { 1 }
         }
         m.vu.native.entered += 1
-        let before: Option<Vu> = if m.vu.native.twice { .Some(m.vu.unit[w]) } else { .None }
-        if m.vu.native.twice { let _ = Host.copy(mem.vram + 0x404000, data, 0x4000) }
         let code = m.vu.native.blocks[(n - 1).to_u64()].code
-        let answer = Host.visit(m.jit.base, state, data, given.to_i64(), code)
-        m.vu.unit[w].time = m.vu.unit[w].time + given - m.vu.unit[w].left.to_u64()
-        let halt = m.vu_came_back(which, answer)
-        if before is .Some(old) { m.vu_compare(which, old, halt, answer) }
+        let halt = if m.vu.native.twice { m.vu_visit_twice(which, code, given, state, data) } else {
+            let answer = Host.visit(m.jit.base, state, data, given.to_i64(), code)
+            m.vu.unit[w].time = m.vu.unit[w].time + given - m.vu.unit[w].left.to_u64()
+            m.vu_came_back(which, answer)
+        }
         if halt != .Time { return halt }
     }
     .Time
