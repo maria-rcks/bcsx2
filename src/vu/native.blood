@@ -11,6 +11,7 @@ const VN_ENDS: u64 = 4
 const VN_FIND: u64 = 5
 const VN_KICK_ENDS: u64 = 6
 const VN_KICK_LAST: u64 = 7
+const VN_KICK_JUMP: u64 = 8
 
 /// A translated block. The same instructions with other pipelines before them are another block.
 @derive(Copy) struct VuBlock { image: u64, shape: VuShape, pc: u32, which: u32, code: u64, after: VuShape, cycles: u32 }
@@ -804,7 +805,7 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
     if plan.q { k.a.vu_q_arrives(k.a.plan.cpu) }
     if plan.p { k.see_p() }
     let end_of = k.a.plan.t0
-    let after = (last.pc + 1) & pairs
+    let after = plan.after
     let ends: Vec<u32> = []
     let joins: Vec<(u32, u32)> = []
     if plan.exit == .Branch {
@@ -822,10 +823,11 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
             k.a.aim(other, here)
             k.go_to(plan.cycles, after, mut joins)
         }
-    } else if plan.exit == .Ends || plan.exit == .Kick || plan.exit == .KickEnds || plan.exit == .KickLast || plan.exit == .Odd {
+    } else if plan.exit == .Ends || plan.exit == .Kick || plan.exit == .KickJump || plan.exit == .KickEnds || plan.exit == .KickLast || plan.exit == .Odd {
         k.a.imm(k.r(1), after.to_u64())
         k.a.put32(k.r(1), VU_PC)
-        k.leave(plan.cycles, (match plan.exit { .Ends => VN_ENDS, .Kick => VN_KICK, .KickEnds => VN_KICK_ENDS, .KickLast => VN_KICK_LAST, _ => VN_FIND }) | (number.to_u64() << 8), mut ends)
+        if plan.exit == .KickJump { k.goes_to(last, (last.pc + 2) & pairs) }
+        k.leave(plan.cycles, (match plan.exit { .Ends => VN_ENDS, .Kick => VN_KICK, .KickJump => VN_KICK_JUMP, .KickEnds => VN_KICK_ENDS, .KickLast => VN_KICK_LAST, _ => VN_FIND }) | (number.to_u64() << 8), mut ends)
     } else { k.go_to(plan.cycles, after, mut joins) }
     // Each way to a block that isn't known yet: when time is left it asks for it.
     let at = m.jit.base + m.jit.used
@@ -870,20 +872,7 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
         let n = m.vu.native.sides.len()
         m.vu.native.sides.push(state)
         if state.behind == .Branch {
-            // Where it goes is only known in a register.
-            let b = plan.steps[plan.steps.len() - 2]
-            let id = b.lower >> 25
-            let x = k.r(1)
-            if id == 0x24 || id == 0x25 { k.a.put32(k.fate(), VU_NEXT) } else {
-                let y = k.r(2)
-                k.a.imm(x, (if id < 0x28 { (b.pc + 1 + imm11(b.lower)) & pairs } else { after }).to_u64())
-                if id >= 0x28 {
-                    k.a.imm(y, ((b.pc + 1 + imm11(b.lower)) & pairs).to_u64())
-                    k.a.compare_imm(k.fate(), 0)
-                    k.a.move_if(.Ne, x, y)
-                }
-                k.a.put32(x, VU_NEXT)
-            }
+            k.goes_to(plan.steps[plan.steps.len() - 2], after)
         }
         k.leave(spent, VN_INTERPRET | (n << 8), mut ends)
     }
@@ -903,6 +892,24 @@ fn Machine.vu_translate(mut m: Machine, which: u32, pc: u32, shape: VuShape, cod
     m.vu.native.blocks.push(VuBlock { image: image, shape, pc, which, code: at, after: plan.shape, cycles: plan.cycles })
     if which == 0 && plan.cycles > m.vu.native.longest { m.vu.native.longest = plan.cycles }
     number + 1
+}
+
+/// Notes where branch `b` goes, which is only known in a register: `after` if it isn't taken.
+@overflow(wrap)
+fn VuWork.goes_to(mut w: VuWork, b: VuStep, after: u32) {
+    let pairs: u32 = if w.which == 0 { 0x1ff } else { 0x7ff }
+    let id = b.lower >> 25
+    if id == 0x24 || id == 0x25 { return w.a.put32(w.fate(), VU_NEXT) }
+    let x = w.r(1)
+    let y = w.r(2)
+    let target = ((b.pc + 1 + imm11(b.lower)) & pairs).to_u64()
+    w.a.imm(x, if id < 0x28 { target } else { after.to_u64() })
+    if id >= 0x28 {
+        w.a.imm(y, target)
+        w.a.compare_imm(w.fate(), 0)
+        w.a.move_if(.Ne, x, y)
+    }
+    w.a.put32(x, VU_NEXT)
 }
 
 fn VuWork.see_p(mut w: VuWork) {
@@ -1117,7 +1124,15 @@ fn Machine.vu_run_native(mut m: Machine, which: u32, until: u64) -> Halt needs {
         }
         let n: u32 = 0
         let from = m.vu.unit[w].pc | if m.vu.unit[w].ending { VU_ENDING } else { 0 }
-        if plain && !m.vu.unit[w].odd_flags() {
+        // Behind a branch, when a packet went out in between.
+        let slot = false
+        if w == 1 && !plain && m.vu.unit[1].kick_in == 0 && !m.vu.unit[1].ending {
+            let next = m.vu.unit[1].next & pairs
+            let p = m.vu.native.current[1].to_u64()
+            slot = m.vu.native.programs[p].on[m.vu.unit[1].pc.to_u64()] != 0 && (m.vu.native.programs[p].on[next.to_u64()] & 1) != 0
+            if slot { from |= VU_SLOT | (next << 18) }
+        }
+        if (plain || slot) && !m.vu.unit[w].odd_flags() {
             m.vu.unit[w].freeze()
             n = m.vu_block(which, from, m.vu.unit[w].held, !(w == 0 && m.vu.native.astray))
             if n != 0 { m.vu.native.astray = m.vu.native.astray && w == 0 && n == VU_WISHED }
@@ -1194,11 +1209,12 @@ fn Machine.vu_came_back(mut m: Machine, which: u32, answer: u64) -> Halt needs {
         }
         _ => {
             m.vu.unit[w].held = m.vu.native.blocks[i].after
-            m.vu.unit[w].next = (m.vu.unit[w].pc + 1) & pairs
             let why = answer & 0xff
+            // Behind a branch the block has set it.
+            if why != VN_KICK_JUMP { m.vu.unit[w].next = (m.vu.unit[w].pc + 1) & pairs }
             if why == VN_ENDS || why == VN_KICK_ENDS { m.vu.unit[w].running = false }
             m.vu.unit[w].ending = why == VN_KICK_LAST
-            if why == VN_KICK_LAST || why == VN_KICK || why == VN_KICK_ENDS { return .Kick }
+            if why == VN_KICK_LAST || why == VN_KICK_JUMP || why == VN_KICK || why == VN_KICK_ENDS { return .Kick }
             if why == VN_ENDS { return .Ended }
         }
     }
@@ -1239,7 +1255,7 @@ fn Machine.vu_compare(mut m: Machine, which: u32, old: Vu, halt: Halt, answer: u
         if (a.held.rest >> 28) != 0 && a.late_old != b.late_old { why = "the old value of VI${a.held.rest >> 28}" }
     }
     if why.is_empty() { return }
-    let how = match answer & 0xff { VN_INTERPRET => "left for the interpreter at step ${m.vu.native.sides[answer >> 8].step}", VN_KICK | VN_KICK_ENDS | VN_KICK_LAST => "sent a packet", VN_ENDS => "ended", _ => "ran through" }
+    let how = match answer & 0xff { VN_INTERPRET => "left for the interpreter at step ${m.vu.native.sides[answer >> 8].step}", VN_KICK | VN_KICK_ENDS | VN_KICK_LAST | VN_KICK_JUMP => "sent a packet", VN_ENDS => "ended", _ => "ran through" }
     m.vu.native.wrong = "vu$which, block at ${hex(old.pc)}, $how: $why"
 }
 
@@ -1250,12 +1266,15 @@ fn Machine.vu_step_aside(mut m: Machine, w: u64, s: VuSide) needs { std.Unsafe }
     let code = m.mem.vu + if w == 0 { 0 } else { 0x8000 }
     let pairs: u32 = if w == 0 { 0x1ff } else { 0x7ff }
     let plan = plan_block(code, b.which, b.pc, b.shape, true, s.step.to_u64(), false)
-    let pc = (b.pc + s.step) & pairs
+    // Behind a branch before the block, only the first instruction isn't where the others are.
+    let slot = (b.pc & VU_SLOT) != 0
+    let to = b.pc >> 18
+    let pc = (if slot && s.step > 0 { to + s.step - 1 } else { b.pc + s.step }) & pairs
     m.vu.unit[w].pc = pc
     // Behind a branch the block has set it.
-    if s.behind != .Branch { m.vu.unit[w].next = (pc + 1) & pairs }
+    if s.behind != .Branch { m.vu.unit[w].next = (if slot && s.step == 0 { to } else { pc + 1 }) & pairs }
     m.vu.unit[w].ending = s.behind == .Ends || s.behind == .KickEnds
-    m.vu.unit[w].kick_in = if s.behind == .Kick || s.behind == .KickEnds || s.behind == .KickLast { 1 } else { 0 }
+    m.vu.unit[w].kick_in = if s.behind == .Kick || s.behind == .KickEnds || s.behind == .KickLast || s.behind == .KickJump { 1 } else { 0 }
     m.vu.unit[w].held = if s.step == 0 { b.shape } else { plan.shape }
     m.vu.unit[w].thaw()
     // The flags lie in their slots as the block numbered them. What has arrived by now but isn't in

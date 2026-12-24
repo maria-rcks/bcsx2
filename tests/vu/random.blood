@@ -102,6 +102,13 @@ fn Machine.random_programs(mut m: Machine, seed: u64, count: u64, seconds: u64) 
             // that the seeds stay what they are.
             if which == 1 && done % 3 != 0 && i + 2 + (done % 3).to_u32() == size + 1 { lo = 0x80000efc }
             if which == 1 && done % 3 == 2 && i + 3 == size { up &= 0x3fffffff }
+            // A branch right behind a packet. Not with the seeds in the list, for the same reason.
+            if which == 1 && seed >= 1000 && done % 2 == 0 && (i == 9 || i == 10 || i == 21 || i == 22) {
+                up &= 0x3fffffff
+                if i == 9 || i == 21 { lo = 0x80000efc } else {
+                    lo = (LOWER_JUMPS[(done / 2 % 10)] << 25) | (lo & 0x1ff800) | ((((done * 7 + i.to_u64()) % size.to_u64()).to_u32() - i - 1) & 0x7ff)
+                }
+            }
             poke32(code + i.to_u64() * 8, lo)
             poke32(code + i.to_u64() * 8 + 4, up)
         }
