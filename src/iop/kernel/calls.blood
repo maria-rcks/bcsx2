@@ -191,6 +191,7 @@ pub fn Machine.iop_boot(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop.k.blocks.push(Block { at: 0, size: FREE_FROM, used: true })
     m.iop.k.blocks.push(Block { at: FREE_FROM, size: IOP_RAM_SIZE.to_u32() - FREE_FROM, used: false })
     m.iop.k.system_flag = m.flag_create(2, 0, 0)
+    m.iop.k.services.cd.flag = m.flag_create(2, 0, DRIVE_IDLE)
     m.iop_set_word(INTRMAN_DATA, LINES)
     // The disc library has the drive's line. Ours needs no function there, but modules hook themselves in front of it.
     m.set_line_handler(IRQ_DISC, m.iop_stub(28, S_LINE) | 1, 0)

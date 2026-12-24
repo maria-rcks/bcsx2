@@ -7,9 +7,13 @@
 #include <sysmem.h>
 #include <sysclib.h>
 #include <cdvdman.h>
+#include <thevent.h>
 #include "say.h"
 IRX_ID("disc", 1, 1);
 static volatile int told;
+// Function 31 of ioman, which ps2sdk's header doesn't name: an order to a device.
+extern int order(const char *device, int what, void *in, unsigned size, void *out, unsigned room);
+__asm__(".section .text\n.set push\n.set noreorder\n.globl order\n.word 0x41e00000, 0, 0x104\n.ascii \"ioman\\0\\0\\0\"\norder: jr $31\n li $0, 31\n.word 0, 0\n.set pop\n.previous\n");
 static void tell(int why) { told = told * 10 + why; }
 
 int _start(int argc, char **argv) {
@@ -64,6 +68,14 @@ int _start(int argc, char **argv) {
 	SAY("a whole sector says its layer and its number", r == 1 && buf[0] == (one ? 0x20 : 0x21) && buf[1] == 3 && buf[2] == 0 && buf[3] == 0);
 	SAY("the second layer begins with its own description", one || !memcmp(buf + 12, "\1CD001", 6));
 	SAY("a waiting time for known things only", sceCdSetTimeout(1, 5000) == 1 && sceCdSetTimeout(7, 1) == 0);
+	int flag = 0, kind = 0; iop_event_info_t e;
+	r = order("cdrom0:", 0x4391, 0, 0, &flag, 4);
+	SAY("the drive has an event flag, by both ways", r == 0 && flag > 0 && sceCdSC(0xfffffff5, &layers) == flag);
+	r = ReferEventFlagStatus(flag, &e) == 0 && (e.currBits & 0x15) == 1;
+	sceCdRead(16, 4, buf, &how); ReferEventFlagStatus(flag, &e); i = e.currBits & 1;
+	SAY("which says when it has nothing to do", r && i == 0 && WaitEventFlag(flag, 1, WEF_AND, &state) == 0 && sceCdSync(1) == 0);
+	SAY("its driver knows what disc it is", order("cdrom0:", 0x431f, 0, 0, &kind, 4) == 0 && kind == sceCdGetDiskType());
+	SAY("and an order that it doesn't know is an error", order("cdrom0:", 0x4300, 0, 0, &kind, 4) == -5);
 	SAY("an unknown order is refused", sceCdApplyNCmd(2, 0, 0) == 1 && sceCdApplyNCmd(0x77, 0, 0) == 0);
 	b[0] = 0;
 	SAY("the version by the drive's own order", sceCdApplySCmd(3, b, 1, b + 8) == 1 && b[8] == 1);

@@ -79,6 +79,7 @@ pub fn Machine.disc_cost(mut m: Machine, lsn: u32, count: u32) -> u64 {
 
 /// Starts a job. Its end is told as `j.reason`.
 pub fn Machine.disc_begin(mut m: Machine, j: Job) {
+    m.iop.k.flag_clear(m.iop.k.services.cd.flag, 1)
     m.iop.disc.error = 0
     m.iop.disc.done = 0
     let time = if j.reason == 6 { 6119424u64 } else { m.iop.disc.seek_time(j.lsn) }

@@ -199,8 +199,19 @@ fn Machine.lib_ioman(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     }
 }
 
-/// `devctl`: an order to a device itself, with data in both directions. Drivers of the newer kind have a function for it. Ours
-/// have none, so the page says which order it was.
+/// What the disc's driver answers to an order: its kind, the last error, whether it's ready, and the event flag of the drive.
+fn Machine.driver_order(m: Machine, order: u32) -> Option<u32> {
+    match order {
+        0x431f => .Some(m.iop.disc.kind())
+        0x4320 => .Some(m.iop.disc.error)
+        0x4325 => .Some(if m.iop.disc.empty() || m.iop.disc.busy() { 6 } else { 2 })
+        0x4391 => .Some(m.iop.k.services.cd.flag)
+        _ => .None
+    }
+}
+
+/// `devctl`: an order to a device itself, with data in both directions. Drivers of the newer kind have a function for it. Of ours
+/// the disc knows a few. For the others the page says which order it was.
 @overflow(wrap)
 fn Machine.io_devctl(mut m: Machine, a: [u32; 4]) needs { std.Unsafe, Host } {
     let sp = m.iop.cpu.r[29]
@@ -211,8 +222,12 @@ fn Machine.io_devctl(mut m: Machine, a: [u32; 4]) needs { std.Unsafe, Host } {
     }
     let at = m.iop.k.devices[d].at
     if m.iop.k.devices[d].kind != .Module || (m.iop_word(at + 4) & 0x10000000) == 0 {
+        if m.iop.k.devices[d].kind == .Disc && m.driver_order(a[1]) is .Some(x) {
+            m.iop_set_word(m.iop_word(sp + 16), x)
+            return m.iop_ret(0)
+        }
         m.miss("iop.devctl $device ${hex(a[1])}")
-        return m.iop_ret(err(22))
+        return m.iop_ret(err(5))
     }
     let i = m.iop.k.free_file()
     if i == 0 { return m.iop_ret(err(24)) }

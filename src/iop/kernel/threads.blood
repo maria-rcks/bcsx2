@@ -582,6 +582,7 @@ pub fn Machine.flag_create(mut m: Machine, attr: u32, option: u32, bits: u32) ->
     m.iop.k.flags.push(IopFlag { id, attr, option, bits, first: bits })
     id
 }
+pub fn IopKernel.flag_clear(mut k: IopKernel, id: u32, bits: u32) { if k.flag_at(id) is .Some(f) { k.flags[f].bits &= ~bits } }
 fn flag_fits(bits: u32, want: u32, mode: u32) -> bool { if (mode & 1) != 0 { (bits & want) != 0 } else { (bits & want) == want } }
 
 pub fn Machine.flag_set(mut m: Machine, id: u32, bits: u32) -> u32 needs { std.Unsafe } {
