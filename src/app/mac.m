@@ -511,3 +511,10 @@ void bcsx2_app_sleep(uint64_t ns) {
   mach_timebase_info(&b);
   mach_wait_until(mach_absolute_time() + ns * b.denom / b.numer);
 }
+
+// Memory that several threads read and write. A plain read in a waiting loop may be moved out of it: with an acquire fence behind it
+// LLVM 18 did that for x86-64, and the loop never ended. So these are real atomic reads and writes.
+uint32_t bcsx2_see32(uint64_t at) { return atomic_load_explicit((_Atomic uint32_t *)at, memory_order_acquire); }
+uint64_t bcsx2_see64(uint64_t at) { return atomic_load_explicit((_Atomic uint64_t *)at, memory_order_acquire); }
+void bcsx2_tell32(uint64_t at, uint32_t x) { atomic_store_explicit((_Atomic uint32_t *)at, x, memory_order_release); }
+void bcsx2_tell64(uint64_t at, uint64_t x) { atomic_store_explicit((_Atomic uint64_t *)at, x, memory_order_release); }

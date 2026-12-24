@@ -259,7 +259,7 @@ pub fn card_work(team: u64, vram: u64, memory: u64, folder: str, pace: Sharing) 
     let _ = Host.lock(team + LOCK)
     poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
     std.sync.fence(.SeqCst)
-    while peek32(team + ASKED) == 0 && peek32(team + CLOSED) == 0 { let _ = Host.wait(team + BELL, team + LOCK) }
+    while seen(team + ASKED) == 0 && seen(team + CLOSED) == 0 { let _ = Host.wait(team + BELL, team + LOCK) }
     poke32(team + ASLEEP, peek32(team + ASLEEP) - 1)
     let _ = Host.unlock(team + LOCK)
     if peek32(team + ASKED) == 0 { return }
@@ -497,7 +497,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) ne
 @overflow(wrap) fn micros() -> u32 { (std.perf.now_ns() / 1000).to_u32() }
 /// The picture that the order at `at` ends is given to the card.
 @overflow(wrap)
-fn card_ended(team: u64, at: u64, pace: Sharing) needs { std.Unsafe } {
+fn card_ended(team: u64, at: u64, pace: Sharing) needs { Host, std.Unsafe } {
     let behind = micros() - peek32(at + ENDED_AT)
     let counted = behind.to_u64()
     poke64(team + CARD_BEHIND, peek64(team + CARD_BEHIND) + behind.to_u64())
@@ -530,14 +530,14 @@ fn GsPort.end_picture(mut g: GsPort) needs { std.Unsafe, Host, CoresMac } {
 fn card_next(team: u64, old: u32, granted: u32, spin: u32) -> u32 needs { std.Unsafe, Host } {
     for _i in 0u32..spin {
         let now = seen(team + HANDED)
-        if now != old || peek32(team + WISH) != granted || peek32(team + CLOSED) != 0 { return now }
+        if now != old || seen(team + WISH) != granted || seen(team + CLOSED) != 0 { return now }
     }
     while true {
         nap_begins(team + NAP)
-        if peek32(team + HANDED) != old || peek32(team + WISH) != granted || peek32(team + CLOSED) != 0 { break }
+        if seen(team + HANDED) != old || seen(team + WISH) != granted || seen(team + CLOSED) != 0 { break }
         nap(team + NAP)
     }
-    poke32(team + NAP, 0)
+    show(team + NAP, 0)
     seen(team + HANDED)
 }
 
@@ -1303,14 +1303,14 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
 /// Whether the card may still be busy with what was drawn at another scale.
 pub fn GsPort.old_work(g: GsPort) -> bool { g.old_left > 0 }
 /// The same in words, for the last picture that is done, without taking it away from `card_time`.
-pub fn GsPort.card_last(g: GsPort) -> str needs { std.Unsafe } {
+pub fn GsPort.card_last(g: GsPort) -> str needs { Host, std.Unsafe } {
     if g.pipe != 0 { return "${peek64(g.pipe + P_STATE + 56) / 1000} us" }
     let n = seen(g.team + CARD + 56)
     if n == 0 { "not known yet" } else { "${peek64(g.team + CARD + 64) / 1000} us for picture $n" }
 }
 /// The card's own time for a picture, in nanoseconds, if a new one is done since the last call, or 0.
 @overflow(wrap)
-pub fn GsPort.card_time(mut g: GsPort) -> u64 needs { std.Unsafe } {
+pub fn GsPort.card_time(mut g: GsPort) -> u64 needs { Host, std.Unsafe } {
     if g.pipe != 0 {
         let n = seen(g.pipe + P_STATE + 48)
         if n == g.time_seen { return 0 }

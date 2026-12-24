@@ -184,7 +184,7 @@ const LIFTED_TO: u32 = 0x19
 /// macOS holds threads of the class `background` back when the slow cores are busy with something else, or the battery is low. So the
 /// drawing thread looks at the end of each picture whether the card's worker was late with one, and lifts it if `Lifts` says so.
 @overflow(wrap)
-fn GsPort.look_after(mut g: GsPort) needs { std.Unsafe, CoresMac } {
+fn GsPort.look_after(mut g: GsPort) needs { Host, std.Unsafe, CoresMac } {
     if !g.card || g.pace.card == 0 { return }
     g.look_around()
     let late = seen(g.team + CARD_LATE)

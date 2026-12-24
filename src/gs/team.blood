@@ -74,17 +74,9 @@ const NO_PLACE: (i32, i32) = (0, 0)
 /// What a worker needs to know of the registers.
 @derive(Copy) struct Known { draw: Draw, how_sampled: u32, indexed: bool }
 
-// The other threads see these numbers change. A fence after reading and before writing is what makes
-// everything that was written before visible too.
-@inline fn seen(at: u64) -> u32 needs { std.Unsafe } {
-    let x = peek32(at)
-    std.sync.fence(.Acquire)
-    x
-}
-@inline fn show(at: u64, x: u32) needs { std.Unsafe } {
-    std.sync.fence(.Release)
-    poke32(at, x)
-}
+// The other threads see these numbers change, and with them everything that was written before.
+@inline fn seen(at: u64) -> u32 needs { Host } { Host.see32(at) }
+@inline fn show(at: u64, x: u32) needs { Host } { Host.tell32(at, x) }
 
 /// Memory for a team, or 0.
 pub fn team_open() -> u64 needs { std.Unsafe, Host } {
@@ -105,15 +97,15 @@ pub fn team_close(team: u64) needs { std.Unsafe, Host } {
 // A thread that sleeps alone says so at `at`, looks once more whether there is really nothing, and sleeps. Whoever has something for
 // it writes that down first and looks here then. So one of them sees the other. One wake-up too many only makes it look again.
 fn nap_open(at: u64) needs { std.Unsafe, Host } { if Host.pipe(at + 4) != 0 { poke64(at + 4, std.u64.MAX) } }
-fn nap_begins(at: u64) needs { std.Unsafe } {
-    poke32(at, 1)
+fn nap_begins(at: u64) needs { Host } {
+    show(at, 1)
     std.sync.fence(.SeqCst)
 }
 fn nap(at: u64) needs { std.Unsafe, Host } { let _ = Host.pipe_take(peek32(at + 4).to_i32(), at + 16, 1) }
 fn nap_over(at: u64) needs { std.Unsafe, Host } {
     std.sync.fence(.SeqCst)
-    if peek32(at) == 0 { return }
-    poke32(at, 0)
+    if seen(at) == 0 { return }
+    show(at, 0)
     let _ = Host.pipe_give(peek32(at + 8).to_i32(), at + 16, 1)
 }
 
@@ -129,12 +121,12 @@ fn team_wake(team: u64) needs { std.Unsafe, Host } {
 fn team_next(team: u64, old: u32) -> u32 needs { std.Unsafe, Host } {
     for _i in 0u32..20000u32 {
         let now = seen(team + HANDED)
-        if now != old || peek32(team + CLOSED) != 0 { return now }
+        if now != old || seen(team + CLOSED) != 0 { return now }
     }
     let _ = Host.lock(team + LOCK)
     poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
     std.sync.fence(.SeqCst)
-    while peek32(team + HANDED) == old && peek32(team + CLOSED) == 0 { let _ = Host.wait(team + BELL, team + LOCK) }
+    while seen(team + HANDED) == old && seen(team + CLOSED) == 0 { let _ = Host.wait(team + BELL, team + LOCK) }
     poke32(team + ASLEEP, peek32(team + ASLEEP) - 1)
     let _ = Host.unlock(team + LOCK)
     seen(team + HANDED)
@@ -183,12 +175,12 @@ pub fn hands_here(asked: u32) -> u32 needs { std.tasks.Tasks } {
 
 /// Waits until every worker has shown `n` at `where`, this one included.
 @overflow(wrap)
-fn GsPort.gather(g: GsPort, team: u64, place: u64, n: u32) needs { std.Unsafe } {
+fn GsPort.gather(g: GsPort, team: u64, place: u64, n: u32) needs { Host, std.Unsafe } {
     show(team + place + g.me.to_u64() * 128, n)
     for k in 0u32..g.hands { while (seen(team + place + k.to_u64() * 128) - n).to_i32() < 0 {} }
 }
 /// Order number `n`, which lies at `at`, is a meeting, perhaps with an upload.
-fn GsPort.meet(mut g: GsPort, team: u64, n: u32, at: u64) needs { std.Unsafe } {
+fn GsPort.meet(mut g: GsPort, team: u64, n: u32, at: u64) needs { Host, std.Unsafe } {
     g.gather(team, MET, n)
     if peek32(at) == UPLOAD {
         write_rows(g.vram, at, g.me, g.hands)
@@ -303,7 +295,7 @@ fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } 
     g.tally.since(T_WAIT_ROOM, begun)
 }
 /// Brings `slowest` up to date: how many jobs every worker has done.
-@overflow(wrap) fn GsPort.look_around(mut g: GsPort) needs { std.Unsafe } {
+@overflow(wrap) fn GsPort.look_around(mut g: GsPort) needs { Host, std.Unsafe } {
     let behind: u32 = 0
     for k in 0u32..g.staff {
         let n = g.sent - seen(g.team + DONE + k.to_u64() * 128)
@@ -485,7 +477,7 @@ fn GsPort.forget_uploads(mut g: GsPort) {
 }
 /// Forgets the uploads and drawings that surely are in the memory. The card says that once for each picture, for the one before.
 @overflow(wrap)
-fn GsPort.forget_done(mut g: GsPort) needs { std.Unsafe } {
+fn GsPort.forget_done(mut g: GsPort) needs { Host, std.Unsafe } {
     g.look_around()
     // What is marked may be drawn on again without being claimed again.
     if g.marked { for i in 0u64..512u64 { if g.owner[i] != 0 { g.drawn_at[i] = g.sent + 1 } } }
@@ -493,7 +485,7 @@ fn GsPort.forget_done(mut g: GsPort) needs { std.Unsafe } {
     while g.ring_first != g.ring_uploads && (g.on_ring[(g.ring_first & (RING_UPLOADS - 1)).to_u64()].order - g.through).to_i32() <= 0 { g.ring_first += 1 }
 }
 @overflow(wrap)
-fn GsPort.note_upload(mut g: GsPort, s: Sent) needs { std.Unsafe } {
+fn GsPort.note_upload(mut g: GsPort, s: Sent) needs { Host, std.Unsafe } {
     if g.on_ring.is_empty() {
         g.on_ring = Vec.filled(RING_UPLOADS.to_u64(), Sent {})
         g.block_last = Vec.filled(16384, (0u32, 0u32))

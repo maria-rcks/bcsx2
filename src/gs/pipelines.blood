@@ -122,7 +122,7 @@ fn builds_common(memory: u64, scale: u32) needs { std.Unsafe, Host } {
     for name in COMMON { let _ = build_entry(memory, name | ((scale - 1).to_u64() << 60), 0) }
 }
 /// The scale that somebody asked for and nobody built yet, or 0.
-fn kit_wanted(memory: u64) -> u32 needs { std.Unsafe } {
+fn kit_wanted(memory: u64) -> u32 needs { Host, std.Unsafe } {
     for n in 1u32..4u32 { if seen(kit_at(memory, n)) == 1 { return n } }
     0
 }
@@ -164,7 +164,7 @@ fn build_work(memory: u64, builder: Builder, folder: str, known: bool, quality: 
             let _ = Host.lock(memory + B_LOCK)
             poke32(memory + B_ASLEEP, 1)
             std.sync.fence(.SeqCst)
-            while peek32(memory + B_COUNT) == n && peek32(memory + B_CLOSED) == 0 && kit_wanted(memory) == 0 { let _ = Host.wait(memory + B_BELL, memory + B_LOCK) }
+            while seen(memory + B_COUNT) == n && seen(memory + B_CLOSED) == 0 && kit_wanted(memory) == 0 { let _ = Host.wait(memory + B_BELL, memory + B_LOCK) }
             poke32(memory + B_ASLEEP, 0)
             let _ = Host.unlock(memory + B_LOCK)
             continue

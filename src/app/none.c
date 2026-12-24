@@ -56,3 +56,10 @@ void bcsx2_app_interval(uint64_t ns) { (void)ns; }
 uint64_t bcsx2_app_cores(void) { return 0; }
 void bcsx2_app_ask_for(int32_t how) { (void)how; }
 uint32_t bcsx2_app_level(void) { return 0; }
+
+// Memory that several threads read and write. A plain read in a waiting loop may be moved out of it: with an acquire fence behind it
+// LLVM 18 did that for x86-64, and the loop never ended. So these are real atomic reads and writes.
+uint32_t bcsx2_see32(uint64_t at) { return atomic_load_explicit((_Atomic uint32_t *)at, memory_order_acquire); }
+uint64_t bcsx2_see64(uint64_t at) { return atomic_load_explicit((_Atomic uint64_t *)at, memory_order_acquire); }
+void bcsx2_tell32(uint64_t at, uint32_t x) { atomic_store_explicit((_Atomic uint32_t *)at, x, memory_order_release); }
+void bcsx2_tell64(uint64_t at, uint64_t x) { atomic_store_explicit((_Atomic uint64_t *)at, x, memory_order_release); }

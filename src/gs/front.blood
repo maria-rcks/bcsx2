@@ -57,15 +57,8 @@ pub fn front_close(pipe: u64) needs { std.Unsafe, Host } {
     front_wake(pipe)
 }
 fn front_wake(pipe: u64) needs { std.Unsafe, Host } { nap_over(pipe + P_NAP) }
-@inline fn seen_far(at: u64) -> u64 needs { std.Unsafe } {
-    let x = peek64(at)
-    std.sync.fence(.Acquire)
-    x
-}
-@inline fn show_far(at: u64, x: u64) needs { std.Unsafe } {
-    std.sync.fence(.Release)
-    poke64(at, x)
-}
+@inline fn seen_far(at: u64) -> u64 needs { Host } { Host.see64(at) }
+@inline fn show_far(at: u64, x: u64) needs { Host } { Host.tell64(at, x) }
 
 // ---- The main thread's side
 
@@ -306,7 +299,7 @@ fn GsPort.walk_triangles(mut g: GsPort, at: u64, list: u64, count: u32, rounds: 
 // ---- The other thread
 
 /// Tells the main thread how it stands here.
-fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { std.Unsafe } {
+fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { Host, std.Unsafe } {
     let at = pipe + P_STATE
     poke32(at, if g.card { 1 } else { 0 })
     poke32(at + 4, g.scale)
@@ -334,14 +327,14 @@ fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { std.Unsafe } {
 fn front_next(pipe: u64, old: u64, spin: u32) -> u64 needs { std.Unsafe, Host } {
     for _i in 0u32..spin {
         let now = seen_far(pipe + P_HEAD)
-        if now != old || peek32(pipe + P_CLOSED) != 0 { return now }
+        if now != old || seen(pipe + P_CLOSED) != 0 { return now }
     }
     while true {
         nap_begins(pipe + P_NAP)
-        if peek64(pipe + P_HEAD) != old || peek32(pipe + P_CLOSED) != 0 { break }
+        if seen_far(pipe + P_HEAD) != old || seen(pipe + P_CLOSED) != 0 { break }
         nap(pipe + P_NAP)
     }
-    poke32(pipe + P_NAP, 0)
+    show(pipe + P_NAP, 0)
     seen_far(pipe + P_HEAD)
 }
 /// Draws what comes through the stream, until it is closed.

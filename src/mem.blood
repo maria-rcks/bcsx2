@@ -32,6 +32,11 @@ pub shareable extern service Host {
     fn pipe(ends: u64) -> i32 = "pipe"
     fn pipe_take(fd: i32, to: u64, len: u64) -> i64 = "read"
     fn pipe_give(fd: i32, from: u64, len: u64) -> i64 = "write"
+    // Real atomic reads and writes, for memory that several threads use (mac.m says why).
+    fn see32(at: u64) -> u32 = "bcsx2_see32"
+    fn see64(at: u64) -> u64 = "bcsx2_see64"
+    fn tell32(at: u64, x: u32) = "bcsx2_tell32"
+    fn tell64(at: u64, x: u64) = "bcsx2_tell64"
     // The system's lock and condition, for threads that have had nothing to do for a while.
     fn lock_init(m: u64, how: u64) -> i32 = "pthread_mutex_init"
     fn lock(m: u64) -> i32 = "pthread_mutex_lock"

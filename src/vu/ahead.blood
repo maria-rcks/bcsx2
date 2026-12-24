@@ -205,13 +205,13 @@ fn packet_size(data: u64, first: u32) -> u32 needs { std.Unsafe } {
 // ---- The main thread's side
 
 /// From now on programs of VU1 run on the thread behind `room`, if it can.
-pub fn Machine.vu1_lead(mut m: Machine, room: u64) needs { std.Unsafe } {
+pub fn Machine.vu1_lead(mut m: Machine, room: u64) needs { Host, std.Unsafe } {
     if room == 0 { return }
     while seen(room + V_READY) == 0 {}
     if seen(room + V_READY) == 1 { m.vu.away.room = room }
 }
 /// The thread promises its share of each picture's time too, from its next program on.
-pub fn Machine.vu1_shares(m: Machine, how: u32, period: u64) needs { std.Unsafe } {
+pub fn Machine.vu1_shares(m: Machine, how: u32, period: u64) needs { Host, std.Unsafe } {
     let at = m.vu.away.room + V_SHARES
     if m.vu.away.room == 0 { return }
     poke32(at, how)
@@ -267,7 +267,7 @@ fn Machine.vu1_give(mut m: Machine, until: u64, begins: bool, changed: bool) nee
 
 /// The time of the next note, once it is sure that there is none before it, or `.None` when nothing happens up to `until`.
 @overflow(wrap)
-fn Machine.vu1_next(mut m: Machine, until: u64) -> Option<u64> needs { std.Unsafe } {
+fn Machine.vu1_next(mut m: Machine, until: u64) -> Option<u64> needs { Host, std.Unsafe } {
     let begun: u64 = 0
     while m.vu.away.next == m.vu.away.noted {
         if m.vu.away.reached != 0 && m.vu.away.reached + m.vu.away.later >= until { break }
@@ -318,7 +318,7 @@ fn Machine.vu1_follow(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
 }
 
 /// Waits until the thread is through with its job.
-fn Machine.vu1_wait(mut m: Machine) needs { std.Unsafe } {
+fn Machine.vu1_wait(mut m: Machine) needs { Host, std.Unsafe } {
     let begun = m.gs.tally.clock()
     while seen_far(m.vu.away.room + V_DONE) != m.vu.away.job {}
     m.gs.tally.since(T_WAIT_VU1, begun)
@@ -346,7 +346,7 @@ fn Machine.vu1_bring_in(mut m: Machine) needs { std.Unsafe } {
 fn Machine.vu1_data(m: Machine) -> (u64, u64) { if m.vu.away.on { (m.vu.away.room + V_BESIDE, m.vu.away.room + V_MARKS) } else { (m.mem.vu + 0xc000, 0u64) } }
 
 /// The program is over, and the unit is back as the thread left it. The time is the console's.
-fn Machine.vu1_home(mut m: Machine) needs { std.Unsafe } {
+fn Machine.vu1_home(mut m: Machine) needs { Host, std.Unsafe } {
     m.vu1_wait()
     let time = m.vu.unit[1].time
     let busy = m.vu.unit[1].kick_until
