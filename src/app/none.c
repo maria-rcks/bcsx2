@@ -54,3 +54,5 @@ void bcsx2_app_sleep(uint64_t ns) { struct timespec t = { (time_t)(ns / 10000000
 int32_t bcsx2_app_join(uint64_t period_ns, int32_t how) { (void)period_ns; (void)how; return 0; }
 void bcsx2_app_interval(uint64_t ns) { (void)ns; }
 uint64_t bcsx2_app_cores(void) { return 0; }
+void bcsx2_app_ask_for(int32_t how) { (void)how; }
+uint32_t bcsx2_app_level(void) { return 0; }

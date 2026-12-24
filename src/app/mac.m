@@ -360,11 +360,11 @@ uint64_t bcsx2_app_buttons(void) {
 int32_t bcsx2_app_away(void) { return atomic_load(&away); }
 
 // How much of each picture's time the calling thread needs.
-static int32_t promise(uint64_t period_ns) {
+static int32_t promise(uint64_t period_ns, double work_ns, double within_ns) {
   mach_timebase_info_data_t b;
   mach_timebase_info(&b);
   double ticks = (double)b.denom / b.numer;
-  thread_time_constraint_policy_data_t p = { (uint32_t)(period_ns * ticks), (uint32_t)(8e6 * ticks), (uint32_t)(14e6 * ticks), 1 };
+  thread_time_constraint_policy_data_t p = { (uint32_t)(period_ns * ticks), (uint32_t)(work_ns * ticks), (uint32_t)(within_ns * ticks), 1 };
   return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 }
 
@@ -372,6 +372,9 @@ static int32_t promise(uint64_t period_ns) {
 // gives all of them what they need until then, and nobody has to stay awake for it. The calls are looked up, because they
 // are only there since macOS 11.
 static void *group;
+static pthread_t console;   // the thread that `punctual` was for, and what it asks for
+static int asked;
+void bcsx2_app_ask_for(int32_t how) { asked = how; }
 static _Thread_local bool member;
 static _Thread_local uint64_t token[8];   // os_workgroup_join_token_s has 40 bytes
 static void leave_group(void) {
@@ -382,7 +385,7 @@ static void leave_group(void) {
 // For each thread that works with the console's, itself included: 1 only promises its share of a picture, 2 also joins the
 // group. 0 when that worked.
 int32_t bcsx2_app_join(uint64_t period_ns, int32_t how) {
-  int32_t refused = promise(period_ns);
+  int32_t refused = pthread_self() == console && asked > 1 ? 0 : promise(period_ns, 8e6, 14e6);
   if (how < 2 || member) return refused;
   if (!group) {   // the console's thread comes first
     void *(*create)(const char *, uint32_t, void *) = (void *(*)(const char *, uint32_t, void *))dlsym(RTLD_DEFAULT, "AudioWorkIntervalCreate");
@@ -420,7 +423,17 @@ int32_t bcsx2_app_punctual(uint64_t period_ns) {
   @autoreleasepool {
     if (!activity) activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"A game runs"];
   }
-  int32_t refused = promise(period_ns);
+  console = pthread_self();
+  int32_t refused = 0;
+  if (asked == 0) refused = promise(period_ns, 8e6, 14e6);
+  if (asked == 1) refused = promise(period_ns, 14e6, 16e6);
+  if (asked == 2) refused = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  if (asked == 3) {
+    thread_extended_policy_data_t whole = { 0 };   // no share of time like others, but all it wants
+    thread_precedence_policy_data_t first = { 63 };
+    refused = thread_policy_set(pthread_mach_thread_np(console), THREAD_EXTENDED_POLICY, (thread_policy_t)&whole, THREAD_EXTENDED_POLICY_COUNT);
+    if (!refused) refused = thread_policy_set(pthread_mach_thread_np(console), THREAD_PRECEDENCE_POLICY, (thread_policy_t)&first, THREAD_PRECEDENCE_POLICY_COUNT);
+  }
   worked = slow = 0;
   atomic_store(&resting, false);
   return refused;
@@ -452,6 +465,19 @@ static int count_now(struct counts *to) {
     if (!ask || sysctlbyname("hw.nperflevels", &kinds, &n, NULL, 0) || kinds < 2 || kinds > KINDS) kinds = -1;
   }
   return kinds > 0 && !ask(4, to, sizeof *to * (size_t)kinds) ? kinds : 0;
+}
+// The calling thread's priority now, from bit 8 on the one without what macOS adds or takes away for a while, and in bit 16
+// whether its promise of time still stands. Threads with one have 97, and macOS takes it from those that break it.
+uint32_t bcsx2_app_level(void) {
+  thread_extended_info_data_t x;
+  mach_msg_type_number_t n = THREAD_EXTENDED_INFO_COUNT;
+  thread_act_t me = pthread_mach_thread_np(pthread_self());
+  if (thread_info(me, THREAD_EXTENDED_INFO, (thread_info_t)&x, &n)) return 0;
+  thread_time_constraint_policy_data_t p;
+  mach_msg_type_number_t m = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+  boolean_t none = 0;
+  int unknown = thread_policy_get(me, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, &m, &none);
+  return (uint32_t)(x.pth_curpri & 255) | (uint32_t)(x.pth_priority & 255) << 8 | (uint32_t)(!unknown && !none) << 16;
 }
 // What the calling thread has worked since it last asked: microseconds on slow cores from bit 32 on, and on all of them below.
 uint64_t bcsx2_app_cores(void) {

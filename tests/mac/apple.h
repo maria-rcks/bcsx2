@@ -124,6 +124,10 @@ OSStatus AudioUnitInitialize(AudioUnit); OSStatus AudioOutputUnitStart(AudioUnit
 typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t; int mach_timebase_info(mach_timebase_info_data_t *); uint64_t mach_absolute_time(void); int mach_wait_until(uint64_t);
 typedef struct { uint32_t period, computation, constraint; int preemptible; } thread_time_constraint_policy_data_t; typedef int *thread_policy_t; typedef unsigned thread_act_t;
 enum { THREAD_TIME_CONSTRAINT_POLICY = 2, THREAD_TIME_CONSTRAINT_POLICY_COUNT = 4, THREAD_STANDARD_POLICY = 1, THREAD_STANDARD_POLICY_COUNT = 0 }; typedef struct { unsigned no_data; } thread_standard_policy_data_t; int thread_policy_set(thread_act_t, unsigned, thread_policy_t, unsigned); thread_act_t pthread_mach_thread_np(pthread_t);
+typedef int boolean_t; typedef unsigned mach_msg_type_number_t; typedef int *thread_info_t; typedef struct { boolean_t timeshare; } thread_extended_policy_data_t; typedef struct { int importance; } thread_precedence_policy_data_t;
+typedef struct { uint64_t pth_user_time, pth_system_time; int pth_cpu_usage, pth_policy, pth_run_state, pth_flags, pth_sleep_time, pth_curpri, pth_priority, pth_maxpriority; char pth_name[64]; } thread_extended_info_data_t;
+enum { THREAD_EXTENDED_POLICY = 1, THREAD_EXTENDED_POLICY_COUNT = 1, THREAD_PRECEDENCE_POLICY = 3, THREAD_PRECEDENCE_POLICY_COUNT = 1, THREAD_EXTENDED_INFO = 5, THREAD_EXTENDED_INFO_COUNT = 28 };
+int thread_policy_get(thread_act_t, unsigned, thread_policy_t, mach_msg_type_number_t *, boolean_t *); int thread_info(thread_act_t, unsigned, thread_info_t, mach_msg_type_number_t *);
 @protocol OS_os_workgroup <NSObject> @end
 typedef NSObject<OS_os_workgroup> *os_workgroup_t, *os_workgroup_interval_t; typedef struct { uint32_t sig; char opaque[36]; } os_workgroup_join_token_s, *os_workgroup_join_token_t;
 typedef enum { OS_CLOCK_MACH_ABSOLUTE_TIME = 32 } os_clockid_t; typedef struct os_workgroup_attr *os_workgroup_attr_t; typedef struct os_workgroup_interval_data *os_workgroup_interval_data_t;

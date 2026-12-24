@@ -42,6 +42,9 @@ pub shareable extern service CoresMac {
     /// In a window: 1, the drawing thread and VU1's promise macOS their share of a picture's time as the console's does. 2, all also join a
     /// workgroup with a deadline for each picture.
     pub group: u32 = 0
+    /// What the console's thread asks macOS for in a window: 0, 8 ms of work in every 14. 1, 14 in every 16. 2, no such promise but the
+    /// class for what somebody waits for. 3, a fixed high priority.
+    pub main: u32 = 0
     /// The drawing thread counts on which cores it was.
     pub log: bool = false
 }
@@ -97,6 +100,10 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
                 p.card = class
                 class != 0
             }
+            "main" => {
+                p.main = if value == "long" { 1 } else if value == "interactive" { 2 } else if value == "fixed" { 3 } else { 0 }
+                value == "time" || p.main != 0
+            }
             "group" => {
                 p.group = if value == "time" { 1 } else if value == "work" { 2 } else { 0 }
                 value == "none" || p.group != 0
@@ -115,32 +122,78 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
 /// For the thread that calls it.
 pub fn take_quality(class: u32) needs { CoresMac } { if class != 0 && std.os.target() is .MacOs { let _ = CoresMac.quality(class, 0) } }
 
-/// How often in a second the card's worker may be late, for how long it is lifted then, and to what.
-const LATE_ONCE: u64 = 1000000000
-const LIFTED: u64 = 5000000000
+/// When the card's worker is lifted to a fast core, and for how long. A lift costs all other threads some of their clock, so it has to
+/// be needed: the worker was late twice within a second, in a game that runs at its own speed for a second already. It begins
+/// with one second, and when the worker is late again soon after, with twice as long. One that didn't help isn't repeated for a while.
+@derive(Copy) pub struct Lifts {
+    pub lifted: bool = false
+    /// The game began, went on, or had a gap. Before that it never ran at its own speed.
+    began: u64 = NEVER
+    last: u64 = 0
+    late_at: u64 = 0
+    until: u64 = 0
+    long: u64 = ONE_SECOND
+    /// Late pictures in this lift, and until when there is none.
+    late: u32 = 0
+    not_before: u64 = 0
+    pub times: u32 = 0
+}
+const ONE_SECOND: u64 = 1000000000
+const LONGEST_LIFT: u64 = 16 * ONE_SECOND
+const NO_LIFT: u64 = 30 * ONE_SECOND
+/// So long without a picture isn't the game's own speed: it loads, or somebody stopped it.
+const GAP: u64 = 60000000
+
+/// The game runs at its own speed from now on.
+pub fn Lifts.begin(mut l: Lifts, now: u64) {
+    l.began = now
+    l.last = now
+}
+/// A picture ended, and the worker was late with one since the last, or not.
+@overflow(wrap)
+pub fn Lifts.picture(mut l: Lifts, now: u64, late: bool) {
+    if l.began == NEVER { return }
+    if now - l.last > GAP { l.began = now }
+    l.last = now
+    let settled = now - l.began >= ONE_SECOND
+    if l.lifted {
+        if late && settled { l.late += 1 }
+        if now < l.until { return }
+        l.lifted = false
+        if l.late >= 2 {
+            l.not_before = now + NO_LIFT
+            l.long = ONE_SECOND
+        }
+        l.late_at = 0
+        return
+    }
+    if !late || !settled || now < l.not_before { return }
+    if l.late_at == 0 || now - l.late_at >= ONE_SECOND {
+        l.late_at = now
+        return
+    }
+    // Soon after the last one it takes longer.
+    l.long = if l.until != 0 && now - l.until < 2 * ONE_SECOND { if l.long * 2 < LONGEST_LIFT { l.long * 2 } else { LONGEST_LIFT } } else { ONE_SECOND }
+    l.lifted = true
+    l.late = 0
+    l.until = now + l.long
+    l.times += 1
+}
 const LIFTED_TO: u32 = 0x19
 
 /// macOS holds threads of the class `background` back when the slow cores are busy with something else, or the battery is low. So the
-/// drawing thread looks at the end of each picture whether the card's worker was late with one, and when that happens a second time
-/// within a second, lifts it for some seconds.
+/// drawing thread looks at the end of each picture whether the card's worker was late with one, and lifts it if `Lifts` says so.
 @overflow(wrap)
 fn GsPort.look_after(mut g: GsPort) needs { std.Unsafe, CoresMac } {
     if !g.card || g.pace.card == 0 { return }
-    let now = std.perf.now_ns()
     g.look_around()
     let late = seen(g.team + CARD_LATE)
     let again = late != g.late_seen || (g.slowest - g.ended).to_i32() < 0
     g.late_seen = late
-    if again {
-        if g.lift != 0 || now - g.late_at < LATE_ONCE {
-            g.lift_until = now + LIFTED
-            if g.lift == 0 && std.os.target() is .MacOs {
-                g.lift = CoresMac.lift(peek64(g.team + CARD_THREAD), LIFTED_TO, 0)
-                g.lifts += 1
-            }
-        }
-        g.late_at = now
-    } else if g.lift != 0 && now > g.lift_until { g.lift_no_more() }
+    g.lifts.picture(std.perf.now_ns(), again)
+    if std.os.target() is .MacOs {
+        if g.lifts.lifted && g.lift == 0 { g.lift = CoresMac.lift(peek64(g.team + CARD_THREAD), LIFTED_TO, 0) } else if !g.lifts.lifted { g.lift_no_more() }
+    }
 }
 fn GsPort.lift_no_more(mut g: GsPort) needs { CoresMac } {
     if g.lift != 0 && std.os.target() is .MacOs { let _ = CoresMac.lift_ends(g.lift) }

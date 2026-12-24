@@ -39,6 +39,8 @@ const F_HIRE_CARD: u32 = 9
 const F_DISMISS: u32 = 10
 const F_RESCALE: u32 = 11
 const F_JOIN: u32 = 12
+/// A game in a window begins or goes on.
+const F_BEGINS: u32 = 13
 
 /// Shared memory for the stream, or 0. With `count`, the other chip counts what it does.
 pub fn front_open(count: bool) -> u64 needs { std.Unsafe, Host } {
@@ -150,7 +152,7 @@ fn GsPort.look_front(mut g: GsPort) needs { std.Unsafe } {
     g.waited = peek64(at + 24)
     g.count.waits = peek64(at + 32)
     g.count.pixels = peek64(at + 40)
-    g.lifts = peek32(at + 64)
+    g.lifts.times = peek32(at + 64)
     g.did = Did { waited: g.did.waited, drawing: peek64(at + 72), worker: peek64(at + 80), card: peek64(at + 88), drawing_cores: [peek64(at + 96), peek64(at + 104)] }
 }
 /// A field ended. The one before has to be through.
@@ -313,7 +315,7 @@ fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { std.Unsafe } {
     poke64(at + 24, g.waited)
     poke64(at + 32, g.count.waits)
     poke64(at + 40, g.pixels())
-    poke32(at + 64, g.lifts)
+    poke32(at + 64, g.lifts.times)
     if g.card {
         g.did.worker = peek64(g.team + CARD_DID + 16)
         g.did.card = peek64(g.team + CARD_NS)
@@ -397,6 +399,10 @@ pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host,
                 }
                 F_JOIN => {
                     let _ = Window.join(x, a.to_i32())
+                    done += 16
+                }
+                F_BEGINS => {
+                    g.lifts.begin(std.perf.now_ns())
                     done += 16
                 }
                 F_SHOW => {

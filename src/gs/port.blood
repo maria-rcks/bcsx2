@@ -143,12 +143,10 @@ pub struct GsPort {
     pub did: Did = Did {}
     pub showing: bool = false
     pub field_at: u32 = 0
-    /// How often the card's worker was late, when it was last, and since when it is lifted, for how long, and how often it was.
+    /// How often the card's worker was late, when it is lifted, and the system's name for the lift that goes on.
     pub late_seen: u32 = 0
-    pub late_at: u64 = 0
+    pub lifts: Lifts = Lifts {}
     pub lift: u64 = 0
-    pub lift_until: u64 = 0
-    pub lifts: u32 = 0
     pub piped: u64 = 0
     pub pipe_shown: u64 = 0
     pub pipe_read: u64 = 0
