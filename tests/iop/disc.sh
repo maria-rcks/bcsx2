@@ -1,16 +1,24 @@
 #!/bin/bash
-# Makes the two discs for `disc.c`. usage: disc.sh FOLDER, where DISC.IRX, MAIN.ELF, FILEIO and LOADFILE are, and the discs go two folders up.
+# Makes the two discs for `disc.c`. usage: disc.sh FOLDER, where DISC.IRX, PART1.IRX, PART3.IRX, MAIN.ELF, FILEIO, LOADFILE and SIFCMD are, and the discs go two folders up.
 # An image with two layers is the first layer, and behind it the second from its description on (sector 16). So the second
 # layer's sectors count from there on, 16 lower than in an image of its own.
 set -eu
 cd "$1"; rm -rf first second; mkdir -p first second/SUB
-cp DISC.IRX MAIN.ELF first/
+cp DISC.IRX PART1.IRX PART3.IRX MAIN.ELF first/
 echo "the first layer" > first/ONE.TXT
 # An image with newer modules, as games have one: a list of files with 16 bytes for each, what is known about each, and the files.
-python3 - FILEIO LOADFILE <<'P'
+# SIFCMD only says which version it is, one whose tables have three words an entry. Ours does its work.
+python3 - FILEIO LOADFILE SIFCMD <<'P'
 import struct, sys
 whole = lambda d: d + bytes(-len(d) % 16)
 files = [(n, open(n, 'rb').read()) for n in sys.argv[1:]]
+def version(d, v):
+    d, at, step, count = bytearray(d), *struct.unpack_from('<I', d, 28), *struct.unpack_from('<HH', d, 42)
+    for h in range(at, at + step * count, step):
+        kind, place = struct.unpack_from('<II', d, h)
+        if kind == 0x70000080: struct.pack_into('<H', d, place + 24, v)
+    return bytes(d)
+files = [(n, version(d, 0x208) if n == 'SIFCMD' else d) for n, d in files]
 about = whole(bytes([255, 255, 0, 2]) * len(files))
 one = lambda name, extra, size: struct.pack('<10sHI', name.encode(), extra, size)
 names = one('RESET', 0, 0) + one('ROMDIR', 0, 16 * (len(files) + 4)) + one('EXTINFO', 0, 4 * len(files))

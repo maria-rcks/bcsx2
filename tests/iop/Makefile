@@ -80,7 +80,10 @@ out/models/effects.elf: start.c say.h out/models/effects.irx
 $(P)/disc/MAIN.ELF: disc-ee.c say.h
 	mkdir -p $(P)/disc
 	$(EE) $< -o $@ -lcdvd
-out/disc-two-layers.iso: disc.sh $(P)/disc.irx $(P)/disc/MAIN.ELF
+out/disc-two-layers.iso: disc.sh $(P)/disc.irx $(P)/part1.irx $(P)/part3.irx $(P)/disc/MAIN.ELF
+	cp $(P)/part1.irx $(P)/disc/PART1.IRX
+	cp $(P)/part3.irx $(P)/disc/PART3.IRX
+	cp $(PS2SDK)/iop/irx/sifcmd.irx $(P)/disc/SIFCMD
 	cp $(P)/disc.irx $(P)/disc/DISC.IRX
 	cp $(PS2SDK)/iop/irx/fileio.irx $(P)/disc/FILEIO
 	cp $(PS2SDK)/iop/irx/loadfile.irx $(P)/disc/LOADFILE

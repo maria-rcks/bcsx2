@@ -77,7 +77,7 @@ const CALL_THREAD_END: u32 = 2
 
 /// A function to run while interrupts are off.
 @derive(Copy, Eq) pub enum Kind { Plain, Line, Alarm }
-@derive(Copy) pub struct IrqCall { entry: u32, a0: u32 = 0, a1: u32 = 0, kind: Kind = Kind.Plain, x: u32 = 0 }
+@derive(Copy) pub struct IrqCall { entry: u32, a0: u32 = 0, a1: u32 = 0, kind: Kind = Kind.Plain, x: u32 = 0, gp: u32 = 0 }
 @derive(Copy) pub struct LineHandler { entry: u32 = 0, arg: u32 = 0 }
 
 pub struct IopKernel {
@@ -381,6 +381,7 @@ fn Machine.irq_next(mut m: Machine) needs { std.Unsafe, Host } {
             let cpu = IopCpu { open: false }
             cpu.r[4] = c.a0
             cpu.r[5] = c.a1
+            cpu.r[28] = c.gp
             cpu.r[29] = IRQ_STACK - 0x20
             cpu.r[31] = m.iop_stub(0, CALL_IRQ_END)
             cpu.jump(c.entry)

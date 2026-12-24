@@ -5,6 +5,7 @@
 #include <sysclib.h>
 #include <thbase.h>
 #include <thsemap.h>
+#include <sifcmd.h>
 #include "say.h"
 #define TEXT_(a) #a
 #define TEXT(a) TEXT_(a)
@@ -33,6 +34,18 @@ static int late(void) {
 	return MODULE_REMOVABLE_END;
 }
 
+// A table for messages from the main processor, with entries of `size` bytes. `sceSifSetCmdBuffer()` gives back the one from before,
+// although ps2sdk's header doesn't say so, and a module takes its entries over. The answer says where the EE finds what arrived.
+extern char _gp[];
+static int table[16 * 3], came[4] __attribute__((aligned(4)));
+static void arrived(void *packet, void *arg) { unsigned gp; __asm__ volatile("move %0, $28" : "=r"(gp)); came[0] = gp == (unsigned)_gp ? 1 : 2; came[1] = ((int *)packet)[4]; came[2] = arg == came; }
+static int commands(int size) {
+	int *(*volatile set)(void *, int) = (void *)sceSifSetCmdBuffer, *old = set(table, 16);
+	if (old) memcpy(table, old, 16 * size);
+	sceSifAddCmdHandler(V, arrived, came);
+	return (int)came | MODULE_REMOVABLE_END;
+}
+
 int _start(int argc, char **argv) {
 	SAY("  a module's pointers lead to its own data, and what is empty is 0", *third == 3 && empty[299] == 0);
 	// A count below 0 means: stop.
@@ -43,6 +56,8 @@ int _start(int argc, char **argv) {
 		return MODULE_NO_RESIDENT_END;
 	}
 	if (argc == 3) SAY("  its path and its arguments arrive", !strcmp(argv[0], "path") && !strcmp(argv[1], "one") && !strcmp(argv[2], "two"));
+	if (argc == 2 && !strcmp(argv[1], "8")) return commands(8);
+	if (argc == 2 && !strcmp(argv[1], "12")) return commands(12);
 	if (argc == 2 && !strcmp(argv[1], "late")) return late();
 	if (argc == 2 && !strcmp(argv[1], "leave")) return MODULE_NO_RESIDENT_END;
 	SAY("  its library is new", RegisterLibraryEntries(&_exp_tlib) == 0);

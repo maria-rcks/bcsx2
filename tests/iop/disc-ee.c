@@ -21,9 +21,30 @@ static const char *version(int server) {
 	return answer;
 }
 
+// Two modules set a table for messages one after the other. What each of them wants to hear has to arrive.
+static int send(int command, int at, int value) {
+	static unsigned packet[16] __attribute__((aligned(64)));
+	int k, got[3] = { 0, 0, 0 };
+	packet[4] = value; sceSifSendCmd(command, packet, 32, 0, 0, 0);
+	for (k = 0; k < 100 && !got[1]; k++) SifIopGetVal((at & ~3) + 4, &got[1], LF_VAL_LONG);
+	SifIopGetVal(at & ~3, &got[0], LF_VAL_LONG); SifIopGetVal((at & ~3) + 8, &got[2], LF_VAL_LONG);
+	return got[1] == value && got[2] ? got[0] : 0;
+}
+static void messages(const char *size) {
+	int first = 0, second = 0, a, b;
+	a = SifLoadStartModule("cdrom0:\\PART1.IRX;1", strlen(size) + 1, size, &first);
+	b = SifLoadStartModule("cdrom0:\\PART3.IRX;1", strlen(size) + 1, size, &second);
+	SAY("two modules have a table for messages", a > 0 && b > 0 && (first & 3) == 2 && (second & 3) == 2);
+	a = send(1, first, 77); b = send(3, second, 78);
+	SAY("what the first one wants to hear still arrives", a > 0);
+	SAY("and what the second one wants", b > 0);
+	if (!strcmp(size, "12")) SAY("each with its own global pointer", a == 1 && b == 1);
+}
+
 // As a game begins: the second processor starts again with the image on the disc. Its file manager and loader are ps2sdk's own.
 static void again(void) {
 	int fd, r, left = 0;
+	messages("8");
 	SAY("without an image the loader fits any version", !memcmp(version(0x80000006), "....", 4));
 	SAY("and the file manager is the ROM's", !memcmp(version(0x80000001), "1000", 4));
 	fioExit(); SifLoadFileExit(); SifExitRpc();
@@ -41,6 +62,7 @@ static void again(void) {
 	r = SifLoadStartModule("cdrom0:\\DISC.IRX;1", 0, NULL, &left);
 	SAY("the image's loader loads a module", r > 0 && left == 1);
 	SAY("and one of the ROM", SifLoadModule("rom0:SIO2MAN", 0, NULL) > 0);
+	messages("12");
 }
 
 int main(void) {

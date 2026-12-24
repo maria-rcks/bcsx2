@@ -92,18 +92,22 @@ fn Machine.lib_sifcmd(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
         4 | 5 | 14 | 26 | 27 => m.iop_ret(0)
         6 => m.iop_ret(m.sif.sregs[(a0 & 31).to_u64()])
         7 => m.sif.sregs[(a0 & 31).to_u64()] = a1
+        // The answer is the table from before. A module takes its entries over into its own.
         8 => {
+            m.iop_ret(m.sif.user_table)
             m.sif.user_table = a0
             m.sif.user_count = a1
         }
         9 => m.iop_ret(0)
-        10 => if (a0 >> 31) != 0 { m.sif.handlers.insert(a0, (a1, a2)) } else if m.sif.user_table != 0 && a0 < m.sif.user_count {
-            m.iop_set_word(m.sif.user_table + a0 * 8, a1)
-            m.iop_set_word(m.sif.user_table + a0 * 8 + 4, a2)
+        10 => if (a0 >> 31) != 0 { m.sif.handlers.insert(a0, (a1, a2, c.r[28])) } else if m.sif.user_table != 0 && a0 < m.sif.user_count {
+            let at = m.sif.user_table + a0 * m.sif.user_step
+            m.iop_set_word(at, a1)
+            m.iop_set_word(at + 4, a2)
+            if m.sif.user_step == 12 { m.iop_set_word(at + 8, c.r[28]) }
         }
         11 => {
             let _ = m.sif.handlers.remove(a0)
-            if (a0 >> 31) == 0 && m.sif.user_table != 0 && a0 < m.sif.user_count { m.iop_set_word(m.sif.user_table + a0 * 8, 0) }
+            if (a0 >> 31) == 0 && m.sif.user_table != 0 && a0 < m.sif.user_count { m.iop_set_word(m.sif.user_table + a0 * m.sif.user_step, 0) }
         }
         12 | 13 | 28 | 29 => {
             let id = m.command_send(a0, a1, a2, a3, m.iop_word(sp + 16), m.iop_word(sp + 20))

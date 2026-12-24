@@ -20,9 +20,11 @@ pub struct Sif {
     full: bool = false
     /// Software registers, and the functions of modules that handle messages, by number of the message.
     pub sregs: [u32; 32] = [0; 32]
-    handlers: Map<u32, (u32, u32)>
+    handlers: Map<u32, (u32, u32, u32)>
     user_table: u32 = 0
     user_count: u32 = 0
+    /// Bytes of an entry in the modules' own tables: function, argument, and in newer versions a third word.
+    user_step: u32 = 8
     /// Data that the main processor's DMA channel is in the middle of sending.
     stream_to: u32 = 0
     stream_left: u32 = 0
@@ -252,13 +254,16 @@ fn Machine.sif_command_arrived(mut m: Machine) needs { std.Unsafe, Host } {
     for i in 0u32..16u32 { w[i.to_u64()] = m.iop_word(COMMANDS + i * 4) }
     let id = w[2]
     if m.trace && id != 0x80000009 && id != 0x8000000a { m.note("message ${hex(id)} (${hex(w[3])}, ${hex(w[4])}, ${hex(w[8])}, ${hex(w[13])})") }
-    let handler = m.sif.handlers.lookup(id) ?? (0u32, 0u32)
-    if (id >> 31) == 0 && id < m.sif.user_count && m.sif.user_table != 0 { handler = (m.iop_word(m.sif.user_table + id * 8), m.iop_word(m.sif.user_table + id * 8 + 4)) }
+    let handler = m.sif.handlers.lookup(id) ?? (0u32, 0u32, 0u32)
+    if (id >> 31) == 0 && id < m.sif.user_count && m.sif.user_table != 0 {
+        let at = m.sif.user_table + id * m.sif.user_step
+        handler = (m.iop_word(at), m.iop_word(at + 4), if m.sif.user_step == 12 { m.iop_word(at + 8) } else { 0 })
+    }
     if handler.0 != 0 {
         let copy = COMMAND_COPIES + (m.sif.next_id & 3) * 128
         m.sif.next_id += 1
         for i in 0u32..32u32 { m.iop_set_word(copy + i * 4, m.iop_word(COMMANDS + i * 4)) }
-        m.iop.k.calls.push_back(IrqCall { entry: handler.0, a0: copy, a1: handler.1 })
+        m.iop.k.calls.push_back(IrqCall { entry: handler.0, a0: copy, a1: handler.1, gp: handler.2 })
     } else {
         match id {
             0x80000000 => m.sif.inbox = w[4]
@@ -315,6 +320,7 @@ fn Machine.iop_reboot(mut m: Machine, command: str) needs { std.Unsafe, Host } {
     m.sif.handlers = Map.new()
     m.sif.user_table = 0
     m.sif.user_count = 0
+    m.sif.user_step = if m.sif.newer_commands() { 12 } else { 8 }
     m.sif.sregs = [0; 32]
     m.sif.regs[1] = 0
     m.iop.halted = true
@@ -323,6 +329,15 @@ fn Machine.iop_reboot(mut m: Machine, command: str) needs { std.Unsafe, Host } {
     m.iop.limit = 0
     m.iop_plan(.Boot, time)
 }
+/// Whether the image is of a kind whose message library keeps a third word for each function. ps2sdk's header says that it came with
+/// version 2.8.0 of the console's libraries, and calls it unknown. A game's module copies tables of 12 bytes an entry. That the
+/// word is the global pointer is a guess: it was added when modules began to use one.
+fn Sif.newer_commands(s: Sif) -> bool {
+    if (std.num.parse_u64(s.image_version) ?? 0) >= 2800 { return true }
+    for x in s.image { if x.name == "SIFCMD" && x.version >= 0x208 { return true } }
+    false
+}
+
 /// The version in an image: modules of the kernel carry `PsII`, their name in 8 letters and four digits as a text.
 @overflow(wrap)
 fn version_in(d: [u8]) -> Option<str> {
