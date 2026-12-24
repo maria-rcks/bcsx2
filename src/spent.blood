@@ -265,7 +265,7 @@ pub fn Machine.most_called(m: Machine) -> str {
     for i in 0u64..512u64 { if m.gs.tally.calls[i] > 0 { all.push((m.gs.tally.calls[i], i)) } }
     all.sort_by { a, b => b.0.cmp(a.0) }
     let out = ""
-    for (kind, title) in [(1u64, "device registers (from where in the program)"), (2u64, "unpacking (command, cycle, addition)"), (3u64, "vector instructions left to the interpreter (unit, upper, lower)")] {
+    for (kind, title) in [(1u64, "device registers (from where in the program)"), (2u64, "unpacking (command, cycle, addition)"), (3u64, "vector instructions left to the interpreter (unit, upper, lower)"), (4u64, "events, and steps of each DMA channel")] {
         let some: Vec<(u64, u64)> = []
         for x in m.gs.tally.many { if x.1 != 0 && x.0 >> 60 == kind { some.push((x.1, x.0 & 0x0fffffffffffffff)) } }
         some.sort_by { a, b => b.0.cmp(a.0) }
@@ -275,6 +275,7 @@ pub fn Machine.most_called(m: Machine) -> str {
             out.push(match kind {
                 1 => " ${hex(k.to_u32())} (${hex((k >> 32).to_u32() | 0)})"
                 2 => " ${hex((k >> 24).to_u32())[6..]} ${hex((k >> 8).to_u32() & 0xffff)[4..]} ${k & 3}"
+                4 => if k >= 16 { " channel ${k - 16}" } else { " ${EVENT_NAMES[k % EVENTS]}" }
                 _ => " ${k >> 40} ${hex((k >> 32).to_u32() & 0xff)[6..]} ${hex(k.to_u32())}"
             })
             out.push(" ${some[i].0};")

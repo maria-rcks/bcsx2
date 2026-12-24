@@ -147,6 +147,7 @@ fn Machine.dma_due(mut m: Machine) needs { std.Unsafe, Host } {
     for i in 0u64..10u64 {
         if m.dmac.ch[i].at <= m.cpu.cycles {
             m.dmac.ch[i].at = NEVER
+            m.gs.tally.one_more((4u64 << 60) | (16 + i))
             if (m.dmac.ctrl & 1) != 0 { m.dma_step(i) }
         }
     }

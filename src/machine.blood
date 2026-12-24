@@ -14,6 +14,8 @@ fn Event.slot(e: Event) -> u64 {
 }
 const KINDS: [Event; 9] = [Event.VblankOn, Event.VblankOff, Event.Timer, Event.Dma, Event.Iop, Event.Alarm, Event.Gs, Event.Vu, Event.Ipu]
 
+const EVENT_NAMES: [str; 9] = ["vblank_on", "vblank_off", "timer", "dma", "iop", "alarm", "gs", "vu", "ipu"]
+
 fn Queue.settle(mut q: Queue) {
     let first = NEVER
     for i in 0..EVENTS { if q.due[i] < first { first = q.due[i] } }
@@ -139,6 +141,7 @@ fn Machine.prepare(mut m: Machine, end: u64) -> u64 needs { std.Unsafe, Host } {
                 m.queue.due[e.slot()] = NEVER
                 m.queue.settle()
                 m.events += 1
+                m.gs.tally.one_more((4u64 << 60) | e.slot())
                 m.happen(e)
             }
         }
