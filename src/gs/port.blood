@@ -119,6 +119,15 @@ pub struct GsPort {
     pub free_at: [u64; 3] = [0; 3]
     pub coming: Vec<Saying> = []
 
+    /// This is the main thread's chip, and another one behind this stream draws (front.blood). How far the stream is written, shown
+    /// and read, how many orders were asked and fields sent.
+    pub pipe: u64 = 0
+    pub piped: u64 = 0
+    pub pipe_shown: u64 = 0
+    pub pipe_read: u64 = 0
+    pub pipe_asked: u32 = 0
+    pub pipe_fields: u32 = 0
+
     /// Data of an upload that comes word by word through a register: how many words wait behind the graphics memory.
     pub words: u64 = 0
 
@@ -146,11 +155,12 @@ pub fn GsPort.new(vram: u64) -> GsPort needs { std.Unsafe } {
 }
 
 /// A new field of the picture begins.
-pub fn GsPort.field(mut g: GsPort, n: u64) {
+pub fn GsPort.field(mut g: GsPort, n: u64) needs { std.Unsafe, Host } {
     // CSR shows the field in bits 12 and 13.
     g.csr = (g.csr & ~0x3000u64) | ((n & 1) << 13) | ((n & 1) << 12) | 8
     g.news |= 8
     if g.tape.on { g.tape.field(n) }
+    if g.pipe != 0 { g.stream_field(n) }
 }
 
 pub fn GsPort.reset(mut g: GsPort) {
@@ -180,8 +190,9 @@ pub fn GsPort.read(g: GsPort, address: u32) -> u64 {
         _ => g.csr
     }
 }
-pub fn GsPort.write_display(mut g: GsPort, address: u32, x: u64) {
+pub fn GsPort.write_display(mut g: GsPort, address: u32, x: u64) needs { std.Unsafe, Host } {
     if g.tape.on { g.tape.display(address & 0x1ff0, x) }
+    if g.pipe != 0 { g.stream(F_DISPLAY, address & 0x1ff0, x) }
     match address & 0x1ff0 {
         0x1000 => {
             if (x & 0x200) != 0 { g.reset() }
@@ -247,6 +258,10 @@ pub fn Machine.gs_download(mut m: Machine, at: u64, n: u32) -> u32 needs { std.U
     out
 }
 fn Machine.gs_download_work(mut m: Machine, at: u64, n: u32) -> u32 needs { std.Unsafe, Host } {
+    if m.gs.pipe != 0 {
+        m.gs.stream_ask(F_READ, n, at, 0)
+        return n
+    }
     m.gs.download(at, n)
     if m.gs.tape.on { m.gs.tape.download(n) }
     n
@@ -271,6 +286,7 @@ pub fn Machine.gif_write(mut m: Machine, address: u32, x: u32) needs { std.Unsaf
     m.gs.gif.write(address, x)
     if (address & 0xff) == 0 && (x & 1) != 0 { m.gs.kicked = [] }
     if m.gs.tape.on { m.gs.tape.interface(address, x) }
+    if m.gs.pipe != 0 { m.gs.stream(F_INTERFACE, address, x.to_u64()) }
     m.gs.let_go()
     m.gs_news()
 }

@@ -235,6 +235,7 @@ pub fn GsPort.take(mut g: GsPort, path: u32, at: u64, n: u32) -> u32 needs { std
     g.tally.add(T_PATH + slot, i.to_u64())
     g.hand_out()
     if g.tape.on && i > 0 { g.tape.packets(path, at, i) }
+    if g.pipe != 0 && i > 0 { g.stream_packets(path, at, i) }
     i
 }
 

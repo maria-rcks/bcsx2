@@ -154,7 +154,8 @@ pub fn card_state(team: u64) -> u32 needs { std.Unsafe, Host } {
     seen(team + CARD)
 }
 /// Lets the card draw from now on.
-pub fn GsPort.hire_card(mut g: GsPort, team: u64, memory: u64) needs { std.Unsafe } {
+pub fn GsPort.hire_card(mut g: GsPort, team: u64, memory: u64) needs { std.Unsafe, Host } {
+    if g.pipe != 0 { return g.stream_ask(F_HIRE_CARD, 0, team, memory) }
     g.hire(team, 1)
     g.pages = memory + PAGES_AT
     g.card = g.team != 0
@@ -178,6 +179,7 @@ pub fn card_kit(memory: u64, scale: u32) -> u32 needs { std.Unsafe, Host } {
 @overflow(wrap)
 pub fn GsPort.rescale(mut g: GsPort, memory: u64, scale: u32) needs { std.Unsafe, Host } {
     if !g.card || g.scale == scale { return }
+    if g.pipe != 0 { return g.stream_ask(F_RESCALE, scale, memory, 0) }
     g.room()
     let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
     poke32(at, RESCALE)
@@ -1195,6 +1197,11 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
     let s = g.screen()
     if s.w == 0 || s.h == 0 { return true }
     if !s.fits_page(g.scale) { return false }
+    if g.pipe != 0 {
+        g.stream(F_SHOW, 0, 0)
+        g.stream_on()
+        return true
+    }
     g.shows += 1
     g.hand_out()
     g.look_around()
@@ -1223,12 +1230,19 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
 pub fn GsPort.old_work(g: GsPort) -> bool { g.old_left > 0 }
 /// The same in words, for the last picture that is done, without taking it away from `card_time`.
 pub fn GsPort.card_last(g: GsPort) -> str needs { std.Unsafe } {
+    if g.pipe != 0 { return "${peek64(g.pipe + P_STATE + 56) / 1000} us" }
     let n = seen(g.team + CARD + 56)
     if n == 0 { "not known yet" } else { "${peek64(g.team + CARD + 64) / 1000} us for picture $n" }
 }
 /// The card's own time for a picture, in nanoseconds, if a new one is done since the last call, or 0.
 @overflow(wrap)
 pub fn GsPort.card_time(mut g: GsPort) -> u64 needs { std.Unsafe } {
+    if g.pipe != 0 {
+        let n = seen(g.pipe + P_STATE + 48)
+        if n == g.time_seen { return 0 }
+        g.time_seen = n
+        return peek64(g.pipe + P_STATE + 56)
+    }
     let n = seen(g.team + CARD + 56)
     if n == g.time_seen || (n - g.times_from).to_i32() <= 0 { return 0 }
     g.time_seen = n

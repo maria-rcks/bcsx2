@@ -34,6 +34,7 @@ const HELP: str = """
       --rest-at N  after N pictures in the window, wait for a second as if it were minimised
       --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac. In a window it does anyway, and the menu changes it
+      --one-thread keep all of the graphics' preparation on the main thread
       --hands N    let the processor draw, with N more cores. 3 without it
       --scale N    with the graphics card: draw 2 or 3 times as fine
       --cache DIR  keep what the graphics card needs in DIR, so that the next run has it at once
@@ -59,6 +60,8 @@ pub struct Options {
     tape_from: u64 = 0
     wav: str = ""
     memory: str = ""
+    /// The heavy half of the graphics has a thread of its own (front.blood).
+    thread: bool = true
     times: str = ""
     counts: str = ""
     hands: u32 = USUAL_HANDS
@@ -106,7 +109,7 @@ fn options(args: Vec<str>) -> Options {
             if parts.len() == 3 { o.parts.push((parts[0].clone(), std.num.parse_u64(parts[1]) ?? 0, std.num.parse_u64(parts[2]) ?? 0)) }
         } else {
             took = false
-            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--messages" { o.messages = true } else if args[i] == "--vif-log" { o.vif_log = true } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
+            if args[i] == "--log" { o.log = true } else if args[i] == "--metal" { o.metal = true } else if args[i] == "--mute" { o.mute = true } else if args[i] == "--list" { o.list = true } else if args[i] == "--single" { o.single = true } else if args[i] == "--compare" { o.compare = true } else if args[i] == "--interpret" { o.interpret = true } else if args[i] == "--trace" { o.trace = true } else if args[i] == "--messages" { o.messages = true } else if args[i] == "--vif-log" { o.vif_log = true } else if args[i] == "--one-thread" { o.thread = false } else if args[i] == "--window" { o.window = true } else if args[i] == "--background" {
                 o.window = true
                 o.background = true
             } else { o.path = args[i].clone() }
@@ -274,12 +277,17 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         // need one each. Every worker has to get a thread: the drawing waits for all of them. And three
         // more fast cores are what an M2 has.
         let free = std.tasks.Tasks.width().to_u32()
-        let own: u32 = if can { 4 } else { 2 }
+        let own: u32 = (if can { 4u32 } else { 2u32 }) + (if o.thread { 1u32 } else { 0u32 })
         let most = if free <= own { 0 } else if free - own > 3 { 3 } else { free - own }
         if hands > most { hands = most }
     }
     // Without a window, the card's worker is the only one.
     if o.metal && !o.window { hands = 0 }
+    // A recording needs the whole chip here. And every thread has to get a core.
+    let free = std.tasks.Tasks.width().to_u32()
+    let lead = o.thread && o.tape.is_empty() && free > 2
+    if lead && !o.window && hands + 2 > free { hands = free - 2 }
+    let pipe = if lead { front_open(!o.counts.is_empty()) } else { 0 }
     let team = if hands == 0 { 0 } else { team_open() }
     let desk = if can { team_open() } else { 0 }
     let memory = if desk != 0 { card_memory() } else { 0 }
@@ -297,6 +305,8 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let e = fork { team_work(team, vram, 4, hands) }
         let f = fork { team_work(team, vram, 5, hands) }
         let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory, o.cache) }
+        let h = fork { front_work(pipe, vram) }
+        if pipe != 0 { m.gs.lead(pipe) }
         // In a window `follow_menu` lets the card go on as soon as it is open, which is before the first picture.
         if o.metal && !o.window && memory != 0 && card_there(desk) { m.gs.hire_card(desk, memory) } else { m.gs.hire(team, hands) }
         if o.metal && !o.window && !m.gs.card {
@@ -361,6 +371,8 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         by_card = m.gs.card
         scale = m.gs.scale
         m.gs.dismiss()
+        if pipe != 0 { m.gs.lead_no_more() }
+        front_close(pipe)
         team_close(team)
         team_close(desk)
         a.join_ok()
@@ -370,6 +382,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         e.join_ok()
         f.join_ok()
         g.join_ok()
+        h.join_ok()
     }
     let _ = std.sys.Stdio.write_out(m.out) ?? ()
     let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()

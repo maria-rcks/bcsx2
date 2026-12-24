@@ -199,7 +199,8 @@ fn write_rows(vram: u64, at: u64, me: u32, hands: u32) needs { std.Unsafe } {
 
 /// Lets a team of `hands` workers draw from now on.
 @overflow(wrap)
-pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe } {
+pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe, Host } {
+    if g.pipe != 0 { return g.stream_ask(F_HIRE, hands, team, 0) }
     if team == 0 || hands == 0 || std.mem.size_of<Order>() > ORDER - 16 || std.mem.size_of<Known>() > 1024 { return }
     g.team = team
     g.staff = hands
@@ -218,6 +219,7 @@ pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe } {
 
 /// Finishes everything and draws alone again.
 pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.pipe != 0 { return g.stream_ask(F_DISMISS, 0, 0, 0) }
     g.catch_up()
     // The card may still be reading a picture for the window, which `catch_up` doesn't wait for.
     if g.card { g.wait_for_card() }
@@ -324,6 +326,7 @@ pub fn GsPort.hand_out(mut g: GsPort) needs { std.Unsafe, Host } {
 /// Waits until everything is drawn.
 @overflow(wrap)
 pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.pipe != 0 { return g.stream_ask(F_CATCH_UP, 0, 0, 0) }
     g.send_words()
     let why = g.why
     g.why = T_WAIT_OTHER

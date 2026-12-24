@@ -142,13 +142,15 @@ const T_EVENTS: u64 = 29
 pub const T_IPU: u64 = 30
 pub const T_PATCHES: u64 = 31
 pub const T_DEVICES: u64 = 32
-const TALLY: u64 = 33
-const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses"
+pub const T_WAIT_FRONT: u64 = 33
+pub const T_FRONT: u64 = 34
+const TALLY: u64 = 35
+const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses wait_graphics_thread_us graphics_thread_us"
 
 pub struct Tally {
     pub on: bool = false
-    pub n: [u64; 33] = [0; 33]
-    before: [u64; 33] = [0; 33]
+    pub n: [u64; 35] = [0; 35]
+    before: [u64; 35] = [0; 35]
     /// For uploads: what lay at a place last, as numbers for place and bytes.
     seen: Vec<(u64, u64)> = []
     /// The kernel's functions, by number.
@@ -178,8 +180,10 @@ pub fn Tally.upload(mut t: Tally, place: u64, at: u64, size: u64) needs { std.Un
 
 /// The line for the picture that just ended.
 @overflow(wrap)
-pub fn Machine.tally_line(mut m: Machine, picture: u64) -> str {
+pub fn Machine.tally_line(mut m: Machine, picture: u64) -> str needs { std.Unsafe } {
     let t = m.gs.tally.n
+    // What the graphics thread did, up to the last field that it has finished.
+    if m.gs.pipe != 0 { for i in [T_SETTLED, T_STATES, T_UPLOADS, T_UPLOADED, T_SAME, T_SAME_BYTES, T_PALETTES, T_PALETTES_SAME, T_COPIES, T_ALONE, T_WAIT_STATE, T_WAIT_UPLOAD, T_WAIT_ROOM, T_WAIT_PALETTE, T_WAIT_OTHER, T_FRONT] { t[i] = peek64(m.gs.pipe + P_COUNTED + i * 8) } }
     t[T_PRIMS] = m.gs.count.prims
     t[T_VU_ENTERED] = m.vu.native.entered
     t[T_VU_INTERPRETED] = m.vu.native.interpreted
@@ -192,7 +196,7 @@ pub fn Machine.tally_line(mut m: Machine, picture: u64) -> str {
     let out = "$picture"
     for i in 0u64..TALLY {
         let x = t[i] - m.gs.tally.before[i]
-        out.push(" ${if (i >= T_WAIT_STATE && i <= T_WAIT_OTHER) || i == T_IPU { x / 1000 } else { x }}")
+        out.push(" ${if (i >= T_WAIT_STATE && i <= T_WAIT_OTHER) || i == T_IPU || i >= T_WAIT_FRONT { x / 1000 } else { x }}")
     }
     m.gs.tally.before = t
     out.push("\n")

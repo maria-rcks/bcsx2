@@ -134,7 +134,7 @@ pub fn GsPort.screen(g: GsPort) -> Screen {
 pub fn GsPort.picture(mut g: GsPort) -> Picture needs { std.Unsafe, Host } {
     let s = g.screen()
     if s.w == 0 || s.h == 0 { return Picture {} }
-    if g.card && s.fits_page(g.scale) { return g.picture_by_card(s) }
+    if g.card && g.pipe == 0 && s.fits_page(g.scale) { return g.picture_by_card(s) }
     g.catch_up()
     let Screen { one, two, left, top, step, w, h, halved, bare, back, fixed, weight } = s
     let wide = w.to_u64() * 4

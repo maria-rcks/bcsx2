@@ -1,0 +1,306 @@
+/// The heavy half of the graphics on a thread of its own.
+///
+/// The main thread's chip keeps what a program can see: whose turn it is on the three paths, the registers, SIGNAL, FINISH and LABEL,
+/// and the clock. It goes through the same code as before and stops where only drawing is left. What it took, after every mask
+/// and stop, goes into a stream in shared memory, as a tape would hold it. A second chip on another thread lives from that stream
+/// and does all the rest: states, palettes, uploads, and the orders for the workers or the graphics card.
+///
+/// So the console's time never depends on the other thread, and the pictures are those of the tape. The main thread waits for
+/// it when a program reads the graphics memory, when the stream is full, and so that it's never more than one picture ahead.
+namespace bcsx2
+
+// The shared memory. Numbers that different threads write are 128 bytes apart.
+/// How far the stream is written and read, in bytes without end.
+const P_HEAD: u64 = 0
+const P_TAIL: u64 = 128
+const P_CLOSED: u64 = 256
+const P_ASLEEP: u64 = 384
+const P_LOCK: u64 = 512
+const P_BELL: u64 = 640
+/// The number of the last order that was answered, and how many fields are through.
+const P_ANSWER: u64 = 768
+const P_FIELDS: u64 = 776
+/// What the main thread knows of the other chip: see `Front.tell`.
+const P_STATE: u64 = 896
+const P_COUNTED: u64 = 1024
+const P_DATA: u64 = 0x1000
+const P_SIZE: u64 = 0x2000000
+/// So much is written before the other side hears of it.
+const P_AT_ONCE: u64 = 4096
+
+// What stands in the stream: 16 bytes with the kind and three numbers, and the data behind it.
+const F_SKIP: u32 = 0
+const F_PACKETS: u32 = 1
+const F_DISPLAY: u32 = 2
+const F_FIELD: u32 = 3
+const F_READ: u32 = 4
+const F_INTERFACE: u32 = 5
+const F_SHOW: u32 = 6
+const F_CATCH_UP: u32 = 7
+const F_HIRE: u32 = 8
+const F_HIRE_CARD: u32 = 9
+const F_DISMISS: u32 = 10
+const F_RESCALE: u32 = 11
+
+/// Shared memory for the stream, or 0. With `count`, the other chip counts what it does.
+pub fn front_open(count: bool) -> u64 needs { std.Unsafe, Host } {
+    let pipe = Host.map(0, P_DATA + P_SIZE, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
+    if pipe == std.u64.MAX { return 0 }
+    let _ = Host.lock_init(pipe + P_LOCK, 0)
+    let _ = Host.bell_init(pipe + P_BELL, 0)
+    poke32(pipe + P_COUNTED + 512, if count { 1 } else { 0 })
+    pipe
+}
+/// Lets the other thread go home, once it has done everything.
+pub fn front_close(pipe: u64) needs { std.Unsafe, Host } {
+    if pipe == 0 { return }
+    show(pipe + P_CLOSED, 1)
+    front_wake(pipe)
+}
+fn front_wake(pipe: u64) needs { std.Unsafe, Host } {
+    // Either this sees the sleeper, or the sleeper sees the new number before it lies down.
+    std.sync.fence(.SeqCst)
+    if peek32(pipe + P_ASLEEP) == 0 { return }
+    let _ = Host.lock(pipe + P_LOCK)
+    let _ = Host.ring(pipe + P_BELL)
+    let _ = Host.unlock(pipe + P_LOCK)
+}
+@inline fn seen_far(at: u64) -> u64 needs { std.Unsafe } {
+    let x = peek64(at)
+    std.sync.fence(.Acquire)
+    x
+}
+@inline fn show_far(at: u64, x: u64) needs { std.Unsafe } {
+    std.sync.fence(.Release)
+    poke64(at, x)
+}
+
+// ---- The main thread's side
+
+/// From now on the chip behind `pipe` does the heavy half. Before anything was drawn.
+pub fn GsPort.lead(mut g: GsPort, pipe: u64) { g.pipe = pipe }
+/// The other chip has finished everything, and this one is whole again.
+pub fn GsPort.lead_no_more(mut g: GsPort) {
+    g.pipe = 0
+    g.card = false
+    g.scale = 1
+    g.stale = true
+}
+
+/// A place for `size` bytes behind each other in the stream.
+@overflow(wrap)
+fn GsPort.stream_room(mut g: GsPort, size: u64) -> u64 needs { std.Unsafe, Host } {
+    let at = g.piped & (P_SIZE - 1)
+    let skip = if at + size > P_SIZE { P_SIZE - at } else { 0 }
+    if g.piped + skip + size - g.pipe_read > P_SIZE {
+        g.stream_on()
+        let begun = g.tally.clock()
+        while true {
+            g.pipe_read = seen_far(g.pipe + P_TAIL)
+            if g.piped + skip + size - g.pipe_read <= P_SIZE { break }
+        }
+        g.tally.since(T_WAIT_FRONT, begun)
+    }
+    if skip > 0 {
+        poke32(g.pipe + P_DATA + at, F_SKIP)
+        g.piped += skip
+    }
+    let to = g.pipe + P_DATA + (g.piped & (P_SIZE - 1))
+    g.piped += size
+    to
+}
+/// Shows the other side everything that is written.
+fn GsPort.stream_on(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.pipe_shown == g.piped { return }
+    g.pipe_shown = g.piped
+    show_far(g.pipe + P_HEAD, g.piped)
+    front_wake(g.pipe)
+}
+@overflow(wrap)
+fn GsPort.stream(mut g: GsPort, kind: u32, a: u32, x: u64) needs { std.Unsafe, Host } {
+    let to = g.stream_room(16)
+    poke32(to, kind)
+    poke32(to + 4, a)
+    poke64(to + 8, x)
+    if g.piped - g.pipe_shown >= P_AT_ONCE { g.stream_on() }
+}
+@overflow(wrap)
+fn GsPort.stream_packets(mut g: GsPort, path: u32, at: u64, n: u32) needs { std.Unsafe, Host } {
+    let size = n.to_u64() * 16
+    let to = g.stream_room(16 + size)
+    poke32(to, F_PACKETS)
+    poke32(to + 4, path)
+    poke64(to + 8, n.to_u64())
+    let _ = Host.copy(to + 16, at, size)
+    if g.piped - g.pipe_shown >= P_AT_ONCE { g.stream_on() }
+}
+/// An order that has to be done before the main thread goes on. Two numbers more lie behind it.
+@overflow(wrap)
+fn GsPort.stream_ask(mut g: GsPort, kind: u32, a: u32, x: u64, y: u64) needs { std.Unsafe, Host } {
+    g.pipe_asked += 1
+    let to = g.stream_room(32)
+    poke32(to, kind)
+    poke32(to + 4, a)
+    poke64(to + 8, x)
+    poke64(to + 16, y)
+    poke64(to + 24, g.pipe_asked.to_u64())
+    g.stream_on()
+    let begun = g.tally.clock()
+    while seen(g.pipe + P_ANSWER) != g.pipe_asked {}
+    g.tally.since(T_WAIT_FRONT, begun)
+    g.look_front()
+}
+/// Takes over what the main thread asks its own chip for.
+fn GsPort.look_front(mut g: GsPort) needs { std.Unsafe } {
+    let at = g.pipe + P_STATE
+    g.card = peek32(at) != 0
+    g.scale = peek32(at + 4)
+    g.old_left = peek32(at + 8)
+    g.left_out = peek64(at + 16)
+    g.waited = peek64(at + 24)
+    g.count.waits = peek64(at + 32)
+    g.count.pixels = peek64(at + 40)
+}
+/// A field ended. The one before has to be through.
+@overflow(wrap)
+fn GsPort.stream_field(mut g: GsPort, n: u64) needs { std.Unsafe, Host } {
+    g.stream(F_FIELD, 0, n)
+    g.stream_on()
+    g.pipe_fields += 1
+    let begun = g.tally.clock()
+    while (g.pipe_fields - seen(g.pipe + P_FIELDS)).to_i32() > 1 {}
+    g.tally.since(T_WAIT_FRONT, begun)
+    g.look_front()
+}
+
+/// The transfer that goes on takes `n` bits. Only how far it is counts here.
+@overflow(wrap)
+fn GsPort.pass_over(mut g: GsPort, n: u64) {
+    if g.move_.way != 0 { return }
+    let bits = g.move_.l.bits.to_u64()
+    let all = g.move_.rest_bits.to_u64() + n
+    let at = g.move_.at_y.to_u64() * g.move_.w.to_u64() + g.move_.at_x.to_u64() + all / bits
+    g.move_.rest_bits = (all % bits).to_u32()
+    if at >= g.move_.w.to_u64() * g.move_.h.to_u64() {
+        g.move_.way = 3
+        return
+    }
+    g.move_.at_x = (at % g.move_.w.to_u64()).to_u32()
+    g.move_.at_y = (at / g.move_.w.to_u64()).to_u32()
+}
+/// What the clock needs of the registers, in place of `settle`.
+@overflow(wrap)
+fn GsPort.settle_light(mut g: GsPort) {
+    g.stale = false
+    let mode = g.mode()
+    let c = ((mode >> 9) & 1).to_u64()
+    let scissor = g.r[0x40 + c]
+    let offset = g.r[0x18 + c]
+    g.draw.mode = mode
+    g.draw.left = field(scissor, 0, 11).to_i32()
+    g.draw.right = field(scissor, 16, 11).to_i32()
+    g.draw.top = field(scissor, 32, 11).to_i32()
+    g.draw.bottom = field(scissor, 48, 11).to_i32()
+    g.draw.off_x = field(offset, 0, 16).to_i32()
+    g.draw.off_y = field(offset, 32, 16).to_i32()
+}
+
+// ---- The other thread
+
+/// Tells the main thread how it stands here.
+fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { std.Unsafe } {
+    let at = pipe + P_STATE
+    poke32(at, if g.card { 1 } else { 0 })
+    poke32(at + 4, g.scale)
+    poke32(at + 8, g.old_left)
+    poke64(at + 16, g.left_out)
+    poke64(at + 24, g.waited)
+    poke64(at + 32, g.count.waits)
+    poke64(at + 40, g.pixels())
+    if g.card {
+        let ns = g.card_time()
+        if ns != 0 {
+            poke64(at + 56, ns)
+            poke32(at + 48, g.time_seen)
+        }
+    }
+    if g.tally.on { for i in 0u64..TALLY { poke64(pipe + P_COUNTED + i * 8, g.tally.n[i]) } }
+}
+/// How far the stream is written, once that is beyond `old`, or `old` when nothing will come any more.
+fn front_next(pipe: u64, old: u64) -> u64 needs { std.Unsafe, Host } {
+    for _i in 0u32..20000u32 {
+        let now = seen_far(pipe + P_HEAD)
+        if now != old || peek32(pipe + P_CLOSED) != 0 { return now }
+    }
+    let _ = Host.lock(pipe + P_LOCK)
+    poke32(pipe + P_ASLEEP, 1)
+    std.sync.fence(.SeqCst)
+    while peek64(pipe + P_HEAD) == old && peek32(pipe + P_CLOSED) == 0 { let _ = Host.wait(pipe + P_BELL, pipe + P_LOCK) }
+    poke32(pipe + P_ASLEEP, 0)
+    let _ = Host.unlock(pipe + P_LOCK)
+    seen_far(pipe + P_HEAD)
+}
+/// Draws what comes through the stream, until it is closed.
+@overflow(wrap)
+pub fn front_work(pipe: u64, vram: u64) needs { std.Unsafe, Host } {
+    if pipe == 0 { return }
+    let g = GsPort.new(vram)
+    g.tally.on = peek32(pipe + P_COUNTED + 512) != 0
+    let done: u64 = 0
+    while true {
+        let ready = front_next(pipe, done)
+        if ready == done { return }
+        let begun = g.tally.clock()
+        while done != ready {
+            let at = pipe + P_DATA + (done & (P_SIZE - 1))
+            let kind = peek32(at)
+            let a = peek32(at + 4)
+            let x = peek64(at + 8)
+            match kind {
+                F_SKIP => done += P_SIZE - (done & (P_SIZE - 1))
+                F_PACKETS => {
+                    let _ = g.take(a, at + 16, x.to_u32())
+                    done += 16 + x * 16
+                }
+                F_DISPLAY => {
+                    g.write_display(a, x)
+                    done += 16
+                }
+                F_INTERFACE => {
+                    g.gif.write(a, x.to_u32())
+                    // What is in the stream got past every mask and stop already.
+                    g.gif.mode = 0
+                    g.gif.ctrl = 0
+                    done += 16
+                }
+                F_FIELD => {
+                    g.field(x)
+                    g.hand_out()
+                    g.tell_lead(pipe)
+                    show(pipe + P_FIELDS, peek32(pipe + P_FIELDS) + 1)
+                    done += 16
+                }
+                F_SHOW => {
+                    let _ = g.show_by_card()
+                    done += 16
+                }
+                _ => {
+                    let y = peek64(at + 16)
+                    match kind {
+                        F_READ => g.download(x, a)
+                        F_HIRE => g.hire(x, a)
+                        F_HIRE_CARD => g.hire_card(x, y)
+                        F_DISMISS => g.dismiss()
+                        F_RESCALE => g.rescale(x, a)
+                        _ => g.catch_up()
+                    }
+                    g.tell_lead(pipe)
+                    done += 32
+                    show(pipe + P_ANSWER, peek32(at + 24))
+                }
+            }
+            show_far(pipe + P_TAIL, done)
+        }
+        g.tally.since(T_FRONT, begun)
+    }
+}

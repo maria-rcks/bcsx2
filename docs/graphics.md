@@ -97,6 +97,14 @@ No program of ps2autotests measures any of it, so all of them print the same wit
 - **A block of DMA is still taken at once.** MADR and QWC jump to its end, and only CHCR, D_STAT and the interrupt come later. A program that watches those two sees no time pass.
 - **The ring buffer in memory** (MFIFO) has no check against writing over what the chip's channel hasn't read. Nothing describes what a console does then. Programs look at TADR before they write, and that is always true here. The chip is never slower than a console's, so a program that doesn't look, and works there, works here.
 
+## On a thread of its own
+
+The main thread's chip only keeps what a program can see, and the clock. It runs the same code as a chip that does everything and stops where only drawing is left (`g.pipe != 0`), so there is one set of rules for the time. What it took goes into a stream in shared memory, and a second chip on another thread does the rest from there (`src/gs/front.blood`). It is the stream of a tape, which is played back to the same bits.
+
+- The console's time never depends on that thread. A program runs the same with `--one-thread`.
+- The main thread waits for it when the graphics memory is read, when 32 MB are full, and at the end of a field until the field before is through. So no picture is more than one behind.
+- A recording and `--compare` keep everything on the main thread.
+
 ## On the graphics card
 
 `src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a Mac's window the card draws unless `--hands` asks for the cores, and the menu's "Draw with the Graphics Card" changes between both while a game runs. The card is opened while the window comes up, and a game begins when both are ready. After a second without it, or when no card can, the cores draw.

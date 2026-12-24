@@ -39,7 +39,7 @@ fn GsPort.start_transfer(mut g: GsPort) needs { std.Unsafe, Host } {
     if way == 2 {
         g.tally.add(T_COPIES, 1)
         g.copy_takes(t)
-        if !g.send_copy(t) {
+        if g.pipe == 0 && !g.send_copy(t) {
             g.catch_up()
             g.copy_inside(t)
             g.touch(t.pages())
@@ -113,6 +113,7 @@ const WORDS_AT_ONCE: u64 = 512
 const HELD_WORDS: u64 = 0x401000
 @overflow(wrap)
 fn GsPort.keep_word(mut g: GsPort, x: u64) needs { std.Unsafe, Host } {
+    if g.pipe != 0 { return g.pass_over(64) }
     if g.simple || g.move_.way != 0 || g.move_.l.bits == 24 {
         g.upload_word(x)
         return
@@ -136,6 +137,7 @@ fn GsPort.send_words(mut g: GsPort) needs { std.Unsafe, Host } {
 @overflow(wrap)
 fn GsPort.upload(mut g: GsPort, at: u64, size: u64) needs { std.Unsafe, Host } {
     g.count.uploaded += size
+    if g.pipe != 0 { return g.pass_over(size * 8) }
     if g.tally.on && g.move_.way == 0 {
         let t = g.move_
         g.tally.upload(t.base.to_u64() | (t.bw.to_u64() << 14) | (t.x.to_u64() << 20) | (t.y.to_u64() << 31) | (t.at_y.to_u64() << 42) | (t.l.psm.to_u64() << 54), at, size)
