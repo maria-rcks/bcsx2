@@ -20,5 +20,11 @@ look missing-light gone --light
 look missing-dark gone --dark
 rm "$out/before-missing.png"
 look many-first many --add "$many" --light --size 1240x800
+# A new library that fills up while its window is built: whichever comes first, it has to work. Four at a time.
+for n in 1 2 3; do
+  for i in 1 2 3 4; do look again-$n$i again-$n$i --add "$many" --light > "$w/said-$n$i" 2>&1 & done; wait
+done
+cat "$w"/said-*; for f in "$out"/again-*.png; do [ "$f" != "$out/again-11.png" ] && cmp -s "$f" "$out/again-11.png" && rm "$f" || echo "$(basename "$f") is there to look at"; done
+[ "$(cat "$w"/said-* | grep -c '200 games')" = 12 ] || { echo "FAIL not all of 12 new libraries were drawn"; bad=1; }
 look many-again many --dark --size 1240x800
 [ $bad = 0 ] && echo "RESULT: all pictures are in $out" || { echo "RESULT: pictures are missing"; exit 1; }

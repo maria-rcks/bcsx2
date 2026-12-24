@@ -42,6 +42,7 @@ static void say(NSArray<NSString *> *parts) {
 - (BOOL)sameAs:(LibraryGame *)g { return g && g.gone == self.gone && [g.title isEqual:self.title] && [g.path isEqual:self.path] && [g.cover isEqual:self.cover]; }
 @end
 
+static void on_window(void (^what)(void)) { dispatch_async(dispatch_get_main_queue(), what); }
 static BOOL calm(void) { return hushed || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 
 // ---- Covers, made off the main thread
@@ -469,7 +470,8 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
 }
 
 - (NSCollectionLayoutSection *)sectionFor:(CGFloat)width {
-  CGFloat side = 22, gap = 14, room = width - 2 * side;
+  // A window that is just being built can be asked without any width, and a layout must not have negative sizes.
+  CGFloat side = 22, gap = 14, room = MAX(width - 2 * side, LEAST);
   columns = MAX(1, (NSInteger)floor((room + gap) / (LEAST + 2 * RING + gap)));
   CGFloat tile = floor((room - gap * (columns - 1)) / columns), tall = round((tile - 2 * RING) * 1.4) + 2 * RING + NAME;
   NSCollectionLayoutItem *item = [NSCollectionLayoutItem itemWithLayoutSize:[NSCollectionLayoutSize sizeWithWidthDimension:[NSCollectionLayoutDimension absoluteDimension:tile] heightDimension:[NSCollectionLayoutDimension absoluteDimension:tall]]];
@@ -545,6 +547,7 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   if (again.count) [next reloadItemsWithIdentifiers:again];
   shown = list;
   [source applySnapshot:next animatingDifferences:listed && !calm() && self.window.visible];
+  on_window(^{ [self ring:NO]; });
   if (![list containsObject:@(chosen)]) chosen = list.firstObject.unsignedLongLongValue;
   [self ring:NO];
   nothing.hidden = games.count > 0;
@@ -563,6 +566,8 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
 - (void)ring:(BOOL)see {
   NSUInteger i = [shown indexOfObject:@(chosen)];
   if (i == NSNotFound) { grid.selectionIndexPaths = [NSSet set]; return; }
+  // The grid may not have the newest list yet. It is asked again when it does.
+  if (grid.numberOfSections < 1 || (NSInteger)i >= [grid numberOfItemsInSection:0]) return;
   NSIndexPath *at = [NSIndexPath indexPathForItem:(NSInteger)i inSection:0];
   grid.selectionIndexPaths = [NSSet setWithObject:at];
   if (!see) return;
@@ -901,7 +906,7 @@ static BOOL is_picture(id<NSDraggingInfo> what) {
     struct rusage b;
     getrusage(RUSAGE_SELF, &b);
     double busy = (b.ru_utime.tv_sec - a.ru_utime.tv_sec + b.ru_stime.tv_sec - a.ru_stime.tv_sec) * 1e3 + (b.ru_utime.tv_usec - a.ru_utime.tv_usec + b.ru_stime.tv_usec - a.ru_stime.tv_usec) / 1e3;
-    printf("%s: %lu games, all there after %.0f ms, %.1f ms of work in 2 s of rest, %ld MB at most%s\n", picture.lastPathComponent.UTF8String, (unsigned long)self->games.count, took * 1e3, busy, b.ru_maxrss >> 20, good ? "" : ", NOT WRITTEN");
+    printf("%s: %lu games, %lu tiles in sight, %s, all there after %.0f ms, %.1f ms of work in 2 s of rest, %ld MB at most%s\n", picture.lastPathComponent.UTF8String, (unsigned long)self->games.count, (unsigned long)self->grid.visibleItems.count, self->nothing.hidden ? "not called empty" : "called empty", took * 1e3, busy, b.ru_maxrss >> 20, good ? "" : ", NOT WRITTEN");
     fflush(stdout);
     [NSApp terminate:nil];
   });
@@ -953,7 +958,11 @@ __attribute__((constructor)) static void prepare(void) {
   finished = dispatch_semaphore_create(0);
 }
 static NSString *text_of(const uint8_t *text, uint64_t len) { return [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] ?: @""; }
-static void on_window(void (^what)(void)) { dispatch_async(dispatch_get_main_queue(), what); }
+
+// For a test: what went wrong, in words.
+static void say_why(NSException *x) {
+  fprintf(stderr, "EXCEPTION %s: %s\n%s\n", x.name.UTF8String, x.reason.UTF8String, [x.callStackSymbols componentsJoinedByString:@"\n"].UTF8String);
+}
 
 int32_t bcsx2_library_disc_inside(void) { @autoreleasepool { return [NSBundle.mainBundle pathForResource:@"start" ofType:@"iso"] != nil; } }
 
@@ -964,6 +973,7 @@ void bcsx2_library_run(const char *folder, const char *png, int32_t look, int32_
     if (png[0]) picture = [NSURL fileURLWithPath:[NSString stringWithUTF8String:png]].path;
     trial = tried;
     hushed = picture || trial;
+    if (hushed) NSSetUncaughtExceptionHandler(say_why);
     covers = [NSCache new];
     covers.totalCostLimit = 64 << 20;
     makers = [NSOperationQueue new];

@@ -46,6 +46,8 @@ typedef enum : NSUInteger { NSUTF8StringEncoding = 4 } NSStringEncoding;
 @interface NSURL (More) @property (getter=isFileURL, readonly) BOOL fileURL; @property (readonly) NSString *pathExtension; @end
 @interface NSFileManager (More) - (BOOL)createDirectoryAtPath:(NSString *)p withIntermediateDirectories:(BOOL)i attributes:(NSDictionary *)a error:(NSError **)e; @end
 @interface NSBundle (More) @property (readonly) NSURL *executableURL; @end
+@interface NSException : NSObject @property (readonly) NSString *name, *reason; @property (readonly) NSArray<NSString *> *callStackSymbols; @end
+typedef void NSUncaughtExceptionHandler(NSException *); void NSSetUncaughtExceptionHandler(NSUncaughtExceptionHandler *);
 typedef NSString *NSNotificationName;
 @interface NSNotification (More) @property (readonly) id object; @property (readonly) NSDictionary *userInfo; @end
 @interface NSNotificationCenter : NSObject @property (class, readonly) NSNotificationCenter *defaultCenter; - (void)addObserver:(id)o selector:(SEL)s name:(NSNotificationName)n object:(id)x; @end
@@ -151,6 +153,7 @@ typedef enum : NSUInteger { NSDragOperationNone = 0, NSDragOperationCopy = 1 } N
 @interface NSCollectionViewItem : NSViewController @property (getter=isSelected) BOOL selected; - (void)prepareForReuse; @end
 @protocol NSCollectionViewDelegate <NSObject> @end
 @interface NSCollectionView : NSView @property (weak) id<NSCollectionViewDelegate> delegate; @property (getter=isSelectable) BOOL selectable; @property BOOL allowsEmptySelection; @property (copy) NSArray<NSColor *> *backgroundColors; @property NSCollectionViewLayout *collectionViewLayout; @property (copy) NSSet<NSIndexPath *> *selectionIndexPaths;
+@property (readonly) NSInteger numberOfSections; - (NSInteger)numberOfItemsInSection:(NSInteger)s;
 - (void)registerClass:(Class)c forItemWithIdentifier:(NSString *)i; - (__kindof NSCollectionViewItem *)makeItemWithIdentifier:(NSString *)i forIndexPath:(NSIndexPath *)p; - (NSArray<NSCollectionViewItem *> *)visibleItems; - (NSCollectionViewItem *)itemAtIndexPath:(NSIndexPath *)p; - (NSIndexPath *)indexPathForItemAtPoint:(NSPoint)p; @end
 @interface NSDiffableDataSourceSnapshot<S, I> : NSObject - (void)appendSectionsWithIdentifiers:(NSArray *)s; - (void)appendItemsWithIdentifiers:(NSArray<I> *)i; - (void)reloadItemsWithIdentifiers:(NSArray<I> *)i; @end
 @interface NSCollectionViewDiffableDataSource<S, I> : NSObject - (instancetype)initWithCollectionView:(NSCollectionView *)v itemProvider:(NSCollectionViewItem * (^)(NSCollectionView *, NSIndexPath *, I))p; - (void)applySnapshot:(NSDiffableDataSourceSnapshot<S, I> *)s animatingDifferences:(BOOL)a; @end
