@@ -144,13 +144,17 @@ pub const T_PATCHES: u64 = 31
 pub const T_DEVICES: u64 = 32
 pub const T_WAIT_FRONT: u64 = 33
 pub const T_FRONT: u64 = 34
-const TALLY: u64 = 35
-const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses wait_graphics_thread_us graphics_thread_us"
+/// The programs of VU1, and what the main thread would wait for them if they ran on a thread of their own: when that begins as soon
+/// as the main thread gets there, and when it goes on past each packet by itself.
+pub const T_VU1: u64 = 35
+pub const T_VU1_WAITS: u64 = 36
+const TALLY: u64 = 38
+const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses wait_graphics_thread_us graphics_thread_us vu1_us vu1_thread_would_wait_us vu1_thread_ahead_would_wait_us"
 
 pub struct Tally {
     pub on: bool = false
-    pub n: [u64; 35] = [0; 35]
-    before: [u64; 35] = [0; 35]
+    pub n: [u64; 38] = [0; 38]
+    before: [u64; 38] = [0; 38]
     /// For uploads: what lay at a place last, as numbers for place and bytes.
     seen: Vec<(u64, u64)> = []
     /// How often: device registers with the place in the program, kinds of unpacking, and vector instructions that machine code
@@ -173,6 +177,37 @@ pub fn Tally.one_more(mut t: Tally, key: u64) {
         return
     }
 }
+/// Two clocks that show how it would be with VU1 on a thread of its own: how far each is ahead of the real one, when its thread would
+/// be done, and whether a program just began.
+@derive(Copy) pub struct Shadow { ahead: [u64; 2] = [0; 2], done: [u64; 2] = [0; 2], pub fresh: bool = false }
+/// VU1 has just run, since `begun`. The main thread wouldn't have spent that.
+@overflow(wrap)
+pub fn Machine.shadow_ran(mut m: Machine, begun: u64) {
+    if !m.gs.tally.on { return }
+    let took = std.perf.now_ns() - begun
+    m.gs.tally.n[T_VU1] += took
+    for i in 0u64..2u64 {
+        let now = begun - m.vu.shadow.ahead[i]
+        let from = if m.vu.shadow.done[i] > now || (i == 1 && !m.vu.shadow.fresh) { m.vu.shadow.done[i] } else { now }
+        m.vu.shadow.done[i] = from + took
+        m.vu.shadow.ahead[i] += took
+    }
+    m.vu.shadow.fresh = false
+}
+/// The main thread needs what VU1 did.
+@overflow(wrap)
+pub fn Machine.shadow_meets(mut m: Machine) {
+    if !m.gs.tally.on { return }
+    let real = std.perf.now_ns()
+    for i in 0u64..2u64 {
+        let now = real - m.vu.shadow.ahead[i]
+        if m.vu.shadow.done[i] > now {
+            m.gs.tally.n[T_VU1_WAITS + i] += m.vu.shadow.done[i] - now
+            m.vu.shadow.ahead[i] -= m.vu.shadow.done[i] - now
+        }
+    }
+}
+
 /// The time now, or 0 when nobody counts.
 @inline pub fn Tally.clock(t: Tally) -> u64 { if t.on { std.perf.now_ns() } else { 0 } }
 @inline @overflow(wrap) pub fn Tally.since(mut t: Tally, what: u64, begun: u64) { if t.on { t.n[what % TALLY] += std.perf.now_ns() - begun } }

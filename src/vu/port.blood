@@ -21,6 +21,8 @@ pub struct VuPort {
     /// How often data came for VU1 while a program ran, and not into the other half of a double buffer. The program may see them
     /// later than on a console (docs/vu-recompiler.md), so the page says how often.
     pub late: u64 = 0
+    /// For `--counts-to`: what a thread for VU1 would save.
+    pub shadow: Shadow = Shadow {}
     pub native: VuNative = VuNative.off()
     pub log: VifLog = VifLog { last: std.VecDeque.new() }
 }
@@ -43,7 +45,10 @@ pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
     m.vu.unit[(which & 1).to_u64()].start(pc, m.cpu.cycles)
     if which == 0 { m.vu.native.astray = false }
     m.vu.native.begins[(which & 1).to_u64()] = true
-    if which == 1 { m.gs.tally.add(T_STARTS, 1) }
+    if which == 1 {
+        m.gs.tally.add(T_STARTS, 1)
+        m.vu.shadow.fresh = true
+    }
     if m.trace { m.note("vu$which starts at ${hex(pc)}") }
     if which == 1 {
         m.vu_nothing_due()
@@ -116,6 +121,7 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
     while m.vu.unit[1].running {
         if m.vu.due != 0 {
             if m.vu.due > until { return m.vu_look_at(m.vu.due) }
+            m.shadow_meets()
             let kicks = m.vu.kicks
             let ends = m.vu.ends
             m.vu_nothing_due()
@@ -147,7 +153,9 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
         let to = until + ahead
         if m.vu.unit[1].time >= to { return m.vu_look_at(m.vu.unit[1].time - ahead / 4) }
         let mem = m.mem
+        let begun = m.gs.tally.clock()
         let halt = if m.vu.native.on { m.vu_run_native(1, to) } else { m.vu.unit[1].run(mem, to, true) }
+        m.shadow_ran(begun)
         if m.vu.unit[1].running && halt != .Kick { continue }
         m.vu.kicks = halt == .Kick
         m.vu.ends = !m.vu.unit[1].running
