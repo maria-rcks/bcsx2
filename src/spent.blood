@@ -144,31 +144,26 @@ pub const T_PATCHES: u64 = 31
 pub const T_DEVICES: u64 = 32
 pub const T_WAIT_FRONT: u64 = 33
 pub const T_FRONT: u64 = 34
-/// The programs of VU1 when they have a thread of their own, and the main thread's waits for it.
-pub const T_VU1: u64 = 35
-pub const T_WAIT_VU1: u64 = 36
 /// Palettes that were waited for: because something is drawn in their page, because uploads bring them in a way that can't be read
 /// ahead, and because they are single rows.
-pub const T_PALETTE_DRAWN: u64 = 37
-pub const T_PALETTE_SENT: u64 = 38
-pub const T_PALETTE_ROWS: u64 = 39
-/// How often a program of VU1 had to run again on the main thread, because its thread had gone too far.
-const T_VU1_AGAIN: u64 = 40
+pub const T_PALETTE_DRAWN: u64 = 35
+pub const T_PALETTE_SENT: u64 = 36
+pub const T_PALETTE_ROWS: u64 = 37
 /// Of the card's worker, up to the last shown picture.
-pub const T_CARD_PASSES: u64 = 41
-pub const T_CARD_US: u64 = 43
+pub const T_CARD_PASSES: u64 = 38
+pub const T_CARD_US: u64 = 40
 /// `time_to_count` on the main thread and on the drawing thread, once a picture.
-pub const T_COUNTING: u64 = 44
-pub const T_COUNTING_DRAWING: u64 = 45
+pub const T_COUNTING: u64 = 41
+pub const T_COUNTING_DRAWING: u64 = 42
 /// The microseconds from a picture's end on the console until the card has all of it.
-pub const T_CARD_BEHIND: u64 = 46
-const TALLY: u64 = 48
-const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses wait_graphics_thread_us graphics_thread_us vu1_thread_us wait_vu1_thread_us palettes_waited_drawn palettes_waited_uploads palettes_waited_rows vu1_run_again card_passes card_commits card_worker_us counting_ns counting_drawing_thread_ns card_behind_us counting_card_worker_ns"
+pub const T_CARD_BEHIND: u64 = 43
+const TALLY: u64 = 45
+const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses wait_graphics_thread_us graphics_thread_us palettes_waited_drawn palettes_waited_uploads palettes_waited_rows card_passes card_commits card_worker_us counting_ns counting_drawing_thread_ns card_behind_us counting_card_worker_ns"
 
 pub struct Tally {
     pub on: bool = false
-    pub n: [u64; 48] = [0; 48]
-    before: [u64; 48] = [0; 48]
+    pub n: [u64; 45] = [0; 45]
+    before: [u64; 45] = [0; 45]
     /// For uploads: what lay at a place last, as numbers for place and bytes.
     seen: Vec<(u64, u64)> = []
     /// How often: device registers with the place in the program, kinds of unpacking, and vector instructions that machine code
@@ -223,14 +218,6 @@ pub fn Machine.tally_line(mut m: Machine, picture: u64) -> str needs { std.Unsaf
     t[T_VU_ENTERED] = m.vu.native.entered
     t[T_VU_INTERPRETED] = m.vu.native.interpreted
     t[T_VU_BLOCKS] = m.vu_block_count()
-    if m.vu.away.room != 0 {
-        let at = m.vu.away.room + V_COUNTS
-        t[T_VU1] = peek64(at)
-        t[T_VU1_AGAIN] = m.vu.away.recalls
-        t[T_VU_ENTERED] += peek64(at + 8)
-        t[T_VU_INTERPRETED] += peek64(at + 16)
-        t[T_VU_BLOCKS] += peek64(at + 24)
-    }
     t[T_TRANSLATED] = m.jit.translated
     t[T_INTERPRETED] = m.jit.interpreted
     t[T_RESETS] = m.jit.resets

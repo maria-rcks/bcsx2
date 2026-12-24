@@ -249,9 +249,8 @@ fn Machine.begin_playing(mut m: Machine, period: u64) needs { std.Unsafe, Host, 
     if how != 0 {
         let no = Window.join(period, how.to_i32())
         if no != 0 { refused = no }
-        // The drawing thread and VU1's do the same for themselves.
+        // The drawing thread does the same for itself.
         if m.gs.pipe != 0 { m.gs.stream(F_JOIN, how, period) }
-        m.vu1_shares(how, period)
     }
     if refused != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late (error $refused)") }
 }
@@ -260,11 +259,10 @@ fn Machine.begin_playing(mut m: Machine, period: u64) needs { std.Unsafe, Host, 
 @derive(Copy) pub struct Second {
     number: u64 = 0
     pictures: u64 = 0
-    /// Late pictures: because the console's thread worked too long, waited for the drawing thread or VU1's, was woken too late, or began
+    /// Late pictures: because the console's thread worked too long, waited for the drawing thread, was woken too late, or began
     /// late because the picture before was late.
     main_late: u64 = 0
     drawing_late: u64 = 0
-    vu1_late: u64 = 0
     woken_late: u64 = 0
     after_late: u64 = 0
     main: u64 = 0
@@ -278,9 +276,6 @@ fn Machine.begin_playing(mut m: Machine, period: u64) needs { std.Unsafe, Host, 
     worker_before: u64 = 0
     card_before: u64 = 0
     cores_before: [u64; 2] = [0; 2]
-    vu1_waited: u64 = 0
-    vu1_waited_before: u64 = 0
-    vu1_before: [u64; 3] = [0; 3]
     /// Whether the last picture was late, and by how much this one began too late.
     was_late: bool = false
     behind: u64 = 0
@@ -292,14 +287,11 @@ fn share(part: u64, all: u64) -> str { "${if all == 0 { 0 } else { part * 100 / 
 @overflow(wrap)
 fn Second.picture(mut s: Second, m: Machine, span: u64, period: u64, late: bool) needs { std.Unsafe, Window, std.sys.Stdio } {
     let d = m.gs.did
-    let for_vu1 = m.vu.away.waited - s.vu1_waited_before
-    s.vu1_waited_before = m.vu.away.waited
-    s.vu1_waited += for_vu1
     let waited = d.waited - s.waited_before
     let drawing = d.drawing - s.drawing_before
     s.waited_before = d.waited
     s.drawing_before = d.drawing
-    let own = if span > waited + for_vu1 { span - waited - for_vu1 } else { 0 }
+    let own = if span > waited { span - waited } else { 0 }
     s.pictures += 1
     s.main += own
     s.waited += waited
@@ -307,17 +299,16 @@ fn Second.picture(mut s: Second, m: Machine, span: u64, period: u64, late: bool)
     if own > s.main_most { s.main_most = own }
     if drawing > s.drawing_most { s.drawing_most = drawing }
     if late {
-        if own > period { s.main_late += 1 } else if span > period && for_vu1 > waited { s.vu1_late += 1 } else if span > period { s.drawing_late += 1 } else if s.was_late { s.after_late += 1 } else { s.woken_late += 1 }
+        if own > period { s.main_late += 1 } else if span > period { s.drawing_late += 1 } else if s.was_late { s.after_late += 1 } else { s.woken_late += 1 }
     }
     s.was_late = late
     if s.pictures * period < 1000000000 { return }
     let n = s.pictures
     let c = Window.cores()
     let x = Window.level()
-    let v = m.vu1_worked()
-    let all = s.main_late + s.drawing_late + s.vu1_late + s.woken_late + s.after_late
-    std.sys.Stdio.eprintln("second ${s.number}: $n pictures, $all late (main ${s.main_late}, drawing ${s.drawing_late}, VU1 ${s.vu1_late}, woken ${s.woken_late}, after a late one ${s.after_late}) | main ${tenths(s.main / n)} ms, most ${tenths(s.main_most)}, waited ${tenths(s.waited / n)} and for VU1 ${tenths(s.vu1_waited / n)}, ${share(c >> 32, c & 0xffffffff)}, priority ${x & 0xff} of ${(x >> 8) & 0xff}${if (x >> 16) != 0 { " with its promise" } else { "" }} | VU1 ${tenths((v[0] - s.vu1_before[0]) / n)}, ${share(v[1] - s.vu1_before[1], v[2] - s.vu1_before[2])} | drawing ${tenths(s.drawing / n)}, most ${tenths(s.drawing_most)}, ${share(d.drawing_cores[0] - s.cores_before[0], d.drawing_cores[1] - s.cores_before[1])} | card's worker ${tenths((d.worker - s.worker_before) / n)} | card ${tenths((d.card - s.card_before) / n)} | lifted ${m.gs.lifts.times} times")
-    s = Second { number: s.number + 1, waited_before: d.waited, drawing_before: d.drawing, worker_before: d.worker, card_before: d.card, cores_before: d.drawing_cores, vu1_waited_before: s.vu1_waited_before, vu1_before: v, was_late: late }
+    let all = s.main_late + s.drawing_late + s.woken_late + s.after_late
+    std.sys.Stdio.eprintln("second ${s.number}: $n pictures, $all late (main ${s.main_late}, drawing ${s.drawing_late}, woken ${s.woken_late}, after a late one ${s.after_late}) | main ${tenths(s.main / n)} ms, most ${tenths(s.main_most)}, waited ${tenths(s.waited / n)}, ${share(c >> 32, c & 0xffffffff)}, priority ${x & 0xff} of ${(x >> 8) & 0xff}${if (x >> 16) != 0 { " with its promise" } else { "" }} | drawing ${tenths(s.drawing / n)}, most ${tenths(s.drawing_most)}, ${share(d.drawing_cores[0] - s.cores_before[0], d.drawing_cores[1] - s.cores_before[1])} | card's worker ${tenths((d.worker - s.worker_before) / n)} | card ${tenths((d.card - s.card_before) / n)} | lifted ${m.gs.lifts.times} times")
+    s = Second { number: s.number + 1, waited_before: d.waited, drawing_before: d.drawing, worker_before: d.worker, card_before: d.card, cores_before: d.drawing_cores, was_late: late }
 }
 /// Whether the thread was on fast cores, for the line at the end. Empty where nobody can say.
 fn slow_line() -> str needs { Window } {
