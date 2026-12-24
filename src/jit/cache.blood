@@ -192,6 +192,55 @@ pub fn Machine.map_lines(m: Machine) -> std.bytes.Bytes {
     out
 }
 
+/// What `--sample` found: samples by part of the translation and by function, and the places that were hit most. Only names,
+/// numbers and distances from where a part begins.
+pub fn Machine.sample_lines(m: Machine) -> std.bytes.Bytes needs { Host } {
+    let out = std.bytes.Bytes.new()
+    let n = Host.sample_ends()
+    let j = m.jit
+    let parts = j.map.clone()
+    parts.push((j.base, j.end, "enter"))
+    parts.push((j.end, j.lost, "leave_and_find"))
+    parts.push((j.lost, j.base + j.first, "routines"))
+    // Code may be written anew in the same place: then the last note is right, and the sort keeps their order.
+    parts.sort_by { a, b => a.0.cmp(b.0) }
+    let by_name: Map<str, u64> = Map.new()
+    let by_place: Map<str, u64> = Map.new()
+    for i in 0u64..n {
+        let at = Host.sample(i)
+        let name = "unknown"
+        let far: u64 = 0
+        if at >= j.base && at < j.base + CODE_SIZE {
+            let low: u64 = 0
+            let high = parts.len()
+            while low < high {
+                let middle = (low + high) / 2
+                if parts[middle].0 <= at { low = middle + 1 } else { high = middle }
+            }
+            if low > 0 && at < parts[low - 1].1 {
+                name = parts[low - 1].2.clone()
+                far = at - parts[low - 1].0
+            }
+        } else {
+            let to: [u8; 160] = [0; 160]
+            let long = Host.name_of(at, mut to, 160, mut far)
+            if long != 0 { name = std.text.from_utf8_slice(to[..long]) ?? "unknown" }
+        }
+        by_name.insert(name.clone(), (by_name.get_cloned(name) ?? 0) + 1)
+        // Blocks differ in where they lie, so a place in one is named by that too, counted from the beginning of all code.
+        let place = "$name+0x${hex(far.to_u32())}${if at >= j.base && at < j.base + CODE_SIZE { " at 0x${hex((at - j.base).to_u32())}" } else { "" }}"
+        by_place.insert(place.clone(), (by_place.get_cloned(place) ?? 0) + 1)
+    }
+    out.push_str("$n samples, ${Host.samples_missed()} missed\n")
+    for (list, most) in [(by_name.entries(), 60u64), (by_place.entries(), 40u64)] {
+        let rows = list.clone()
+        rows.sort_by { a, b => b.1.cmp(a.1) }
+        for i in 0..rows.len() { if i < most { out.push_str("${rows[i].1} ${rows[i].0}\n") } }
+        out.push_str("\n")
+    }
+    out
+}
+
 /// Sets this thread's float mode to that of translated code, and returns the old one, or 0 when there is no such code. Until
 /// `jit_mode_ends` nothing on this thread may calculate with floats, except translated code. Here only the graphics chip does.
 fn Machine.jit_mode(mut m: Machine) -> u64 needs { Host } {

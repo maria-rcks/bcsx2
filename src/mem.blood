@@ -37,6 +37,13 @@ pub shareable extern service Host {
     fn see64(at: u64) -> u64 = "bcsx2_see64"
     fn tell32(at: u64, x: u32) = "bcsx2_tell32"
     fn tell64(at: u64, x: u64) = "bcsx2_tell64"
+    /// Where this thread is, a thousand times in a second, from now on until the end. Then how many there are, and each. And which
+    /// function an address lies in.
+    fn sample_begins() = "bcsx2_sample_begins"
+    fn sample_ends() -> u64 = "bcsx2_sample_ends"
+    fn sample(i: u64) -> u64 = "bcsx2_sample"
+    fn samples_missed() -> u64 = "bcsx2_samples_missed"
+    fn name_of(at: u64, @ptr mut to: [u8], most: u64, mut offset: u64) -> u64 = "bcsx2_name_of"
     // The system's lock and condition, for threads that have had nothing to do for a while.
     fn lock_init(m: u64, how: u64) -> i32 = "pthread_mutex_init"
     fn lock(m: u64) -> i32 = "pthread_mutex_lock"

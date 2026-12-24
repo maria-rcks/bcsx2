@@ -126,6 +126,9 @@ typedef struct { uint32_t period, computation, constraint; int preemptible; } th
 enum { THREAD_TIME_CONSTRAINT_POLICY = 2, THREAD_TIME_CONSTRAINT_POLICY_COUNT = 4, THREAD_STANDARD_POLICY = 1, THREAD_STANDARD_POLICY_COUNT = 0 }; typedef struct { unsigned no_data; } thread_standard_policy_data_t; int thread_policy_set(thread_act_t, unsigned, thread_policy_t, unsigned); thread_act_t pthread_mach_thread_np(pthread_t);
 typedef int boolean_t; typedef unsigned mach_msg_type_number_t; typedef int *thread_info_t; typedef struct { boolean_t timeshare; } thread_extended_policy_data_t; typedef struct { int importance; } thread_precedence_policy_data_t;
 typedef struct { uint64_t pth_user_time, pth_system_time; int pth_cpu_usage, pth_policy, pth_run_state, pth_flags, pth_sleep_time, pth_curpri, pth_priority, pth_maxpriority; char pth_name[64]; } thread_extended_info_data_t;
+typedef struct { uint64_t pc; } arm_thread_state64_t; typedef unsigned *thread_state_t; enum { ARM_THREAD_STATE64 = 6, ARM_THREAD_STATE64_COUNT = 68 };
+#define arm_thread_state64_get_pc(s) ((s).pc)
+int thread_suspend(thread_act_t); int thread_resume(thread_act_t); int thread_get_state(thread_act_t, int, thread_state_t, mach_msg_type_number_t *);
 enum { THREAD_EXTENDED_POLICY = 1, THREAD_EXTENDED_POLICY_COUNT = 1, THREAD_PRECEDENCE_POLICY = 3, THREAD_PRECEDENCE_POLICY_COUNT = 1, THREAD_EXTENDED_INFO = 5, THREAD_EXTENDED_INFO_COUNT = 28 };
 int thread_policy_get(thread_act_t, unsigned, thread_policy_t, mach_msg_type_number_t *, boolean_t *); int thread_info(thread_act_t, unsigned, thread_info_t, mach_msg_type_number_t *);
 @protocol OS_os_workgroup <NSObject> @end

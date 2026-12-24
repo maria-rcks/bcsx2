@@ -13,6 +13,8 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <sys/sysctl.h>
 
@@ -519,3 +521,55 @@ uint32_t bcsx2_see32(uint64_t at) { return atomic_load_explicit((_Atomic uint32_
 uint64_t bcsx2_see64(uint64_t at) { return atomic_load_explicit((_Atomic uint64_t *)at, memory_order_acquire); }
 void bcsx2_tell32(uint64_t at, uint32_t x) { atomic_store_explicit((_Atomic uint32_t *)at, x, memory_order_release); }
 void bcsx2_tell64(uint64_t at, uint64_t x) { atomic_store_explicit((_Atomic uint64_t *)at, x, memory_order_release); }
+
+// Where the console's thread is, a thousand times in a second, for `--sample`. Only addresses are kept.
+enum { SAMPLES = 1 << 20 };
+static uint64_t *sampled;
+static _Atomic uint64_t sample_count, samples_missed;
+static _Atomic int sampling;   // 1 while somebody wants samples, 2 when the thread that takes them should end
+static pthread_t sampler;
+// A thread of one's own program may be stopped for a moment without asking anybody. Nothing may be locked meanwhile.
+static uint64_t place_of(void *of) {
+  thread_act_t t = (thread_act_t)(uintptr_t)of;
+  arm_thread_state64_t s;
+  mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+  if (thread_suspend(t)) return 0;
+  int no = thread_get_state(t, ARM_THREAD_STATE64, (thread_state_t)&s, &n);
+  thread_resume(t);
+  return no ? 0 : (uint64_t)arm_thread_state64_get_pc(s);
+}
+static void *take_samples(void *of) {
+  while (atomic_load(&sampling) == 1 && atomic_load(&sample_count) < SAMPLES) {
+    usleep(1000);
+    uint64_t pc = place_of(of);
+    if (pc) sampled[atomic_fetch_add(&sample_count, 1)] = pc; else atomic_fetch_add(&samples_missed, 1);
+  }
+  return NULL;
+}
+// For the thread that is to be watched.
+void bcsx2_sample_begins(void) {
+  if (sampled || !(sampled = calloc(SAMPLES, sizeof *sampled))) return;
+  atomic_store(&sampling, 1);
+  if (pthread_create(&sampler, NULL, take_samples, (void *)(uintptr_t)pthread_mach_thread_np(pthread_self()))) atomic_store(&sampling, 0);
+}
+uint64_t bcsx2_sample_ends(void) {
+  if (atomic_load(&sampling) == 1) { atomic_store(&sampling, 2); pthread_join(sampler, NULL); }
+  return atomic_load(&sample_count);
+}
+uint64_t bcsx2_samples_missed(void) { return atomic_load(&samples_missed); }
+uint64_t bcsx2_sample(uint64_t i) { return i < SAMPLES && sampled ? sampled[i] : 0; }
+// The function that an address of this program or the system is in, and how far from its start. Returns the name's length.
+uint64_t bcsx2_name_of(uint64_t at, uint8_t *to, uint64_t most, uint64_t *offset) {
+  Dl_info i;
+  *offset = 0;
+  if (!dladdr((void *)at, &i)) return 0;
+  // Without a name there is still the file, and how far into it.
+  const char *name = i.dli_sname ? i.dli_sname : i.dli_fname;
+  if (!name) return 0;
+  if (!i.dli_sname && strrchr(name, '/')) name = strrchr(name, '/') + 1;
+  *offset = at - (uint64_t)(i.dli_sname ? i.dli_saddr : i.dli_fbase);
+  uint64_t n = strlen(name);
+  if (n > most) n = most;
+  memcpy(to, name, n);
+  return n;
+}
