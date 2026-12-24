@@ -364,7 +364,12 @@ fn look_at(path: str) -> Option<About> needs { std.Unsafe, std.sys.Fs, Host, Hos
 
 // ---- The thread behind the window
 
-struct Desk { support: str, shelf: Shelf, shown: str = "" }
+struct Desk {
+    support: str
+    shelf: Shelf
+    /// The rows that the window has. An empty library has to be told too, so this begins as something else.
+    shown: str = ROW
+}
 
 /// Shows the list as it is now, if that is something new.
 fn Desk.show(mut d: Desk, choose: u64) needs { std.sys.Fs, Library } {

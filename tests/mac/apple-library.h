@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <sys/resource.h>
 
+typedef struct { uint32_t lo; int32_t hi; } wide;   // an old one of Carbon's, which comes with AppKit
 typedef double CFTimeInterval; typedef NSRect CGRect; typedef double NSTimeInterval; typedef CGPoint NSPointOnly;
 #define NSIntegerMax INTPTR_MAX
 #define NSIntegerMin INTPTR_MIN

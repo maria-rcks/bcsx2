@@ -385,18 +385,19 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   NSInteger columns;
   NSTask *game;
   BOOL leaving, aside, listed;
-  int32_t look, wide, high;
+  int32_t look;
+  NSSize wanted;
   LibraryTile *aimed;
   uint32_t held;
   NSTimer *repeat;
 }
-- (instancetype)initWithLook:(int32_t)l wide:(int32_t)w high:(int32_t)h {
-  if ((self = [super init])) { look = l; wide = w; high = h; columns = 1; games = @[]; shown = @[]; byNumber = [NSMutableDictionary dictionary]; }
+- (instancetype)initWithLook:(int32_t)l size:(NSSize)s {
+  if ((self = [super init])) { look = l; wanted = s; columns = 1; games = @[]; shown = @[]; byNumber = [NSMutableDictionary dictionary]; }
   return self;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
-  NSRect size = NSMakeRect(0, 0, wide > 0 ? wide : 920, high > 0 ? high : 640);
+  NSRect size = NSMakeRect(0, 0, wanted.width > 0 ? wanted.width : 920, wanted.height > 0 ? wanted.height : 640);
   self.window = [[NSWindow alloc] initWithContentRect:size styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
   self.window.releasedWhenClosed = NO;
   self.window.title = @"bcsx2";
@@ -450,6 +451,8 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   [self.window center];
   self.window.initialFirstResponder = grid;
 
+  if (listed) [self arrange:@[]];
+
   if (hushed) {
     // Drawn, but never seen: no focus, nothing in the Dock, and see-through.
     self.window.alphaValue = 0;
@@ -460,7 +463,6 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   }
   [self.window setFrameAutosaveName:@"library"];
   [self listenToControllers];
-  // The rows are usually there before this is. If not, an empty window isn't called empty.
   [self.window makeKeyAndOrderFront:nil];
   [self.window makeFirstResponder:grid];
   [NSApp activateIgnoringOtherApps:YES];
@@ -531,6 +533,7 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   listed = YES;
 }
 - (void)arrange:(NSArray<NSNumber *> *)changed {
+  if (!source) return;   // the rows were faster than the window, which asks for them once it is built
   NSString *want = [find.searchField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
   NSMutableArray<NSNumber *> *list = [NSMutableArray array];
   for (LibraryGame *g in games) if (!want.length || [g.title localizedStandardContainsString:want]) [list addObject:@(g.number)];
@@ -968,7 +971,7 @@ void bcsx2_library_run(const char *folder, const char *png, int32_t look, int32_
     makers.qualityOfService = NSQualityOfServiceUserInitiated;
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:hushed ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
-    host = [[LibraryHost alloc] initWithLook:look wide:width high:height];
+    host = [[LibraryHost alloc] initWithLook:look size:NSMakeSize(width, height)];
     build_menus();
     NSApp.delegate = host;
     // Ends the program by itself, after `applicationWillTerminate`.

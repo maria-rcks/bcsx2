@@ -11,6 +11,8 @@ has() { if grep -qF -- "$1" "$w/out"; then echo "ok $2"; else echo "WRONG $2"; c
 hasnt() { if grep -qF -- "$1" "$w/out"; then echo "WRONG $2"; cat "$w/out"; bad=1; else echo "ok $2"; fi; }
 last() { tac "$w/out" | sed '/^show /q' | tac; }
 
+run
+has "show 0 " "an empty library is shown too"
 run "path|$g" add
 [ "$(last | wc -l)" = 9 ] && echo "ok a folder with nine games" || { echo "WRONG nine games"; cat "$w/out"; bad=1; }
 has "|Paper Kites|$g/Paper Kites.iso|$g/Paper Kites.png|$s/covers/TEST-10000.png|0" "a name, a picture beside the disc and a place for one's own"
