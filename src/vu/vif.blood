@@ -470,6 +470,7 @@ fn Machine.vif_begin(mut m: Machine, which: u32, code: u32) needs { std.Unsafe, 
     let one = w == 1
     if cmd >= 0x60 {
         m.gs.tally.one_more((2u64 << 60) | (cmd.to_u64() << 24) | ((m.vu.vif[w].cycle & 0xffff).to_u64() << 8) | (m.vu.vif[w].mode & 3).to_u64())
+        if one && m.vu.unit[1].running && ((imm & 0x8000) == 0 || m.vu.vif[1].offset == 0) { m.vu.late += 1 }
         let to = imm & 0x3ff
         if one && (imm & 0x8000) != 0 { to += m.vu.vif[w].tops }
         m.vu.vif[w].to = to

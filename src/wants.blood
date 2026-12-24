@@ -213,6 +213,7 @@ pub fn Machine.wants_page(m: Machine) -> str needs { std.Unsafe } {
     if v[1] != 0 { out = "$out  Video: ${video_name(v[1])}, ${if v[0] == 0 { "every line at once" } else if v[2] == 0 { "interlaced" } else { "interlaced, with every line in both fields" }}\n" }
     out = "$out  Main processor: ${m.threads_line()}\n"
     out = "$out  Second processor: ${m.iop_threads_line()}\n"
+    if m.vu.late > 0 { out = "$out  Vector unit 1: data came ${m.vu.late} times while its program ran, and not into the other half of a double buffer. It may see the first up to 2,048 cycles later than on a console, and the others up to 256\n" }
     let modules = ""
     for x in m.iop.k.modules { if x.live && x.at != 0 && !x.name.is_empty() { modules = "$modules${if modules.is_empty() { "" } else { ", " }}${x.name} ${x.version >> 8}.${x.version & 0xff}" } }
     if m.sif.restarts > 0 {

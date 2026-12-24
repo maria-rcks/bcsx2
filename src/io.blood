@@ -52,6 +52,7 @@ pub fn Machine.io_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe
     }
     if (a >> 16) == 0x1100 {
         if (a & 0x4000) == 0 { m.vu.native.changed[((a >> 15) & 1).to_u64()] = true }
+        if (a & 0xc000) == 0xc000 && m.vu.unit[1].running { m.vu.late += 1 }
         poke32(m.mem.vu + vu_place(a), x)
         return
     }

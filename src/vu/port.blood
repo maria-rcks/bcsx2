@@ -18,6 +18,9 @@ pub struct VuPort {
     due: u64 = 0
     kicks: bool = false
     ends: bool = false
+    /// How often data came for VU1 while a program ran, and not into the other half of a double buffer. The program may see them
+    /// later than on a console (docs/vu-recompiler.md), so the page says how often.
+    pub late: u64 = 0
     pub native: VuNative = VuNative.off()
     pub log: VifLog = VifLog { last: std.VecDeque.new() }
 }
@@ -27,8 +30,10 @@ pub const SLICE: u64 = 256
 
 /// How far VU1 runs ahead at most. It stops at the first thing that anybody can see. What it reads meanwhile, its data and its
 /// registers, is as it was when it ran, so whoever changes them under a running program comes too late by up to so much. On a console
-/// that is a race too, which is what the double buffer is for.
+/// that is a race too, which is what the double buffer is for. A console program that does it once anyway (`VuPort.late`) gets a
+/// unit that stays near from then on.
 const VU1_AHEAD: u64 = 2048
+const VU1_NEAR: u64 = 256
 
 /// How long VU0 stands behind an M bit for a write that doesn't come.
 const M_PATIENCE: u64 = 4096
@@ -138,8 +143,9 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
                 continue
             }
         }
-        let to = until + VU1_AHEAD
-        if m.vu.unit[1].time >= to { return m.vu_look_at(m.vu.unit[1].time - VU1_AHEAD / 2) }
+        let ahead = if m.vu.late == 0 { VU1_AHEAD } else { VU1_NEAR }
+        let to = until + ahead
+        if m.vu.unit[1].time >= to { return m.vu_look_at(m.vu.unit[1].time - ahead / 4) }
         let mem = m.mem
         let halt = if m.vu.native.on { m.vu_run_native(1, to) } else { m.vu.unit[1].run(mem, to, true) }
         if m.vu.unit[1].running && halt != .Kick { continue }

@@ -103,7 +103,10 @@ fn Machine.happen(mut m: Machine, e: Event) needs { std.Unsafe, Host } {
         .VblankOn => {
             m.frames += 1
             m.follow_video()
+            // Here the graphics' other thread may be waited for.
+            let was = m.spend(SPENT_GS)
             m.gs.field(m.frames)
+            let _ = m.spend(was)
             m.note_progress()
             // Programs can wait for this with the graphics chip's own interrupt.
             m.gs_news()
