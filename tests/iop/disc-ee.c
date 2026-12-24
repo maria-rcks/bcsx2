@@ -5,8 +5,29 @@
 #include <sifrpc.h>
 #include <loadfile.h>
 #include <libcdvd.h>
+#define NEWLIB_PORT_AWARE
+#include <iopcontrol.h>
+#include <fileio.h>
 #include "say.h"
 static unsigned char buf[4096] __attribute__((aligned(64)));
+
+// As a game begins: the second processor starts again with the image on the disc. Its file manager and loader are ps2sdk's own.
+static void again(void) {
+	int fd, r, left = 0;
+	fioExit(); SifLoadFileExit(); SifExitRpc();
+	while (!SifIopReset("rom0:UDNL cdrom0:\\IOPRP.IMG;1", 0));
+	while (!SifIopSync());
+	SifInitRpc(0); SifLoadFileInit(); fioInit();
+	memset(buf, 0, sizeof buf); FlushCache(0);
+	fd = fioOpen("cdrom0:\\ONE.TXT;1", 1);
+	r = fioRead(fd, buf, sizeof buf);
+	SAY("the image's file manager reads a file", fd >= 0 && r == 16 && !memcmp(buf, "the first layer\n", 16));
+	SAY("and finds its place in it", fioLseek(fd, 4, 0) == 4 && fioRead(fd, buf, 5) == 5 && !memcmp(buf, "first", 5) && fioClose(fd) >= 0);
+	SAY("one that isn't there is an error", fioOpen("cdrom0:\\NONE.TXT;1", 1) < 0);
+	r = SifLoadStartModule("cdrom0:\\DISC.IRX;1", 0, NULL, &left);
+	SAY("the image's loader loads a module", r > 0 && left == 1);
+	SAY("and one of the ROM", SifLoadModule("rom0:SIO2MAN", 0, NULL) > 0);
+}
 
 int main(void) {
 	unsigned char b[64] = { 0 };
@@ -35,6 +56,7 @@ int main(void) {
 	sceCdSync(0);
 	SAY("and read", r == 1 && !memcmp(buf, "the first layer\n", 16));
 	SAY("the disc has its table", sceCdGetToc(buf) == 1 && buf[0] == 4 && buf[17] == 3);
+	again();
 	printf("done\n");
 	return 0;
 }

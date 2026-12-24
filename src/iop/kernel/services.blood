@@ -53,9 +53,10 @@ fn Machine.services_start(mut m: Machine) needs { std.Unsafe, Host } {
     m.sif.regs[1] = COMMANDS
     m.iop.k.services.reply = m.memory_take(0, 0x1000, 0)
     m.iop.k.services.bounce = m.memory_take(0, BOUNCE, 0)
-    m.service_add(0x60, 0x1000, [(0x80000001u32, S_FILES, 0x800u32)])
-    m.service_add(0x58, 0x2000, [(0x80000006u32, S_MODULES, 0x400u32)])
+    // Whoever is bound last answers, so the heap of the image's file manager goes before ours.
     m.service_add(0x5a, 0x1000, [(0x80000003u32, S_HEAP, 0x200u32)])
+    if !m.image_module("FILEIO") { m.service_add(0x60, 0x1000, [(0x80000001u32, S_FILES, 0x800u32)]) }
+    if !m.image_module("LOADFILE") { m.service_add(0x58, 0x2000, [(0x80000006u32, S_MODULES, 0x400u32)]) }
     m.service_add(0x51, 0x1000, [(0x80000592u32, S_CD_INIT, 0x40u32), (0x80000593u32, S_CD_S, 0x440u32), (0x8000059au32, S_CD_READY, 0x40u32), (0x8000059cu32, S_CD_READY, 0x40u32)])
     m.service_add(0x51, 0x1000, [(0x80000595u32, S_CD_N, 0x440u32), (0x80000597u32, S_CD_SEARCH, 0x140u32)])
 }

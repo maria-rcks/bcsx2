@@ -125,6 +125,7 @@ fn in_words(what: str) -> (u64, str) {
     if p.len() == 5 && p[0] == "iop" && p[1] == "version" { return (4, "${p[2]}, version ${p[3]}.${p[4]}") }
     if p.len() == 6 && p[0] == "iop" && p[1] == "library" && p[3] == "version" { return (1, "the library ${p[2]} in version ${p[4]}.${p[5]}. Ours is of another kind, so the module that needs it wasn't loaded") }
     for (name, words) in [
+        ("iop.image.unread", "an image with newer modules for the second processor, which couldn't be read"), ("iop.image.kind", "an image with newer modules for the second processor, of a kind that we don't know"),
         ("iop.module.unreadable", "a module that couldn't be read, perhaps because it is encrypted"), ("iop.module.relocation", "a module of a kind that we don't know"),
         ("iop.module.kind", "a module of a kind that we don't know"), ("iop.modload.19.functions", "a module that the game wanted to read with functions of its own. We read it ourselves"),
         ("iop.disc.layer", "a disc image that is too large for one layer, but the second one wasn't found in it"), ("iop.disc.order", "an order to the disc drive that we don't know"),
@@ -197,6 +198,11 @@ pub fn Machine.wants_page(m: Machine) -> str needs { std.Unsafe } {
     out = "$out  Second processor: ${m.iop_threads_line()}\n"
     let modules = ""
     for x in m.iop.k.modules { if x.live && x.at != 0 && !x.name.is_empty() { modules = "$modules${if modules.is_empty() { "" } else { ", " }}${x.name} ${x.version >> 8}.${x.version & 0xff}" } }
+    if m.sif.restarts > 0 {
+        let brought = ""
+        for x in m.sif.image { brought = "$brought${if brought.is_empty() { "" } else { ", " }}${x.name} ${x.version >> 8}.${x.version & 0xff}" }
+        out = "$out  Second processor started again: ${if m.sif.restarts == 1 { "once" } else { "${m.sif.restarts} times" }}, ${if brought.is_empty() { "with the modules of the ROM" } else { "the last time with an image from the disc that has these modules: $brought" }}\n"
+    }
     out = "$out  Modules that it loaded: ${if modules.is_empty() { "none" } else { modules }}\n"
     let names = ""
     for n in 0u32..TABLE_LENGTH { if m.replaced(n) != 0 { names = "$names${if names.is_empty() { "" } else { ", " }}${ee_name(n) ?? "0x${hex(n)[5..]}"}${if is_alarm(n) { " (ours stays)" } else { "" }}" } }

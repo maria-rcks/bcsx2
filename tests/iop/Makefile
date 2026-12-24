@@ -82,6 +82,8 @@ $(P)/disc/MAIN.ELF: disc-ee.c say.h
 	$(EE) $< -o $@ -lcdvd
 out/disc-two-layers.iso: disc.sh $(P)/disc.irx $(P)/disc/MAIN.ELF
 	cp $(P)/disc.irx $(P)/disc/DISC.IRX
+	cp $(PS2SDK)/iop/irx/fileio.irx $(P)/disc/FILEIO
+	cp $(PS2SDK)/iop/irx/loadfile.irx $(P)/disc/LOADFILE
 	./disc.sh $(P)/disc
 clean:
 	rm -rf out

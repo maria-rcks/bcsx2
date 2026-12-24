@@ -692,7 +692,7 @@ fn Machine.lib_modload(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     let fifth = m.iop_word(c.r[29] + 16)
     match n {
         3 => m.iop_ret(0)
-        4 => m.iop_reboot()
+        4 => m.iop_reboot(m.iop_text(c.r[4], 80))
         5 => m.module_by_name(m.iop_text(c.r[4], 256), [], 0, false, Place { kind: if c.r[5] != 0 { 2 } else { 0 }, at: c.r[5], offset: c.r[6] })
         6 => m.module_by_name(m.iop_text(c.r[4], 256), [], 0, false, Place {})
         7 | 11 => m.module_by_name(m.iop_text(c.r[4], 256), m.iop_bytes(c.r[6], c.r[5]), c.r[7], true, Place {})

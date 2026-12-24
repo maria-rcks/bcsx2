@@ -26,9 +26,14 @@ pub struct Sif {
     /// Data that the main processor's DMA channel is in the middle of sending.
     stream_to: u32 = 0
     stream_left: u32 = 0
+    /// Modules from the image with which the main processor started this side again: name, version and file.
+    image: Vec<ImageModule>
+    /// How often it did that.
+    pub restarts: u32 = 0
 }
+pub struct ImageModule { name: str, version: u32, data: Vec<u8> }
 
-pub fn Sif.new() -> Sif { Sif { to_ee: std.VecDeque.new(), from_ee: std.VecDeque.new(), handlers: Map.new() } }
+pub fn Sif.new() -> Sif { Sif { to_ee: std.VecDeque.new(), from_ee: std.VecDeque.new(), handlers: Map.new(), image: [] } }
 
 /// Bytes of the transfer that is next, or `NEVER` without one.
 fn front_size(q: std.VecDeque<SifTransfer>) -> u64 { if q.front() is .Some(t) { t.data.len() } else { NEVER } }
@@ -271,7 +276,7 @@ fn Machine.sif_command_arrived(mut m: Machine) needs { std.Unsafe, Host } {
             0x80000003 => {
                 if m.trace { m.note("iop reset ${m.iop_text(COMMANDS + 24, 80)}") }
                 m.sif.full = false
-                return m.iop_reboot()
+                return m.iop_reboot(m.iop_text(COMMANDS + 24, 80))
             }
             0x80000008 => m.rpc_ended(w)
             0x80000009 => m.rpc_bind(w)
@@ -284,8 +289,22 @@ fn Machine.sif_command_arrived(mut m: Machine) needs { std.Unsafe, Host } {
     m.sif_next_from_ee()
 }
 
-/// Starts this side again, as the main processor asked. The modules of the disc are gone, ours are back.
-fn Machine.iop_reboot(mut m: Machine) {
+/// Starts this side again, as the main processor asked. The modules of the disc are gone, ours are back. `command` names a program
+/// of the ROM that does it, and behind it images with newer modules for the ROM's.
+@overflow(wrap)
+fn Machine.iop_reboot(mut m: Machine, command: str) needs { std.Unsafe, Host } {
+    m.sif.restarts += 1
+    m.sif.image = []
+    let time: u64 = 40000
+    for path in command.split(" ") {
+        if !path.contains(":") || path.starts_with("rom") { continue }
+        let .Some((data, cycles)) = m.file_whole(path) else {
+            m.miss("iop.image.unread")
+            continue
+        }
+        time += cycles
+        m.image_read(data)
+    }
     m.sif.smflag = 0
     m.sif.to_ee.clear()
     m.sif.from_ee.clear()
@@ -298,7 +317,44 @@ fn Machine.iop_reboot(mut m: Machine) {
     m.iop.k.in_irq = false
     m.iop.k.calls.clear()
     m.iop.limit = 0
-    m.iop_plan(.Boot, 40000)
+    m.iop_plan(.Boot, time)
+}
+/// Notes the modules in an image: a list with 16 bytes for each file, of which 10 are its name and the last 4 its size. The files
+/// lie behind each other in the same order, each from a multiple of 16 on, and the list is the second of them.
+@overflow(wrap)
+fn Machine.image_read(mut m: Machine, d: [u8]) {
+    let at: u64 = 0
+    let from: u64 = 0
+    while at + 16 <= d.len() {
+        let name = std.bytes.Bytes.new()
+        for i in 0u64..10u64 {
+            if d[at + i] == 0 { break }
+            name.push_byte(d[at + i])
+        }
+        let name = std.text.from_utf8_lossy(name)
+        if at == 0 && name != "RESET" { return m.miss("iop.image.kind") }
+        let size = u32_at(d, at + 12).to_u64()
+        if name.is_empty() || from + size > d.len() { return }
+        if size > 0 && module_file(d[from..from + size]) is .Some(f) {
+            m.sif.image.push(ImageModule { name, version: u16_at(d, from + f.about + 24), data: d[from..from + size].to_vec() })
+        }
+        from += (size + 15) & 0xfffffffffffffff0
+        at += 16
+    }
+}
+/// Starts module `name` of the image in a thread of its own. It speaks with the program's library in the way of its version, which
+/// ours may not know. False when there is none, or when it needs something that we don't have: then ours does the work.
+fn Machine.image_module(mut m: Machine, name: str) -> bool needs { std.Unsafe, Host } {
+    let .Some(i) = m.sif.image.find_index({ x => x.name == name }) else { return false }
+    let id = m.module_load(m.sif.image[i].data.clone(), Place {})
+    let .Some(k) = m.iop.k.module_live(id) else { return false }
+    let entry = m.iop.k.modules[k].entry
+    m.module_set_flags(m.iop.k.modules[k].info, M_STARTED)
+    let t = m.thread_create(0x02000000, 0, entry, 0x1000, 8)
+    let (count, at) = m.module_args("rom0:$name", [])
+    m.thread_begin(m.iop.k.thread(t), count, at, 0)
+    m.schedule_iop()
+    true
 }
 fn Machine.iop_booted(mut m: Machine) needs { std.Unsafe, Host } {
     m.iop_boot()
