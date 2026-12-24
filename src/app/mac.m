@@ -23,6 +23,9 @@ static _Atomic uint32_t keys, closing;
 static _Atomic bool sounding;
 static char disc[4096];
 static _Atomic bool chosen;
+static NSString *title = @"bcsx2";
+static bool from_library;           // the library waits behind this game
+static _Atomic bool quitting;       // somebody quit, and doesn't want to go back there
 static bool quiet;                  // no focus, for measuring
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -99,7 +102,7 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
   screen.wantsLayer = YES;
   self.window = [[NSWindow alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
   self.window.releasedWhenClosed = NO;
-  self.window.title = @"bcsx2";
+  self.window.title = title;
   self.window.contentView = screen;
   self.window.delegate = self;
   self.window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
@@ -129,6 +132,7 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
 }
 - (void)drawByCard:(id)sender { atomic_store(&by_card, !atomic_load(&by_card)); }
 - (void)sharpen:(NSMenuItem *)sender { atomic_store(&drawn, 0); atomic_store(&sharpness, (int)sender.tag); }
+- (void)leave:(id)sender { stop(); }
 - (void)askPage:(id)sender { atomic_store(&page_wanted, true); }
 - (void)mute:(id)sender { atomic_store(&muted, !atomic_load(&muted)); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
@@ -146,7 +150,7 @@ static NSString *const names[3] = { @"Original", @"2x", @"3x" };
 - (BOOL)application:(NSApplication *)a openFile:(NSString *)path { choose(path); return YES; }
 - (BOOL)windowShouldClose:(NSWindow *)w { stop(); return NO; }
 - (void)windowDidResignKey:(NSNotification *)n { atomic_store(&keys, 0); }
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { stop(); return NSTerminateCancel; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { atomic_store(&quitting, true); stop(); return NSTerminateCancel; }
 @end
 
 static OSStatus fill(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *t, UInt32 bus, UInt32 n, AudioBufferList *out) {
@@ -198,6 +202,7 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
     [menu addItemWithTitle:@"What's Missing" action:@selector(askPage:) keyEquivalent:@""].target = host;
     [menu addItemWithTitle:@"Mute" action:@selector(mute:) keyEquivalent:@"M"].target = host;
     [menu addItem:NSMenuItem.separatorItem];
+    if (from_library) [menu addItemWithTitle:@"Back to Library" action:@selector(leave:) keyEquivalent:@"w"].target = host;
     [menu addItemWithTitle:@"Quit bcsx2" action:@selector(terminate:) keyEquivalent:@"q"];
     item.submenu = menu;
     NSApp.mainMenu = bar;
@@ -220,6 +225,11 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
   }
 }
 
+void bcsx2_app_dress(const char *name, int32_t library) {
+  @autoreleasepool { if (name[0]) title = [NSString stringWithUTF8String:name] ?: title; }
+  from_library = library != 0;
+}
+int32_t bcsx2_app_quitting(void) { return atomic_load(&quitting); }
 int32_t bcsx2_app_closing(void) { return (int32_t)atomic_load(&closing); }
 // The image to start, with its length, or 0 while none is chosen.
 uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) {

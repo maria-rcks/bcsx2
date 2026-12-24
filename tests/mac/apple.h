@@ -25,6 +25,7 @@ __attribute__((objc_root_class)) @interface NSObject <NSObject> + (instancetype)
 @class NSURL, NSWindow, NSMenu;
 @interface NSString : NSObject
 @property (readonly) const char *fileSystemRepresentation;
++ (instancetype)stringWithUTF8String:(const char *)s;
 + (instancetype)stringWithFormat:(NSString *)format, ... __attribute__((format(__NSString__, 1, 2)));
 @end
 typedef struct { unsigned long state; id __unsafe_unretained *itemsPtr; unsigned long *mutationsPtr; unsigned long extra[5]; } NSFastEnumerationState;

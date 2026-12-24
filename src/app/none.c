@@ -19,6 +19,8 @@ void bcsx2_app_run(const char *path, int32_t without_focus) {
   strncpy(disc, path, sizeof disc - 1);
   while (!atomic_load(&closing)) usleep(1000);
 }
+void bcsx2_app_dress(const char *title, int32_t from_library) { (void)title; (void)from_library; }
+int32_t bcsx2_app_quitting(void) { return 0; }
 int32_t bcsx2_app_closing(void) { return atomic_load(&closing); }
 uint64_t bcsx2_app_disc(uint8_t *to, uint64_t most) { uint64_t n = strlen(disc); if (n > most) n = most; memcpy(to, disc, n); return n; }
 int32_t bcsx2_app_by_card(void) { return atomic_load(&by_card); }

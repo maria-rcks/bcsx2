@@ -5,6 +5,10 @@ namespace bcsx2
 pub shareable extern service Window {
     /// Opens the window and stays until it is closed. For the program's first thread.
     fn run(path: std.ffi.CStr, without_focus: i32) = "bcsx2_app_run"
+    /// What the window is called, and with 1 that its menu leads back to the library. Before `run`.
+    fn dress(title: std.ffi.CStr, from_library: i32) = "bcsx2_app_dress"
+    /// Whether somebody quit, and didn't just close the game.
+    fn quitting() -> i32 = "bcsx2_app_quitting"
     fn closing() -> i32 = "bcsx2_app_closing"
     fn disc(@ptr mut to: [u8], most: u64) -> u64 = "bcsx2_app_disc"
     /// Whether the graphics card should draw, as the menu says now.

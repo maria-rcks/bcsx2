@@ -21,7 +21,7 @@ w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 rm -rf "$out"; mkdir -p "$out/parts" "$out/programs"
 tools/blood-ir.sh macos-arm64 "$w/ir" "${MAC_STORE:-}"
 tools/mac-objects.sh "$w/ir" "$out/parts"
-cp src/app/mac.m LICENSE THIRD-PARTY.md "$out/"
+cp src/app/mac.m src/app/library.m LICENSE THIRD-PARTY.md "$out/"
 if [ "$now" = "$passed" ]; then cp out/before-push "$out/tested"; else echo "source $now, NOT TESTED" > "$out/tested"; fi
 for x in "${files[@]}"; do cp "$x" "$out/programs/$(basename "$(dirname "$x")")-$(basename "$x")"; done
 mkdir "$out/games"
@@ -46,7 +46,7 @@ cat > "$out/Info.plist" <<'END'
 <key>CFBundleTypeName</key><string>Disc image</string>
 <key>CFBundleTypeRole</key><string>Viewer</string>
 <key>LSHandlerRank</key><string>Alternate</string>
-<key>CFBundleTypeExtensions</key><array><string>iso</string><string>chd</string><string>cso</string></array>
+<key>CFBundleTypeExtensions</key><array><string>iso</string><string>chd</string><string>cso</string><string>cue</string></array>
 </dict></array>
 </dict></plist>
 END
@@ -56,8 +56,8 @@ cat > "$out/build.sh" <<'END'
 # Links bcsx2 and makes the apps. About ten seconds.
 set -e
 cd "$(dirname "$0")"
-clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m parts/*.o -lobjc -o bcsx2 \
-  -framework Foundation -framework AppKit -framework AudioToolbox -framework CoreAudio -framework GameController -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers
+clang -O2 -fobjc-arc -Wno-deprecated-declarations -mmacosx-version-min=15.0 -Wl,-dead_strip mac.m library.m parts/*.o -lobjc -o bcsx2 \
+  -framework Foundation -framework AppKit -framework AudioToolbox -framework CoreAudio -framework GameController -framework ImageIO -framework Metal -framework QuartzCore -framework UniformTypeIdentifiers
 app() {
   rm -rf "$1.app"; mkdir -p "$1.app/Contents/MacOS" "$1.app/Contents/Resources"
   cp bcsx2 "$1.app/Contents/MacOS/"; cp bcsx2.icns "$1.app/Contents/Resources/"
