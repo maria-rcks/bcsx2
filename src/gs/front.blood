@@ -25,8 +25,6 @@ const P_STATE: u64 = 896
 const P_COUNTED: u64 = 1024
 const P_DATA: u64 = 0x1000
 const P_SIZE: u64 = 0x2000000
-/// So much is written before the other side hears of it.
-const P_AT_ONCE: u64 = 4096
 
 // What stands in the stream: 16 bytes with the kind and three numbers, and the data behind it.
 const F_SKIP: u32 = 0
@@ -122,7 +120,7 @@ fn GsPort.stream(mut g: GsPort, kind: u32, a: u32, x: u64) needs { std.Unsafe, H
     poke32(to, kind)
     poke32(to + 4, a)
     poke64(to + 8, x)
-    if g.piped - g.pipe_shown >= P_AT_ONCE { g.stream_on() }
+    if g.piped - g.pipe_shown >= g.pace.batch { g.stream_on() }
 }
 @overflow(wrap)
 fn GsPort.stream_packets(mut g: GsPort, path: u32, at: u64, n: u32) needs { std.Unsafe, Host } {
@@ -132,7 +130,7 @@ fn GsPort.stream_packets(mut g: GsPort, path: u32, at: u64, n: u32) needs { std.
     poke32(to + 4, path)
     poke64(to + 8, n.to_u64())
     let _ = Host.copy(to + 16, at, size)
-    if g.piped - g.pipe_shown >= P_AT_ONCE { g.stream_on() }
+    if g.piped - g.pipe_shown >= g.pace.batch { g.stream_on() }
 }
 /// An order that has to be done before the main thread goes on. Two numbers more lie behind it.
 @overflow(wrap)
@@ -330,8 +328,8 @@ fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { std.Unsafe } {
     if g.tally.on { for i in 0u64..TALLY { poke64(pipe + P_COUNTED + i * 8, g.tally.n[i]) } }
 }
 /// How far the stream is written, once that is beyond `old`, or `old` when nothing will come any more.
-fn front_next(pipe: u64, old: u64) -> u64 needs { std.Unsafe, Host } {
-    for _i in 0u32..20000u32 {
+fn front_next(pipe: u64, old: u64, spin: u32) -> u64 needs { std.Unsafe, Host } {
+    for _i in 0u32..spin {
         let now = seen_far(pipe + P_HEAD)
         if now != old || peek32(pipe + P_CLOSED) != 0 { return now }
     }
@@ -345,13 +343,15 @@ fn front_next(pipe: u64, old: u64) -> u64 needs { std.Unsafe, Host } {
 }
 /// Draws what comes through the stream, until it is closed.
 @overflow(wrap)
-pub fn front_work(pipe: u64, vram: u64) needs { std.Unsafe, Host } {
+pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host, CoresMac } {
     if pipe == 0 { return }
+    take_quality(pace.drawing)
     let g = GsPort.new(vram)
+    g.pace = pace
     g.tally.on = peek32(pipe + P_COUNTED + 512) != 0
     let done: u64 = 0
     while true {
-        let ready = front_next(pipe, done)
+        let ready = front_next(pipe, done, pace.spin)
         if ready == done { return }
         let begun = g.tally.clock()
         while done != ready {

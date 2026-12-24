@@ -86,8 +86,9 @@ pub fn vu1_open(count: bool) -> u64 needs { std.Unsafe, Host } {
 // ---- The other thread
 
 /// Runs programs of VU1 until the room is closed. `mem` is the console's memory.
-pub fn vu1_work(room: u64, mem: Mem) needs { std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
+pub fn vu1_work(room: u64, mem: Mem, pace: Sharing) needs { CoresMac, std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
     if room == 0 { return }
+    take_quality(pace.vu1)
     // Only its VU1 is ever used, with machine code of its own.
     let w = Machine.new(mem)
     let able = w.jit_open(false)
@@ -96,7 +97,7 @@ pub fn vu1_work(room: u64, mem: Mem) needs { std.Unsafe, Host, Signals, CacheLin
     w.gs.tally.on = peek32(room + V_COUNTS + 64) != 0
     let done: u64 = 0
     while true {
-        let job = front_next(room, done)
+        let job = front_next(room, done, pace.spin)
         if job == done { break }
         let begun = w.gs.tally.clock()
         w.vu1_job(room)

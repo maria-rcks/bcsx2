@@ -1,0 +1,89 @@
+/// How the threads share the processor's cores: how long each spins before it sleeps, how much work is handed over at once, and
+/// which of them may run on slow cores. For measuring on a Mac, where a busy core slows down the others.
+namespace bcsx2
+
+@target(os: "macos")
+pub shareable extern service CoresMac { fn quality(class: u32, behind: i32) -> i32 = "pthread_set_qos_class_self_np" }
+
+@derive(Copy) pub struct Sharing {
+    /// How often a thread without work looks for some before it sleeps.
+    pub spin: u32 = 20000
+    /// So many bytes of the stream are written before the drawing thread hears of them, and it lays out so many orders before the
+    /// card's worker does. A power of two.
+    pub batch: u64 = 4096
+    pub orders: u32 = 32
+    /// The card only gets command buffers with a finished picture, when somebody waits, or when one is full.
+    pub few: bool = false
+    /// The quality of service of VU1's thread, the drawing thread, the card's worker and the builder of pipelines, or 0 for what
+    /// they have.
+    pub vu1: u32 = 0
+    /// VU1 has no thread of its own.
+    pub vu1_stays: bool = false
+    pub drawing: u32 = 0
+    pub card: u32 = 0
+    pub builder: u32 = 0
+}
+
+/// Reads `spin=2000,batch=65536,orders=512,commits=few,card=utility`. What isn't known is named in the second value.
+pub fn sharing_from(text: str) -> (Sharing, str) {
+    let p = Sharing {}
+    let odd = ""
+    for part in text.split(",") {
+        let two = part.split("=")
+        let value = if two.len() == 2 { two[1].clone() } else { "" }
+        let number = std.num.parse_u64(value) ?? 0
+        let class: u32 = match value { "background" => 0x09, "utility" => 0x11, "default" => 0x15, "initiated" => 0x19, "interactive" => 0x21, _ => 0 }
+        let good = match two[0] {
+            "spin" => {
+                p.spin = number.to_u32()
+                number > 0
+            }
+            "batch" => {
+                p.batch = number
+                number >= 16 && number <= 0x400000
+            }
+            "orders" => {
+                p.orders = number.to_u32()
+                number > 0 && number <= 4096 && (number & (number - 1)) == 0
+            }
+            "commits" => {
+                p.few = value == "few"
+                p.few
+            }
+            "vu1" => {
+                p.vu1 = class
+                p.vu1_stays = value == "off"
+                class != 0 || p.vu1_stays
+            }
+            "drawing" => {
+                p.drawing = class
+                class != 0
+            }
+            "card" => {
+                p.card = class
+                class != 0
+            }
+            "builder" => {
+                p.builder = class
+                class != 0
+            }
+            _ => false
+        }
+        if !good { odd = part.clone() }
+    }
+    (p, odd)
+}
+
+/// For the thread that calls it.
+pub fn take_quality(class: u32) needs { CoresMac } { if class != 0 && std.os.target() is .MacOs { let _ = CoresMac.quality(class, 0) } }
+
+/// Nanoseconds for a loop of 40,000 cycles on an Apple core: 10,000 times a XOR and a multiplication that wait for each other. It
+/// touches no memory, so only the core's clock changes it, and whether it is a fast core.
+@overflow(wrap)
+pub fn time_to_count(mut keep: u64) -> u64 {
+    let begun = std.perf.now_ns()
+    let x = keep | 1
+    for i in 0u64..10000u64 { x = (x ^ i) * 0x9e3779b97f4a7c15 }
+    keep = x
+    std.perf.now_ns() - begun
+}

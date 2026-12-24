@@ -272,7 +272,7 @@ fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } 
     poke32(at + 12, (j.last + more).to_u32())
     std.ffi.MutPtr.from_raw<Order>(at + 16).write(j)
     g.sent += 1
-    if (g.sent & 31) == 0 { g.hand_out() }
+    if (g.sent & (g.pace.orders - 1)) == 0 { g.hand_out() }
 }
 /// Waits until the ring has a free place.
 @inline @overflow(wrap) fn GsPort.room(mut g: GsPort) needs { std.Unsafe, Host } {

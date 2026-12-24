@@ -34,6 +34,7 @@ const HELP: str = """
       --rest-at N  after N pictures in the window, wait for a second as if it were minimised
       --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac. In a window it does anyway, and the menu changes it
+      --pace LIST  for measuring: spin=N,batch=BYTES,orders=N,commits=few,vu1=CLASS|off,drawing=CLASS,card=CLASS,builder=CLASS
       --one-thread keep all of the graphics' preparation on the main thread
       --hands N    let the processor draw, with N more cores. 3 without it
       --scale N    with the graphics card: draw 2 or 3 times as fine
@@ -62,6 +63,9 @@ pub struct Options {
     memory: str = ""
     /// The heavy half of the graphics has a thread of its own (front.blood).
     thread: bool = true
+    pace: Sharing = Sharing {}
+    /// The part of `--pace` that isn't known.
+    odd_pace: str = ""
     times: str = ""
     counts: str = ""
     hands: u32 = USUAL_HANDS
@@ -97,6 +101,10 @@ fn options(args: Vec<str>) -> Options {
         if args[i] == "--seconds" && more { o.seconds = std.num.parse_u64(next) ?? 20 } else if args[i] == "--within" && more { o.within = std.num.parse_u64(next) ?? 0 } else if args[i] == "--png" && more { o.png = next } else if args[i] == "--hands" && more {
             o.hands = (std.num.parse_u64(next) ?? 0).to_u32()
             o.cores = true
+        } else if args[i] == "--pace" && more {
+            let (pace, odd) = sharing_from(next)
+            o.pace = pace
+            o.odd_pace = odd
         } else if args[i] == "--trace-new" && more {
             o.trace = true
             o.trace_new = std.num.parse_u64(next) ?? 200
@@ -124,7 +132,7 @@ fn options(args: Vec<str>) -> Options {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, Metal, Window, std.tasks.PoolTasks } { return play(args) } } }
+    if args.len() > 0 && args[0] == "play" { provide { std.Unsafe } { provide { Host, CoresMac, Metal, Window, std.tasks.PoolTasks } { return play(args) } } }
     let o = options(args)
     if o.window && !o.background && o.cards.is_empty() && std.os.target() is .MacOs {
         // One card that is always there, where a Mac keeps such things.
@@ -148,7 +156,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         std.sys.Stdio.eprintln(HELP)
         return 2
     }
-    provide { std.Unsafe } { provide { Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, Metal, std.tasks.PoolTasks } {
+    if !o.odd_pace.is_empty() {
+        std.sys.Stdio.eprintln("bcsx2: --pace doesn't know ${o.odd_pace}")
+        return 2
+    }
+    provide { std.Unsafe } { provide { Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, CoresMac, Window, Metal, std.tasks.PoolTasks } {
         if !o.window { return run_console(o) }
         let code: u8 = 0
         let first = if o.path.is_empty() { o.disc.clone() } else { o.path.clone() }
@@ -167,7 +179,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     } }
 }
 
-fn console_beside(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, Metal, std.tasks.Tasks } {
+fn console_beside(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, CoresMac, Window, Metal, std.tasks.Tasks } {
     let code = run_console(o)
     Window.end()
     code
@@ -199,7 +211,7 @@ fn begin(mut m: Machine, o: Options, disc: str, cards: Vec<str>) -> str needs { 
     ""
 }
 
-fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, Window, Metal, std.tasks.Tasks } {
+fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, CoresMac, Window, Metal, std.tasks.Tasks } {
     let disc = if o.window && o.path.is_empty() { chosen_disc() } else { o.disc.clone() }
     if o.window && o.path.is_empty() && disc.is_empty() { return 0 }
     let why = ""
@@ -289,7 +301,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     if lead && !o.window && hands + 2 > free { hands = free - 2 }
     let pipe = if lead { front_open(!o.counts.is_empty()) } else { 0 }
     // VU1 gets one too, if that leaves one for the drawing.
-    let away = o.thread && m.vu.native.on && free > 3
+    let away = o.thread && !o.pace.vu1_stays && m.vu.native.on && free > 3
     if away && !o.window && hands + 3 > free { hands = free - 3 }
     let room = if away { vu1_open(!o.counts.is_empty()) } else { 0 }
     let mem = m.mem
@@ -309,9 +321,10 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let d = fork { team_work(team, vram, 3, hands) }
         let e = fork { team_work(team, vram, 4, hands) }
         let f = fork { team_work(team, vram, 5, hands) }
-        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory, o.cache) }
-        let h = fork { front_work(pipe, vram) }
-        let i = fork { vu1_work(room, mem) }
+        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory, o.cache, o.pace) }
+        let h = fork { front_work(pipe, vram, o.pace) }
+        let i = fork { vu1_work(room, mem, o.pace) }
+        m.gs.pace = o.pace
         if pipe != 0 { m.gs.lead(pipe) }
         m.vu1_lead(room)
         // In a window `follow_menu` lets the card go on as soon as it is open, which is before the first picture.

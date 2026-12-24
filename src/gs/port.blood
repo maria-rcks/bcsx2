@@ -126,6 +126,9 @@ pub struct GsPort {
     /// This is the main thread's chip, and another one behind this stream draws (front.blood). How far the stream is written, shown
     /// and read, how many orders were asked and fields sent.
     pub pipe: u64 = 0
+    pub pace: Sharing = Sharing {}
+    /// What `time_to_count` calculates with, so that nobody can leave it out.
+    counted: u64 = 1
     pub piped: u64 = 0
     pub pipe_shown: u64 = 0
     pub pipe_read: u64 = 0
@@ -165,6 +168,10 @@ pub fn GsPort.field(mut g: GsPort, n: u64) needs { std.Unsafe, Host } {
     g.news |= 8
     if g.tape.on { g.tape.field(n) }
     if g.pipe != 0 { g.stream_field(n) }
+    if g.pipe == 0 && g.tally.on {
+        g.tally.n[T_COUNTING_DRAWING] += time_to_count(mut g.counted)
+        if g.card { for i in 0u64..3u64 { g.tally.n[T_CARD_PASSES + i] = peek64(g.team + CARD_DID + i * 8) } }
+    }
 }
 
 pub fn GsPort.reset(mut g: GsPort) {
