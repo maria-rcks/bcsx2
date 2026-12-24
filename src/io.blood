@@ -22,7 +22,11 @@ pub fn Machine.io_read(mut m: Machine, address: u32) -> u32 needs { std.Unsafe }
     let r = a & 0xffff
     if r < 0x2000 { return m.timer_read(a) }
     if r < 0x3000 { return m.ipu_read(a) }
-    if r >= 0x7000 && r < 0x8000 { return if (r & 0x10) == 0 { m.ipu_out(a) } else { 0 } }
+    if r >= 0x7000 && r < 0x8000 {
+        // This one takes away what it reads.
+        m.quiet = false
+        return if (r & 0x10) == 0 { m.ipu_out(a) } else { 0 }
+    }
     if r >= 0x3000 && r < 0x3800 { return m.gif_read(a) }
     if r >= 0x3800 && r < 0x4000 { return m.vif_read(a) }
     if r >= 0x8000 && r < 0xf000 { return m.dma_read(a) }
@@ -43,6 +47,7 @@ pub fn Machine.io_read(mut m: Machine, address: u32) -> u32 needs { std.Unsafe }
 
 pub fn Machine.io_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe, Host } {
     let a = address & 0x1fffffff
+    m.quiet = false
     if (a >> 16) == 0x1200 {
         let old = m.gs_read(a & 0xfffffff8)
         if (a & 0x1ff0) == 0x1000 { m.gs_write(a, if (a & 4) != 0 { 0 } else { x.to_u64() }) } else {
@@ -84,6 +89,7 @@ pub fn Machine.io_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe
 @overflow(wrap)
 pub fn Machine.io_write_quad(mut m: Machine, address: u32, x: Q) needs { std.Unsafe, Host } {
     let a = address & 0x1fffffff
+    m.quiet = false
     let fifo = a & 0xfffff000
     if fifo == 0x10004000 || fifo == 0x10005000 || fifo == 0x10006000 || fifo == 0x10007000 {
         let at = m.mem.vram + 0x400000

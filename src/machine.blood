@@ -45,6 +45,9 @@ pub struct Machine {
     pub events: u64 = 0
     /// Something was read that changes with time alone, such as a timer.
     pub unsteady: bool = false
+    /// Set to true before a stretch of the program: it stays so while the interpreter changes nothing that lies outside the main
+    /// processor's registers.
+    pub quiet: bool = false
     pub stopped: bool = false
     pub exit_code: u32 = 0
     /// What the program used that isn't there yet. Only names, never its data: see wants.blood.
@@ -200,20 +203,50 @@ pub fn Machine.run_compared(mut m: Machine, mut check: Machine, cycles: u64) -> 
                 // It has to stay in that loop by itself too, for some rounds, and end where it began.
                 let top = check.cpu.pc
                 let tried: u64 = 0
-                while tried < rest && tried < 600 && !(tried > 500 && check.cpu.pc == top && check.cpu.next == top + 4) {
-                    check.interpret_one()
-                    tried += 1
-                    if check.cpu.pc < top || check.cpu.pc > top + 72 { return "the loop at ${hex(top)} was skipped at $ran cycles, but it doesn't only wait" }
-                }
-                while tried < rest && !(check.cpu.pc == top && check.cpu.next == top + 4) {
-                    check.interpret_one()
-                    tried += 1
-                }
-                if tried >= rest && !(check.cpu.pc == top && check.cpu.next == top + 4) {
-                    // Too short a wait for whole rounds: the loop's registers may be on their way.
-                    check.cpu.gpr = m.cpu.gpr
-                    check.cpu.pc = m.cpu.pc
-                    check.cpu.next = m.cpu.next
+                if m.jit.far.skips {
+                    // One with calls in it may go anywhere, but has to come back without a trace.
+                    let behind = check.cpu.next
+                    let rounds: u64 = 0
+                    check.quiet = true
+                    while tried < rest && (rounds == 0 || tried < 600) {
+                        check.interpret_one()
+                        tried += 1
+                        if check.cpu.pc == top && check.cpu.next == behind { rounds += 1 }
+                        if !check.quiet || check.stopped || (rounds == 0 && tried > FAR_LONGEST) { return "the loop at ${hex(top)} was skipped at $ran cycles, but it doesn't only wait" }
+                    }
+                    while tried < rest && !(check.cpu.pc == top && check.cpu.next == behind) {
+                        check.interpret_one()
+                        tried += 1
+                    }
+                    // Too short a wait for whole rounds: it is somewhere inside.
+                    if check.cpu.pc != top || check.cpu.next != behind {
+                        check.cpu.gpr = m.cpu.gpr
+                        check.cpu.fpr = m.cpu.fpr
+                        check.cpu.lo = m.cpu.lo
+                        check.cpu.hi = m.cpu.hi
+                        check.cpu.acc = m.cpu.acc
+                        check.cpu.fcr31 = m.cpu.fcr31
+                        check.cpu.sa = m.cpu.sa
+                        check.cpu.pc = top
+                        check.cpu.next = behind
+                    }
+                    tried = rest
+                } else {
+                    while tried < rest && tried < 600 && !(tried > 500 && check.cpu.pc == top && check.cpu.next == top + 4) {
+                        check.interpret_one()
+                        tried += 1
+                        if check.cpu.pc < top || check.cpu.pc > top + 72 { return "the loop at ${hex(top)} was skipped at $ran cycles, but it doesn't only wait" }
+                    }
+                    while tried < rest && !(check.cpu.pc == top && check.cpu.next == top + 4) {
+                        check.interpret_one()
+                        tried += 1
+                    }
+                    if tried >= rest && !(check.cpu.pc == top && check.cpu.next == top + 4) {
+                        // Too short a wait for whole rounds: the loop's registers may be on their way.
+                        check.cpu.gpr = m.cpu.gpr
+                        check.cpu.pc = m.cpu.pc
+                        check.cpu.next = m.cpu.next
+                    }
                 }
                 check.cpu.cycles = m.cpu.cycles
             }

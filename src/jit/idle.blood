@@ -80,3 +80,87 @@ fn Machine.waits_for_event(mut m: Machine) -> bool needs { std.Unsafe, Host } {
     }
     false
 }
+
+/// What is known of a loop that asks a device or the kernel again and again, with calls in it, so that `only_waits` can't see it.
+@derive(Copy) pub struct FarWait {
+    /// Where it asks, and when it last did.
+    pc: u32 = 0
+    at: u64 = 0
+    /// How often in a row, and how often others asked in between.
+    seen: u32 = 0
+    others: u32 = 0
+    /// So many questions pass before the next try to prove it. It doubles with each try in vain.
+    pause: u32 = 0
+    last_pause: u32 = 0
+    /// The loop that was skipped last was one of these.
+    pub skips: bool = false
+}
+/// A round has at most so many instructions.
+const FAR_LONGEST: u64 = 600
+
+/// The time until the next event passes at once.
+@overflow(wrap)
+fn Machine.skip_far(mut m: Machine) {
+    m.jit.skipped += m.limit - m.cpu.cycles
+    m.cpu.cycles = m.limit
+    m.jit.far.at = m.limit
+    m.jit.far.skips = true
+}
+
+/// Whether the program, which just asked something at `pc`, does nothing but ask until the next event. The proof is a whole round in
+/// the interpreter, wherever it leads: back at the same place every register is as before, no memory has changed, nothing was
+/// written to a device, the kernel was only asked too, and no clock was read. Then every later round is the same. Whatever comes out,
+/// those instructions have been run, and the program just goes on.
+@overflow(wrap)
+fn Machine.waits_far(mut m: Machine, pc: u32) -> bool needs { std.Unsafe, Host } {
+    if m.jit.far.pause > 0 {
+        m.jit.far.pause -= 1
+        return false
+    }
+    let now = m.cpu.cycles
+    let soon = now - m.jit.far.at <= FAR_LONGEST
+    if pc != m.jit.far.pc || !soon {
+        if soon && m.jit.far.others < 8 {
+            m.jit.far.others += 1
+            return false
+        }
+        m.jit.far.pc = pc
+        m.jit.far.at = now
+        m.jit.far.seen = 0
+        m.jit.far.others = 0
+        return false
+    }
+    m.jit.far.at = now
+    m.jit.far.others = 0
+    m.jit.far.seen += 1
+    if m.jit.far.seen < 3 { return false }
+    let top = m.cpu.pc
+    let behind = m.cpu.next
+    m.quiet = true
+    m.unsteady = false
+    // The first round may still bring registers to where they stay.
+    for _round in 0..3 {
+        let gpr = m.cpu.gpr
+        let fpr = m.cpu.fpr
+        let lo = m.cpu.lo
+        let hi = m.cpu.hi
+        let rest = [m.cpu.acc, m.cpu.fcr31, m.cpu.sa]
+        let until = m.cpu.cycles + FAR_LONGEST
+        let back = false
+        while !back && m.quiet && !m.unsteady && !m.stopped && m.cpu.cycles < m.limit && m.cpu.cycles < until {
+            m.interpret_one()
+            back = m.cpu.pc == top && m.cpu.next == behind
+        }
+        // Out of time says nothing about the loop.
+        if m.cpu.cycles >= m.limit && m.quiet && !m.unsteady { return false }
+        if !back || !m.quiet || m.unsteady { break }
+        if m.cpu.gpr == gpr && m.cpu.fpr == fpr && m.cpu.lo == lo && m.cpu.hi == hi && rest == [m.cpu.acc, m.cpu.fcr31, m.cpu.sa] {
+            m.jit.far.last_pause = 0
+            return true
+        }
+    }
+    m.jit.far.seen = 0
+    m.jit.far.last_pause = if m.jit.far.last_pause == 0 { 8 } else if m.jit.far.last_pause < 256 { m.jit.far.last_pause * 2 } else { 256 }
+    m.jit.far.pause = m.jit.far.last_pause
+    false
+}

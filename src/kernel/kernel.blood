@@ -288,7 +288,10 @@ fn Machine.thread_status(mut m: Machine, id: u32, at: u32) needs { std.Unsafe } 
             let words: [u32; 12] = [
                 t.status, t.entry, t.stack, t.stack_size, t.gp, t.first_priority, t.priority, t.attr, t.option, t.waits_on, t.wait_id, t.wakeups,
             ]
-            for k in 0u32..12u32 { m.mem.set_word(at + k * 4, words[k.to_u64()]) }
+            for k in 0u32..12u32 {
+                if m.mem.word(at + k * 4) != words[k.to_u64()] { m.quiet = false }
+                m.mem.set_word(at + k * 4, words[k.to_u64()])
+            }
         }
     }
     m.answer(m.kernel.threads[i].status.to_u64())
@@ -416,7 +419,10 @@ fn Machine.sema_status(mut m: Machine, id: u32, at: u32) needs { std.Unsafe } {
         m.kernel.semas[i].count.to_u32(), m.kernel.semas[i].most.to_u32(), m.kernel.semas[i].first.to_u32(),
         m.kernel.semas[i].waiting.len().to_u32(), m.kernel.semas[i].attr, m.kernel.semas[i].option,
     ]
-    for k in 0u32..6u32 { m.mem.set_word(at + k * 4, words[k.to_u64()]) }
+    for k in 0u32..6u32 {
+        if m.mem.word(at + k * 4) != words[k.to_u64()] { m.quiet = false }
+        m.mem.set_word(at + k * 4, words[k.to_u64()])
+    }
     m.answer(i)
 }
 
@@ -632,6 +638,20 @@ fn Machine.deci2(mut m: Machine, which: u32, a: u32, b: u32, c: u32) needs { std
 
 // ---- The table
 
+/// Whether call `n` only answers a question and changes nothing in the kernel. What it writes for the program is looked at there.
+fn Machine.only_asks(mut m: Machine, n: u32, a0: u32) -> bool {
+    match n {
+        // GetThreadId, ReferThreadStatus, ReferSemaStatus and sceSifGetReg.
+        0x2f | 0x30 | 0x31 | 0x47 | 0x48 | 0x7a => true
+        // PollSema, while there is nothing to take.
+        0x45 | 0x46 => {
+            let i = m.kernel.find_sema(a0)
+            i == 0 || m.kernel.semas[i].count <= 0
+        }
+        _ => false
+    }
+}
+
 @overflow(wrap)
 pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
     let raw = m.cpu.w(3).to_i32()
@@ -648,6 +668,7 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         m.gs.tally.calls[(n & 511).to_u64()] += 1
     }
     let entry = if own || is_alarm(n) { 0u32 } else { m.replaced(n) }
+    if entry != 0 || !m.only_asks(n, a0) { m.quiet = false }
     if entry != 0 {
         // The program's own version runs as a function that returns behind the SYSCALL.
         m.kernel.returns.push(Return { thread: m.kernel.current, in_handler: m.kernel.in_handler, to: m.cpu.pc, ra: m.cpu.r(31) })

@@ -86,6 +86,36 @@ static void videos(void) {
 	SetGsCrt(1, 2, 0); field(); field();
 }
 
+// Loops that ask with calls in them. The first two only wait, so their time may pass at once, but no more than that. The others do
+// something in each round, and that has to happen.
+static int (*volatile between)(void);
+static volatile unsigned told;
+static int asks(void) { return GetThreadId(); }
+// Without a trace of the number in a register.
+static int counts(void) { __asm__ volatile("lw $8, 0(%0)\n\taddiu $8, $8, 1\n\tsw $8, 0(%0)\n\tmove $8, $0" : : "r"(&told) : "$8", "memory"); return 0; }
+static int starts_dma(void) { *(volatile unsigned *)0x1000e010 = 0; return 0; }
+static unsigned until_field(void) {
+	unsigned rounds = 0; *(volatile unsigned long *)0x12001000 = 8;
+	while (!(*(volatile unsigned long *)0x12001000 & 8)) { int (*f)(void) = between; if (f) f(); rounds++; __asm__ volatile("" : "+r"(rounds)); }
+	return rounds;
+}
+static void until_field_only(void) { *(volatile unsigned long *)0x12001000 = 8; while (!(*(volatile unsigned long *)0x12001000 & 8)) { int (*f)(void) = between; if (f) f(); } }
+static void waits(void) {
+	const unsigned one = 4920115; // cycles of an NTSC field
+	between = asks; field(); unsigned from = count(); for (int i = 0; i < 4; i++) until_field_only();
+	SAY("a wait with a call in it ends with the field", near(count() - from, 4 * one, 2000));
+	ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; int id = CreateSema(&s);
+	from = count(); call(0xfc, 100, (int)wake, id, 0, 0); while (PollSema(id) < 0) asks();
+	SAY("one for a semaphore ends when it is there", near(count() - from, 100 * 18742, 30000)); DeleteSema(id);
+	field(); from = count(); unsigned rounds = until_field(); SAY("rounds that are counted all happen", rounds > 10000 && near(count() - from, one, 2000));
+	between = counts; told = 0; field(); until_field_only(); SAY("in memory too", told > 10000);
+	between = starts_dma; field(); from = count(); until_field_only(); SAY("one that writes to a device goes on", near(count() - from, one, 2000));
+	between = asks; from = count(); while (count() - from < 1000000) { asks(); (void)*(volatile unsigned *)0x1000f000; }
+	SAY("a clock is read as often as the program wants", near(count() - from, 1000000, 1000));
+	rounds = 0; from = count(); while (*(volatile unsigned *)0x1000f000 != 0xffffffff && ++rounds < 5000) asks();
+	SAY("a wait gives up after its rounds", rounds == 5000 && count() - from < one);
+}
+
 // What the console's own libraries do before a game's first line: they put two functions into the kernel, one that looks for a word
 // and one that copies, find the kernel's table with them, and then read it, change it and put code beside it.
 static unsigned *look(unsigned *from, unsigned *to, unsigned what) { for (; from < to; from++) if (*(volatile unsigned *)from == what) return from; return 0; }
@@ -178,6 +208,7 @@ int main(int count, char **args) {
 
 	maps();
 	videos();
+	waits();
 	ConfigParam c; memset(&c, 0, sizeof c); GetOsdConfigParam(&c);
 	SAY("the owner speaks English", c.japLanguage == 1 && c.version == 1 && c.language == LANGUAGE_ENGLISH && c.screenType == TV_SCREEN_43);
 	unsigned char in[4] = { 0, 0x90, 2, 9 }, out[4] = { 1, 1, 1, 1 };

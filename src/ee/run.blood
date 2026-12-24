@@ -26,19 +26,34 @@ pub fn Machine.read128(mut m: Machine, a: u32) -> Q needs { std.Unsafe } {
 }
 @inline pub fn Machine.write8(mut m: Machine, a: u32, x: u8) needs { std.Unsafe, Host } {
     let at = m.mem.at(a)
-    if at != 0 { poke8(at, x) } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x.to_u32() << ((a & 3) * 8)) }
+    if at != 0 {
+        if peek8(at) != x { m.quiet = false }
+        poke8(at, x)
+    } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x.to_u32() << ((a & 3) * 8)) }
 }
 @inline pub fn Machine.write16(mut m: Machine, a: u32, x: u16) needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffffe)
-    if at != 0 { poke16(at, x) } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x.to_u32() << ((a & 2) * 8)) }
+    if at != 0 {
+        if peek16(at) != x { m.quiet = false }
+        poke16(at, x)
+    } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x.to_u32() << ((a & 2) * 8)) }
 }
 @inline pub fn Machine.write32(mut m: Machine, a: u32, x: u32) needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffffc)
-    if at != 0 { poke32(at, x) } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x) }
+    if at != 0 {
+        if peek32(at) != x { m.quiet = false }
+        poke32(at, x)
+    } else { m.io_write(m.mem.device_at(a & 0xfffffffc), x) }
 }
 @inline pub fn Machine.write64(mut m: Machine, a: u32, x: u64) needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffff8)
-    if at != 0 { poke64(at, x) } else if ((a & 0x1fffffff) >> 16) == 0x1200 { m.gs_write(a & 0x1ffffff8, x) } else {
+    if at != 0 {
+        if peek64(at) != x { m.quiet = false }
+        poke64(at, x)
+    } else if ((a & 0x1fffffff) >> 16) == 0x1200 {
+        m.quiet = false
+        m.gs_write(a & 0x1ffffff8, x)
+    } else {
         m.io_write(m.mem.device_at(a & 0xfffffff8), x.to_u32())
         m.io_write(m.mem.device_at(a & 0xfffffff8) + 4, (x >> 32).to_u32())
     }
@@ -46,6 +61,7 @@ pub fn Machine.read128(mut m: Machine, a: u32) -> Q needs { std.Unsafe } {
 pub fn Machine.write128(mut m: Machine, a: u32, x: Q) needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffff0)
     if at != 0 {
+        if peek64(at) != x.lo || peek64(at + 8) != x.hi { m.quiet = false }
         poke64(at, x.lo)
         poke64(at + 8, x.hi)
     } else { m.io_write_quad(m.mem.device_at(a & 0xfffffff0), x) }
@@ -158,7 +174,10 @@ fn Machine.step(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
         0x0f => m.cpu.set(rt, sx(op << 16))
         0x10 => m.cop0(op, pc)
         0x11 => m.cop1(op, pc)
-        0x12 => if !m.cop2(op, pc) { m.unknown(op, pc) }
+        0x12 => {
+            m.quiet = false
+            if !m.cop2(op, pc) { m.unknown(op, pc) }
+        }
         0x18 | 0x19 => m.cpu.set(rt, m.cpu.r(rs) + sx(imm))
         0x1c => if !m.cpu.mmi(op) { m.unknown(op, pc) }
         0x2f | 0x33 => {}
@@ -242,7 +261,10 @@ fn Machine.memory(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
             let by = ((a & 7) * 8).to_u64()
             m.write64(a, (m.read64(a) & (0x00ffffffffffffffu64 >> (56 - by))) | (m.cpu.r(rt) << by))
         }
-        0x36 | 0x3e => if !m.cop2(op, pc) { m.unknown(op, pc) }
+        0x36 | 0x3e => {
+            m.quiet = false
+            if !m.cop2(op, pc) { m.unknown(op, pc) }
+        }
         _ => m.unknown(op, pc)
     }
 }
@@ -343,8 +365,11 @@ fn Machine.regimm(mut m: Machine, op: u32, pc: u32) {
 fn Machine.cop0(mut m: Machine, op: u32, pc: u32) needs { std.Unsafe, Host } {
     let rt = (op >> 16) & 31
     let rd = ((op >> 11) & 31).to_u64()
+    // Only moves from it and its branches change nothing.
+    if ((op >> 21) & 31) != 0 && ((op >> 21) & 31) != 8 { m.quiet = false }
     match (op >> 21) & 31 {
         0x00 => {
+            if rd == 9 || rd == 25 { m.unsteady = true }
             let x = match rd {
                 9 => m.cpu.cycles.to_u32() - m.cpu.cop0[9]
                 15 => 0x2e20
