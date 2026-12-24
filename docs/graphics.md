@@ -110,6 +110,7 @@ The main thread's chip only keeps what a program can see, and the clock. It runs
 On an Apple M2 each busy fast core lowers the clock of the others, and a thread that only looks for work is busy too. In a fight of a game, the main thread took 17.8 ms for a picture while the card's worker had a fast core, and 14.6 ms with it on a slow one. A loop that only counts ran faster by the same 10%, so it was the clock. When the card draws, these are the settings (`src/sharing.blood`, `--pace` changes them):
 
 - The card's worker has the class `background`, the only one that surely keeps it off the fast cores.
+- The card's worker and the drawing thread sleep on a pipe, not on a lock with a condition. macOS gives whoever holds a lock the class of the thread that waits for it, and that would bring the worker back to a fast core.
 - A thread without work sleeps after 500 looks. Work is handed over in larger pieces, and the card gets a command buffer with each picture.
 - At the end of a picture nothing is held back: the console's VBlank sends all that was written to the drawing thread, that sends all its orders to the worker, and the worker gives them to the card.
 - macOS holds `background` back on a low battery, or when others fill the slow cores. When two pictures within a second reach the card more than 4 ms after the console was done with them, the drawing thread lifts the worker for 5 seconds. `--log` says how often.

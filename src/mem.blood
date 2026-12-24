@@ -27,6 +27,11 @@ pub shareable extern service Host {
     fn folder_close(folder: u64) -> i32 = "closedir"
     /// The address of a vector unit's state, for machine code. Copies nothing when `len` is 0.
     fn vu_address(mut vu: Vu, from: u64, len: u64) -> u64 = "memcpy"
+    /// A pipe, for one thread that sleeps and others that wake it. Nobody owns it as somebody owns a lock, and that matters: macOS
+    /// gives the owner of a lock the class of whoever waits for it, and with that a fast core.
+    fn pipe(ends: u64) -> i32 = "pipe"
+    fn pipe_take(fd: i32, to: u64, len: u64) -> i64 = "read"
+    fn pipe_give(fd: i32, from: u64, len: u64) -> i64 = "write"
     // The system's lock and condition, for threads that have had nothing to do for a while.
     fn lock_init(m: u64, how: u64) -> i32 = "pthread_mutex_init"
     fn lock(m: u64) -> i32 = "pthread_mutex_lock"

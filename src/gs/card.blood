@@ -74,6 +74,9 @@ const CARD_LATE: u64 = CARD + 104
 const CARD_THREAD: u64 = CARD + 112
 /// The microseconds that pictures ended later here than on the console, all together.
 const CARD_BEHIND: u64 = CARD + 136
+/// For `--counts-to`: whether the worker counts, and the nanoseconds of `time_to_count` there, once a picture.
+const CARD_COUNTS: u64 = CARD + 144
+const CARD_COUNTED: u64 = CARD + 152
 /// Where the order that ends a picture has the time when the console did.
 const ENDED_AT: u64 = 376
 /// Somebody wants the card. It isn't opened before.
@@ -492,7 +495,9 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) ne
 @overflow(wrap)
 fn card_ended(team: u64, at: u64, pace: Sharing) needs { std.Unsafe } {
     let behind = micros() - peek32(at + ENDED_AT)
+    let counted = behind.to_u64()
     poke64(team + CARD_BEHIND, peek64(team + CARD_BEHIND) + behind.to_u64())
+    if peek32(team + CARD_COUNTS) != 0 { poke64(team + CARD_COUNTED, peek64(team + CARD_COUNTED) + time_to_count(mut counted)) }
     if behind > pace.late { show(team + CARD_LATE, peek32(team + CARD_LATE) + 1) }
 }
 /// The console's picture is over. One that is shown ends with that, and any other ends here, so that what it brought gets to the card.
@@ -500,6 +505,7 @@ fn card_ended(team: u64, at: u64, pace: Sharing) needs { std.Unsafe } {
 fn GsPort.end_picture(mut g: GsPort) needs { std.Unsafe, Host, CoresMac } {
     if !g.card { return }
     g.look_after()
+    g.forget_done()
     if g.showing {
         g.showing = false
         return
@@ -518,12 +524,12 @@ fn card_next(team: u64, old: u32, granted: u32, spin: u32) -> u32 needs { std.Un
         let now = seen(team + HANDED)
         if now != old || peek32(team + WISH) != granted || peek32(team + CLOSED) != 0 { return now }
     }
-    let _ = Host.lock(team + LOCK)
-    poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
-    std.sync.fence(.SeqCst)
-    while peek32(team + HANDED) == old && peek32(team + WISH) == granted && peek32(team + CLOSED) == 0 { let _ = Host.wait(team + BELL, team + LOCK) }
-    poke32(team + ASLEEP, peek32(team + ASLEEP) - 1)
-    let _ = Host.unlock(team + LOCK)
+    while true {
+        nap_begins(team + NAP)
+        if peek32(team + HANDED) != old || peek32(team + WISH) != granted || peek32(team + CLOSED) != 0 { break }
+        nap(team + NAP)
+    }
+    poke32(team + NAP, 0)
     seen(team + HANDED)
 }
 
