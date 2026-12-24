@@ -1055,6 +1055,17 @@ fn Machine.vu_look_at_code(mut m: Machine, w: u64) needs { std.Unsafe } {
 
 /// Interprets up to `steps` instructions of VU0, none of them at `until` or later. Says when there is something to do
 /// for the machine.
+/// For `--counts-to`: which kind of instruction the interpreter has to do for unit `w`, without its registers.
+@overflow(wrap)
+fn Machine.vu_left_over(mut m: Machine, w: u64) needs { std.Unsafe } {
+    if !m.gs.tally.on { return }
+    let at = m.mem.vu + (if w == 0 { 0u64 } else { 0x8000u64 }) + (m.vu.unit[w].pc & if w == 0 { 0x1ff } else { 0x7ff }).to_u64() * 8
+    let low = peek32(at)
+    let up = peek32(at + 4)
+    let upper = if (up & 0x3c) == 0x3c { 0x40 | ((up >> 4) & 0x7c & 0x3c) | (up & 3) } else { up & 0x3f }
+    let lower = if (low >> 25) == 0x40 { if (low & 0x3c) == 0x3c { 0x80000000 | ((low >> 4) & 0x7c) | (low & 3) } else { 0x40000000 | (low & 0x3f) } } else { low >> 25 }
+    m.gs.tally.one_more((3u64 << 60) | (w << 40) | (upper.to_u64() << 32) | lower.to_u64())
+}
 @overflow(wrap)
 fn Machine.vu_steps(mut m: Machine, steps: u64, until: u64) -> Option<Halt> needs { std.Unsafe, Host } {
     let mem = m.mem
@@ -1068,6 +1079,7 @@ fn Machine.vu_steps(mut m: Machine, steps: u64, until: u64) -> Option<Halt> need
         if m.vu.unit[0].pc == pc && m.vu.unit[0].next == next { continue }
         done += 1
         m.vu.native.interpreted += 1
+        m.vu_left_over(0)
         if m.vu.unit[0].pc != ((pc + 1) & 0x1ff) { m.vu.native.astray = false }
     }
     .None
@@ -1111,6 +1123,7 @@ fn Machine.vu_run_native(mut m: Machine, which: u32, until: u64) -> Halt needs {
             }
             for _i in 0..steps {
                 m.vu.native.interpreted += 1
+                m.vu_left_over(w)
                 let halt = m.vu.unit[w].run(mem, m.vu.unit[w].time + 1, true)
                 if halt != .Time { return halt }
             }
@@ -1163,6 +1176,7 @@ fn Machine.vu_came_back(mut m: Machine, which: u32, answer: u64) -> Halt needs {
         VN_INTERPRET => {
             m.vu.native.interpreted += 1
             m.vu_step_aside(w, m.vu.native.sides[i])
+            m.vu_left_over(w)
             return m.vu.unit[w].run(m.mem, m.vu.unit[w].time + 1, true)
         }
         _ => {

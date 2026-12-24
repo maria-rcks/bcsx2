@@ -153,10 +153,26 @@ pub struct Tally {
     before: [u64; 35] = [0; 35]
     /// For uploads: what lay at a place last, as numbers for place and bytes.
     seen: Vec<(u64, u64)> = []
+    /// How often: device registers with the place in the program, kinds of unpacking, and vector instructions that machine code
+    /// leaves to the interpreter. A key's highest 4 bits say which of them it is.
+    many: Vec<(u64, u64)> = []
     /// The kernel's functions, by number.
     pub calls: [u64; 512] = [0; 512]
 }
 @inline @overflow(wrap) pub fn Tally.add(mut t: Tally, what: u64, x: u64) { if t.on { t.n[what % TALLY] += x } }
+/// Counts one of `key`, in a table that forgets nothing as long as it isn't full.
+@overflow(wrap)
+pub fn Tally.one_more(mut t: Tally, key: u64) {
+    if !t.on { return }
+    if t.many.is_empty() { t.many = Vec.filled(4096, (0u64, 0u64)) }
+    let k = (key * 0x9e3779b97f4a7c15) >> 52
+    for i in 0u64..64u64 {
+        let at = (k + i) & 4095
+        if t.many[at].0 != key && t.many[at].1 != 0 { continue }
+        t.many[at] = (key, t.many[at].1 + 1)
+        return
+    }
+}
 /// The time now, or 0 when nobody counts.
 @inline pub fn Tally.clock(t: Tally) -> u64 { if t.on { std.perf.now_ns() } else { 0 } }
 @inline @overflow(wrap) pub fn Tally.since(mut t: Tally, what: u64, begun: u64) { if t.on { t.n[what % TALLY] += std.perf.now_ns() - begun } }
@@ -208,7 +224,24 @@ pub fn Machine.most_called(m: Machine) -> str {
     let all: Vec<(u64, u64)> = []
     for i in 0u64..512u64 { if m.gs.tally.calls[i] > 0 { all.push((m.gs.tally.calls[i], i)) } }
     all.sort_by { a, b => b.0.cmp(a.0) }
-    let out = "kernel calls:"
+    let out = ""
+    for (kind, title) in [(1u64, "device registers (from where in the program)"), (2u64, "unpacking (command, cycle, addition)"), (3u64, "vector instructions left to the interpreter (unit, upper, lower)")] {
+        let some: Vec<(u64, u64)> = []
+        for x in m.gs.tally.many { if x.1 != 0 && x.0 >> 60 == kind { some.push((x.1, x.0 & 0x0fffffffffffffff)) } }
+        some.sort_by { a, b => b.0.cmp(a.0) }
+        out.push("$title:")
+        for i in 0..some.len() { if i < 14 {
+            let k = some[i].1
+            out.push(match kind {
+                1 => " ${hex(k.to_u32())} (${hex((k >> 32).to_u32() | 0)})"
+                2 => " ${hex((k >> 24).to_u32())[6..]} ${hex((k >> 8).to_u32() & 0xffff)[4..]} ${k & 3}"
+                _ => " ${k >> 40} ${hex((k >> 32).to_u32() & 0xff)[6..]} ${hex(k.to_u32())}"
+            })
+            out.push(" ${some[i].0};")
+        } }
+        out.push("\n")
+    }
+    out.push("kernel calls:")
     for i in 0..all.len() { if i < 16 { out.push(" ${ee_name(all[i].1.to_u32()) ?? "0x${hex(all[i].1.to_u32())[5..]}"} ${all[i].0}") } }
     out
 }
