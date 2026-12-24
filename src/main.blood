@@ -411,7 +411,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         std.sys.Stdio.eprintln("${m.gs.count.prims} primitives, ${m.gs.pixels()} pixels, ${m.gs.count.uploaded} bytes uploaded, ${m.frames} fields")
         let took = std.perf.now_ns() - begun
         std.sys.Stdio.eprintln("${m.cpu.cycles / 1000} thousand instructions and waits in ${took / 1000000} ms, at ${hex(m.cpu.pc)}")
-        if m.jit.on { std.sys.Stdio.eprintln("${m.jit.translated} blocks, ${m.jit.interpreted} visits to the interpreter, ${m.jit.slow} to devices, ${m.jit.resets} times all code forgotten, ${m.jit.skipped / 1000} thousand cycles of waiting skipped") }
+        if m.jit.on { std.sys.Stdio.eprintln("${m.jit.translated} blocks, ${m.jit.interpreted} visits to the interpreter, ${m.jit.slow} to devices, ${m.jit.resets} times all code forgotten, ${(m.jit.skipped + m.jit.leapt) / 1000} thousand cycles of waiting skipped") }
         let kinds = m.jit.counted.entries()
         kinds.sort_by { a, b => b.1.cmp(a.1) }
         for i in 0..kinds.len() { if i < 12 && kinds[i].1 > 1000 { std.sys.Stdio.eprintln("interpreted ${kinds[i].1} times: ${hex(kinds[i].0)}") } }

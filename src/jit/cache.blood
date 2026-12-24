@@ -64,6 +64,8 @@ pub struct Jit {
     pub skipped: u64 = 0
     /// The loop with calls in it that the program may be waiting in.
     pub far: FarWait = FarWait {}
+    /// Cycles that passed at once in loops that count while they wait.
+    pub leapt: u64 = 0
     /// Which instructions went to the interpreter how often, when somebody wants to know.
     pub count: bool = false
     /// Come back after every block, to find out which one is wrong.

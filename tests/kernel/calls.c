@@ -114,6 +114,16 @@ static void waits(void) {
 	SAY("a clock is read as often as the program wants", near(count() - from, 1000000, 1000));
 	rounds = 0; from = count(); while (*(volatile unsigned *)0x1000f000 != 0xffffffff && ++rounds < 5000) asks();
 	SAY("a wait gives up after its rounds", rounds == 5000 && count() - from < one);
+	// Both ends are read anew in each round, as in a wait that gives up. Up and down, by one and by many, with every kind of comparison.
+	static volatile unsigned end[6] = { 123400, 7, 77777, 0, 60001, 30000 }; unsigned n[6] = { 0, 90000, 1, 60000, 1, 0 }, took[6]; int right = 1;
+#define UNTIL(i, step, more) from = count(); do { (void)*(volatile unsigned *)0x1000f000; __asm__ volatile("" : "+r"(n[i])); n[i] += step; } while (more); took[i] = count() - from
+	UNTIL(0, 200, n[0] < end[0]); UNTIL(1, -3, n[1] > end[1]); UNTIL(2, 4, n[2] != end[2]); UNTIL(3, -2, (int)n[3] > 0); UNTIL(4, 5, (int)n[4] < 60000); UNTIL(5, 1, (int)n[5] <= (int)end[5]);
+	static const unsigned ends[6] = { 123400, 6, 77777, 0, 60001, 30001 };
+	for (int i = 0; i < 6; i++) if (n[i] != ends[i]) { printf("loop %d ends at %u\n", i, n[i]); right = 0; }
+	SAY("a wait that counts gives up at exactly its number", right);
+	SAY("and after its time", took[0] > 616 * 6 && took[1] > 29998 * 6 && took[2] > 19444 * 6 && took[3] > 30000 * 4 && took[4] > 12000 * 4 && took[5] > 30001 * 6);
+	*(volatile unsigned long *)0x12001000 = 8; from = count(); rounds = 0; while (!(*(volatile unsigned long *)0x12001000 & 8)) { rounds += 3; if (rounds > end[0] * 1000) break; }
+	SAY("a wait that counts sees what it waits for", (*(volatile unsigned long *)0x12001000 & 8) && count() - from <= one + 2000 && rounds > 10000);
 }
 
 // What the console's own libraries do before a game's first line: they put two functions into the kernel, one that looks for a word
