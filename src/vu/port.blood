@@ -118,8 +118,8 @@ fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Ho
 /// then, and nobody has to look every few cycles whether they have.
 @overflow(wrap)
 fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
-    if m.vu.away.on { return m.vu1_follow(until) }
-    while m.vu.unit[1].running {
+    // The end of a program may start the next one, and that may go to the thread again.
+    while m.vu.unit[1].running && !m.vu.away.on {
         if m.vu.due != 0 {
             if m.vu.due > until { return m.vu_look_at(m.vu.due) }
             let kicks = m.vu.kicks
@@ -158,6 +158,7 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
             m.vu1_go(until + VU1_AHEAD)
         }
     }
+    if m.vu.away.on { m.vu1_follow(until) }
 }
 /// Runs VU1 to `to`, or to the next thing that others see, and notes when that is.
 @overflow(wrap)
@@ -223,13 +224,8 @@ fn Machine.kick_through(m: Machine) -> u64 { if m.gs_until(1) > m.vu.unit[1].kic
 
 /// VU0 reads or writes a register of VU1 through its data memory.
 @overflow(wrap)
-fn Machine.vu_window(mut m: Machine) needs { std.Unsafe } {
-    m.vu1_borrow()
-    m.vu_window_open()
-    m.vu1_give_back()
-}
-@overflow(wrap)
-fn Machine.vu_window_open(mut m: Machine) {
+fn Machine.vu_window(mut m: Machine) needs { std.Unsafe, Host } {
+    m.vu1_recall(m.cpu.cycles)
     let what = m.vu.unit[0].window
     m.vu.unit[1].gather()
     m.vu.unit[0].window = 0
@@ -450,8 +446,7 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
         22 => m.vu.unit[0].q = x
         27 => m.vu.start_at = x & 0xffff
         28 => {
-            m.vu1_borrow()
-            if (x & 0x300) != 0 { m.vu.away.on = false }
+            m.vu1_recall(m.cpu.cycles)
             for which in 0u32..2u32 {
                 let w = which.to_u64()
                 let bits = x >> (which * 8)
@@ -470,12 +465,11 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
                     if m.vu.vif[w].waits { m.vif_wake(which) }
                 }
             }
-            m.vu1_give_back()
         }
         31 => {
             // It waits for the program before. An endless one is replaced.
             m.vu_run(1, m.cpu.cycles + 0x100000)
-            if m.vu.away.on { m.vu1_home() }
+            m.vu1_recall(m.cpu.cycles)
             m.vu.unit[1].started_at = x & 0xffff
             m.vu_start(1, x)
         }

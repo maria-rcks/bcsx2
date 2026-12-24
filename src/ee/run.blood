@@ -1,27 +1,27 @@
 /// The reference interpreter of the main processor: one instruction at a time, as documented.
 namespace bcsx2
 
-@inline pub fn Machine.read8(mut m: Machine, a: u32) -> u8 needs { std.Unsafe } {
+@inline pub fn Machine.read8(mut m: Machine, a: u32) -> u8 needs { std.Unsafe, Host } {
     let at = m.mem.at(a)
     if at != 0 { return peek8(at) }
     (m.io_read(m.mem.device_at(a & 0xfffffffc)) >> ((a & 3) * 8)).to_u8()
 }
-@inline pub fn Machine.read16(mut m: Machine, a: u32) -> u16 needs { std.Unsafe } {
+@inline pub fn Machine.read16(mut m: Machine, a: u32) -> u16 needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffffe)
     if at != 0 { return peek16(at) }
     (m.io_read(m.mem.device_at(a & 0xfffffffc)) >> ((a & 2) * 8)).to_u16()
 }
-@inline pub fn Machine.read32(mut m: Machine, a: u32) -> u32 needs { std.Unsafe } {
+@inline pub fn Machine.read32(mut m: Machine, a: u32) -> u32 needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffffc)
     if at != 0 { return peek32(at) }
     m.io_read(m.mem.device_at(a & 0xfffffffc))
 }
-@inline pub fn Machine.read64(mut m: Machine, a: u32) -> u64 needs { std.Unsafe } {
+@inline pub fn Machine.read64(mut m: Machine, a: u32) -> u64 needs { std.Unsafe, Host } {
     let at = m.mem.at(a & 0xfffffff8)
     if at != 0 { return peek64(at) }
     dw(m.io_read(m.mem.device_at(a & 0xfffffff8)), m.io_read(m.mem.device_at((a & 0xfffffff8) + 4)))
 }
-pub fn Machine.read128(mut m: Machine, a: u32) -> Q needs { std.Unsafe } {
+pub fn Machine.read128(mut m: Machine, a: u32) -> Q needs { std.Unsafe, Host } {
     Q { lo: m.read64(a & 0xfffffff0), hi: m.read64((a & 0xfffffff0) + 8) }
 }
 @inline pub fn Machine.write8(mut m: Machine, a: u32, x: u8) needs { std.Unsafe, Host } {

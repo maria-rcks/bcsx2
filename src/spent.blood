@@ -152,13 +152,15 @@ pub const T_WAIT_VU1: u64 = 36
 pub const T_PALETTE_DRAWN: u64 = 37
 pub const T_PALETTE_SENT: u64 = 38
 pub const T_PALETTE_ROWS: u64 = 39
-const TALLY: u64 = 40
-const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses wait_graphics_thread_us graphics_thread_us vu1_thread_us wait_vu1_thread_us palettes_waited_drawn palettes_waited_uploads palettes_waited_rows"
+/// How often a program of VU1 had to run again on the main thread, because its thread had gone too far.
+const T_VU1_AGAIN: u64 = 40
+const TALLY: u64 = 41
+const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses wait_graphics_thread_us graphics_thread_us vu1_thread_us wait_vu1_thread_us palettes_waited_drawn palettes_waited_uploads palettes_waited_rows vu1_run_again"
 
 pub struct Tally {
     pub on: bool = false
-    pub n: [u64; 40] = [0; 40]
-    before: [u64; 40] = [0; 40]
+    pub n: [u64; 41] = [0; 41]
+    before: [u64; 41] = [0; 41]
     /// For uploads: what lay at a place last, as numbers for place and bytes.
     seen: Vec<(u64, u64)> = []
     /// How often: device registers with the place in the program, kinds of unpacking, and vector instructions that machine code
@@ -215,6 +217,7 @@ pub fn Machine.tally_line(mut m: Machine, picture: u64) -> str needs { std.Unsaf
     if m.vu.away.room != 0 {
         let at = m.vu.away.room + V_COUNTS
         t[T_VU1] = peek64(at)
+        t[T_VU1_AGAIN] = m.vu.away.recalls
         t[T_VU_ENTERED] += peek64(at + 8)
         t[T_VU_INTERPRETED] += peek64(at + 16)
         t[T_VU_BLOCKS] += peek64(at + 24)
