@@ -12,8 +12,8 @@ static void put(const char *name, uint64_t n, const uint8_t *text, uint64_t len)
   fflush(stdout);
 }
 static int done[2];
-void bcsx2_library_run(const char *support, const char *picture, int32_t look, int32_t width, int32_t height) {
-  (void)support; (void)picture; (void)look; (void)width; (void)height;
+void bcsx2_library_run(const char *support, const char *picture, int32_t look, int32_t width, int32_t height, int32_t trial) {
+  (void)trial; (void)support; (void)picture; (void)look; (void)width; (void)height;
   char c;
   while (read(done[0], &c, 1) < 0) {}
 }

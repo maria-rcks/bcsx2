@@ -35,7 +35,7 @@ typedef enum : NSUInteger { NSUTF8StringEncoding = 4 } NSStringEncoding;
 @property (readonly) NSUInteger length; @property (readonly) const char *UTF8String; @property (readonly) NSString *stringByAbbreviatingWithTildeInPath, *stringByDeletingLastPathComponent, *pathExtension, *lastPathComponent;
 - (instancetype)initWithBytes:(const void *)b length:(NSUInteger)n encoding:(NSStringEncoding)e; - (NSData *)dataUsingEncoding:(NSStringEncoding)e;
 - (NSArray<NSString *> *)componentsSeparatedByString:(NSString *)s; - (NSString *)stringByAppendingString:(NSString *)s; - (NSString *)stringByTrimmingCharactersInSet:(NSCharacterSet *)s; - (BOOL)localizedStandardContainsString:(NSString *)s; @end
-@interface NSArray<T> (More) @property (readonly) NSUInteger count; - (T)objectAtIndexedSubscript:(NSUInteger)i; - (NSString *)componentsJoinedByString:(NSString *)s; - (BOOL)containsObject:(T)x; - (NSUInteger)indexOfObject:(T)x;
+@interface NSArray<T> (More) @property (readonly) NSUInteger count; - (T)objectAtIndexedSubscript:(NSUInteger)i; - (NSString *)componentsJoinedByString:(NSString *)s; - (NSArray<T> *)arrayByAddingObjectsFromArray:(NSArray<T> *)a; - (BOOL)containsObject:(T)x; - (NSUInteger)indexOfObject:(T)x;
 - (NSUInteger)indexOfObjectPassingTest:(BOOL (^)(T x, NSUInteger i, BOOL *stop))t; @end
 @interface NSMutableArray<T> (More) - (void)removeObjectAtIndex:(NSUInteger)i; @end
 @interface NSSet<T> : NSObject <NSFastEnumeration> + (instancetype)set; + (instancetype)setWithObject:(T)x; @property (readonly) T anyObject; @end

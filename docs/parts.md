@@ -40,6 +40,15 @@ Arithmetic that a program controls goes into functions marked `@overflow(wrap)`.
 - **Freedoom draws faster on the cores than on the card.** Measured on an M2 with an early version of the card's renderer, 55 s with random buttons, ms per picture, median (99%): cores 0.91 (6.86), none of 1,401 over 16.7 ms, 3,354 ms in all. Card 0.94 (12.86), 5 over, 4,856 ms. The difference is in the graphics: 99 of 100 pictures take them under 5.71 ms on the cores and 11.46 on the card. SuperTux takes 5,383 and 5,686 ms. The last pictures are the same both ways.
 - **Outside your files,** change only what your part needs, in a commit of its own.
 
+## The Mac app
+
+Opened by itself, `bcsx2.app` shows the library. With a disc inside (`Contents/Resources/start.iso`) it starts that game at once.
+
+- `src/app/library.blood` knows the games: it asks a disc for its serial number and name, sorts, saves, and finds pictures. It works on a thread of its own and sleeps until the window sends something. `src/app/library.m` is only the window. They talk in short texts, which `no_library.c` reads from the standard input on Linux.
+- **A game runs in a second process of the same program** (`--window --from-library --disc FILE`). So the console begins fresh each time, and whatever happens to it, the library is there afterwards. It ends with 70 when somebody quit instead of going back.
+- Everything is in `~/Library/Application Support/bcsx2`: `library.json` with paths, names and the order, `covers/` with chosen pictures by serial number, and `card-1.ps2`, the one memory card that all games share, also the apps with a disc inside. `--support DIR` takes another folder.
+- Disc images stay where they are. Taking a game out of the library deletes nothing. Nothing is fetched from the network, and nothing is sent.
+
 ## Names
 
 All parts share the namespace `bcsx2`, so two parts can't both call a type `Block` or `Transfer`. Start the names of types and free functions with their part when the word is a common one, like `SifTransfer`. Functions on your own state (`Vu.start`) can't collide.
@@ -67,7 +76,10 @@ Needed: Blood 0.0.22, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 | `make -C tests/kernel` | builds our own programs for the kernel, with ps2dev. They print what is right and wrong by themselves, and `before-push.sh` runs them. No console has run them yet |
 | `make -C tests/iop` | the same for the second processor: modules and libraries, exceptions, disc, controllers, cards and the sound chip's interrupts. Needs `genisoimage` too, for the discs that it makes. `slots` and `sound` ask our own drivers and ps2sdk's the same questions |
 | `tests/iop/sound-models.sh BCSX2` | plays 330 notes with up to 46 voices and a stream, then noise, pitch modulation and three reverbs, and compares every sample with a model in Python. Seven seconds, and `before-push.sh` runs it too. The model was written from the same documents as the code, so it can't find a mistake in them |
-| `tests/mac/check.sh` | reads `src/app/mac.m` with stand-ins for Apple's headers, a second. A merge once left two lines there twice, which only a Mac noticed. A new call of Apple's goes into `tests/mac/apple.h` too |
+| `tests/library.sh BCSX2` | the library without its window: made-up games, and what somebody does with them. A few seconds, and `before-push.sh` runs it with the inline tests of `src/app/library.blood` |
+| `tests/mac/look.sh BCSX2.app FEW MANY OUT` | on a Mac: draws the library's window into pictures, light, dark, empty, with missing files and with 200 games, and says what it costs. Nothing comes onto the screen. `made-up-games.py` makes the games |
+| `tests/mac/try.sh BCSX2.app GAME.iso MADE-UP.iso` | on a Mac: starts a game from the library and comes back, tries a disc that has no program, and quits while a game runs |
+| `tests/mac/check.sh` | reads `src/app/mac.m` and `library.m` with stand-ins for Apple's headers, a second. A merge once left two lines there twice, which only a Mac noticed. A new call of Apple's goes into `tests/mac/apple.h` too |
 | `tests/hardware.sh BCSX2 [PATTERN]` | runs ps2autotests and compares every line with what a real console printed. 76 of 78 programs match. The others are `cpu/ee_fpu/branchdelay` and `vu/lower/efu` |
 | `tests/compare.sh BCSX2 FILE.elf...` | translated code against the interpreter. All 72 programs tried agree. It can't see a mistake that both make, such as a wrong event, so run the hardware tests too |
 | `BCSX2 --compare --single FILE.elf` | names the block that is wrong |

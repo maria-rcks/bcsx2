@@ -8,7 +8,7 @@ namespace bcsx2
 
 pub shareable extern service Library {
     /// Opens the window and stays until the program ends. For the program's first thread.
-    fn run(support: std.ffi.CStr, picture: std.ffi.CStr, look: i32, width: i32, height: i32) = "bcsx2_library_run"
+    fn run(support: std.ffi.CStr, picture: std.ffi.CStr, look: i32, width: i32, height: i32, trial: i32) = "bcsx2_library_run"
     /// Waits for the next thing that somebody did. Its length, or 0 when the window is gone.
     fn next(@ptr mut to: [u8], most: u64) -> u64 = "bcsx2_library_next"
     /// The games in their order, a row each, and which of them to choose (0 for the one that is chosen already).

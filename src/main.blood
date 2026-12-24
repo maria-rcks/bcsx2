@@ -7,7 +7,7 @@ const HELP: str = """
                  [--png FILE] [--tape FILE [--tape-from N]] [--wav FILE] [--memory FILE] [--times-to FILE] [--part NAME:FROM:TO]...
                  [--window | --background] [--mute] [--metal | --hands N]
                  [FILE.elf | FILE.irx]
-           bcsx2 library [--support DIR] [--add PATH]... [--png FILE [--light | --dark] [--size WxH]]
+           bcsx2 library [--support DIR] [--add PATH]... [--png FILE [--light | --dark] [--size WxH]] [--try play | quit]
            bcsx2 play [--png DIR] [--field N] [--sums] [--simple | --card | --hands N] [--times N] TAPE
       --within MS  stop after so many milliseconds of real time
       --disc IMAGE the disc to start or to have in the drive
@@ -203,6 +203,8 @@ fn library(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Fs, std.sys.Env, Ho
     let picture = ""
     let look: i32 = 0
     let size: [i32; 2] = [0, 0]
+    // For tests: 1 starts the first game for a few seconds and comes back, 2 quits meanwhile. Without focus or sound.
+    let trial: i32 = 0
     let first: Vec<str> = []
     let i: u64 = 1
     while i < args.len() {
@@ -211,6 +213,7 @@ fn library(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Fs, std.sys.Env, Ho
             "--support" => support = next
             "--png" => picture = next
             "--add" => first.push(next)
+            "--try" => trial = if next == "quit" { 2 } else { 1 }
             "--size" => {
                 let parts = next.split("x")
                 if parts.len() == 2 { size = [(std.num.parse_u64(parts[0]) ?? 0).to_i32(), (std.num.parse_u64(parts[1]) ?? 0).to_i32()] }
@@ -233,7 +236,7 @@ fn library(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Fs, std.sys.Env, Ho
         // The system wants the first thread for the window.
         let work = fork { library_work(support, first) }
         provide { std.mem.Arena } {
-            Library.run(std.ffi.CStr.from_str(support) ?? c"", std.ffi.CStr.from_str(picture) ?? c"", look, size[0], size[1])
+            Library.run(std.ffi.CStr.from_str(support) ?? c"", std.ffi.CStr.from_str(picture) ?? c"", look, size[0], size[1], trial)
         }
         work.join_ok()
     }

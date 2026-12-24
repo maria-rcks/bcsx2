@@ -19,7 +19,9 @@ static const CGFloat RING = 6, NAME = 42, LEAST = 158;  // room around a cover, 
 enum { SEARCH_FROM = 13 };                              // so many games need a search field
 
 static NSString *support, *picture;                     // the folder, and where a picture of the window goes instead of the screen
-static CFTimeInterval began;
+static int trial;                                       // 1 starts the first game and comes back, 2 quits meanwhile: main.blood
+static BOOL hushed;                                     // for a test: no focus, nothing on the screen and no questions
+static CFTimeInterval began, left;
 
 // ---- Texts to the other side
 
@@ -40,7 +42,7 @@ static void say(NSArray<NSString *> *parts) {
 - (BOOL)sameAs:(LibraryGame *)g { return g && g.gone == self.gone && [g.title isEqual:self.title] && [g.path isEqual:self.path] && [g.cover isEqual:self.cover]; }
 @end
 
-static BOOL calm(void) { return picture || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+static BOOL calm(void) { return hushed || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 
 // ---- Covers, made off the main thread
 
@@ -248,7 +250,7 @@ static BOOL keep_cover(NSURL *file, NSData *data, NSString *to) {
   CGContextEndTransparencyLayer(to);
   CGContextRestoreGState(to);
   if (self.chosen || self.aimed) {
-    BOOL here = picture || self.aimed || (self.window.isKeyWindow && self.window.firstResponder == (NSResponder *)self.keeperView);
+    BOOL here = hushed || self.aimed || (self.window.isKeyWindow && self.window.firstResponder == (NSResponder *)self.keeperView);
     [here ? NSColor.controlAccentColor : NSColor.unemphasizedSelectedContentBackgroundColor setStroke];
     NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(c, -4, -4) xRadius:11.5 yRadius:11.5];
     ring.lineWidth = 3;
@@ -448,11 +450,12 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   [self.window center];
   self.window.initialFirstResponder = grid;
 
-  if (picture) {
+  if (hushed) {
     // Drawn, but never seen: no focus, nothing in the Dock, and see-through.
     self.window.alphaValue = 0;
     self.window.ignoresMouseEvents = YES;
     [self.window orderBack:nil];
+    if (trial) [self listenToControllers];
     return;
   }
   [self.window setFrameAutosaveName:@"library"];
@@ -602,11 +605,14 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
     int how = ended.terminationReason == NSTaskTerminationReasonExit ? ended.terminationStatus : -1;
     dispatch_async(dispatch_get_main_queue(), ^{ [self ended:how title:title]; });
   };
+  if (trial) t.arguments = [t.arguments arrayByAddingObjectsFromArray:@[ @"--background", @"--mute", @"--seconds", trial == 2 ? @"60" : @"3" ]];
+  left = CACurrentMediaTime();
   NSError *why = nil;
   playing = number;
   chosen = number;
   if (![t launchAndReturnError:&why]) { playing = 0; [self tell:[NSString stringWithFormat:@"“%@” can’t be started", title] more:why.localizedDescription ?: @""]; return; }
   game = t;
+  if (trial == 2) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
   // The library stays until the game's window is there, so that something is on the screen all the time.
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (self->game == t) [self stepAside:nil]; });
 }
@@ -620,29 +626,35 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   if (app) { [NSApp yieldActivationToApplication:app]; [app activateFromApplication:NSRunningApplication.currentApplication options:0]; }
   [self.window orderOut:nil];
   // One icon in the Dock is enough, and that is the game's.
-  [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+  if (!hushed) [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
   [self.window makeFirstResponder:grid];
 }
 - (void)ended:(int)how title:(NSString *)title {
   game = nil;
   playing = 0;
+  if (trial) { printf("the game ended with %d after %.1f s, the library was %s\n", how, CACurrentMediaTime() - left, leaving ? "about to quit" : aside ? "aside" : "still there"); fflush(stdout); }
   if (leaving) { [NSApp replyToApplicationShouldTerminate:YES]; return; }
   if (how == QUIT) { [NSApp terminate:nil]; return; }
   if (aside) {
     aside = NO;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    [self.window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    if (hushed) [self.window orderBack:nil];
+    else {
+      [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+      [self.window makeKeyAndOrderFront:nil];
+      [NSApp activateIgnoringOtherApps:YES];
+    }
   }
   [self ring:YES];
   say(@[ @"look" ]);
   if (how == 1) [self tell:[NSString stringWithFormat:@"“%@” can’t be started", title] more:@"Its disc image is damaged or of a kind that bcsx2 can’t read."];
   else if (how != WAY_BACK) [self tell:[NSString stringWithFormat:@"“%@” ended unexpectedly", title] more:@"What was saved on the memory card is still there."];
+  if (trial) { printf("the library is %s, first now: %s\n", self.window.visible ? "back" : "NOT THERE", games.firstObject.title.UTF8String); fflush(stdout); [NSApp terminate:nil]; }
 }
+- (void)tryIt { if (games.count) [self start:games.firstObject]; else [NSApp terminate:nil]; }
 
 - (void)gone:(uint64_t)number {
   LibraryGame *g = byNumber[@(number)];
-  if (!g || picture) return;
+  if (!g || hushed) return;
   NSAlert *a = [NSAlert new];
   a.messageText = [NSString stringWithFormat:@"“%@” isn’t where it was", g.title];
   a.informativeText = g.path.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath;
@@ -651,7 +663,7 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   [a beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) { if (r == NSAlertFirstButtonReturn) dispatch_async(dispatch_get_main_queue(), ^{ [self locateGame:g]; }); }];
 }
 - (void)tell:(NSString *)text more:(NSString *)more {
-  if (picture) { fprintf(stderr, "bcsx2: %s. %s\n", text.UTF8String, more.UTF8String); return; }
+  if (hushed) { fprintf(stderr, "bcsx2: %s. %s\n", text.UTF8String, more.UTF8String); return; }
   NSAlert *a = [NSAlert new];
   a.messageText = text;
   a.informativeText = more;
@@ -942,18 +954,20 @@ static void on_window(void (^what)(void)) { dispatch_async(dispatch_get_main_que
 
 int32_t bcsx2_library_disc_inside(void) { @autoreleasepool { return [NSBundle.mainBundle pathForResource:@"start" ofType:@"iso"] != nil; } }
 
-void bcsx2_library_run(const char *folder, const char *png, int32_t look, int32_t width, int32_t height) {
+void bcsx2_library_run(const char *folder, const char *png, int32_t look, int32_t width, int32_t height, int32_t tried) {
   @autoreleasepool {
     began = CACurrentMediaTime();
     support = [NSString stringWithUTF8String:folder];
     if (png[0]) picture = [NSURL fileURLWithPath:[NSString stringWithUTF8String:png]].path;
+    trial = tried;
+    hushed = picture || trial;
     covers = [NSCache new];
     covers.totalCostLimit = 64 << 20;
     makers = [NSOperationQueue new];
     makers.maxConcurrentOperationCount = 3;
     makers.qualityOfService = NSQualityOfServiceUserInitiated;
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:picture ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+    [NSApp setActivationPolicy:hushed ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
     host = [[LibraryHost alloc] initWithLook:look wide:width high:height];
     build_menus();
     NSApp.delegate = host;
@@ -986,4 +1000,4 @@ void bcsx2_library_play(uint64_t number, const uint8_t *text, uint64_t len) {
   @autoreleasepool { NSArray<NSString *> *p = [text_of(text, len) componentsSeparatedByString:@"\x1f"]; if (p.count == 2) on_window(^{ [host play:number path:p[0] title:p[1]]; }); }
 }
 void bcsx2_library_gone(uint64_t number) { on_window(^{ [host gone:number]; }); }
-void bcsx2_library_settled(void) { on_window(^{ if (picture) [host takePicture]; }); }
+void bcsx2_library_settled(void) { on_window(^{ if (picture) [host takePicture]; else if (trial) [host tryIt]; }); }
