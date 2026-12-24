@@ -58,6 +58,8 @@ const SPREAD: u32 = 8
 const COPY_INSIDE: u32 = 9
 /// Another: from now on with another scale.
 const RESCALE: u32 = 10
+/// A picture that nobody shows ends.
+const ENDS: u32 = 11
 
 // In the team's memory: a wish to have everything drawn, its answer, and whether there is a card.
 const WISH: u64 = 512
@@ -67,6 +69,13 @@ const CARD: u64 = 768
 const WRITTEN: u64 = CARD + 72
 /// Passes and command buffers so far, and the nanoseconds that the worker had something to do, as of the last shown picture.
 const CARD_DID: u64 = CARD + 80
+/// How often a picture was late, and which thread the worker is.
+const CARD_LATE: u64 = CARD + 104
+const CARD_THREAD: u64 = CARD + 112
+/// The microseconds that pictures ended later here than on the console, all together.
+const CARD_BEHIND: u64 = CARD + 136
+/// Where the order that ends a picture has the time when the console did.
+const ENDED_AT: u64 = 376
 /// Somebody wants the card. It isn't opened before.
 const ASKED: u64 = 896
 
@@ -242,7 +251,6 @@ fn GsPort.wait_for_card(mut g: GsPort) needs { std.Unsafe, Host } {
 @overflow(wrap)
 pub fn card_work(team: u64, vram: u64, memory: u64, folder: str, pace: Sharing) needs { CoresMac, std.Unsafe, Host, Metal, Window, std.tasks.Tasks, std.sys.Fs } {
     if team == 0 || memory == 0 { return }
-    take_quality(pace.card)
     let _ = Host.lock(team + LOCK)
     poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
     std.sync.fence(.SeqCst)
@@ -265,6 +273,9 @@ pub fn card_work(team: u64, vram: u64, memory: u64, folder: str, pace: Sharing) 
     show(team + CARD, 1)
     scope {
         let b = fork { build_work(memory, builder, folder, known, pace.builder) }
+        // What came before is only done once, and somebody waits for it.
+        if std.os.target() is .MacOs { poke64(team + CARD_THREAD, CoresMac.this_thread()) }
+        take_quality(pace.card)
         card_draw(mut card, team, vram, memory, pace)
         builds_end(memory)
         b.join_ok()
@@ -389,6 +400,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) ne
                 if peek32(at + 20) != 0 { card.show_after(memory + page, w * n, h * n, row) }
                 card.commit(c.arena)
                 c.new_ones = 0
+                card_ended(team, at, pace)
                 card.wait_for_picture()
                 show(team + WRITTEN, pictured)
                 for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, std.perf.now_ns() - begun - idle)] { poke64(team + CARD_DID + i, x) }
@@ -404,6 +416,15 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) ne
                 card.shown_number = number
                 if card.may_wait < WAIT_AT_FIRST { card.may_wait += WAIT_MORE }
                 card.pictured = card.count.commits
+            } else if peek32(at) == ENDS {
+                c.end_pass(mut card, memory)
+                card.commit(c.arena)
+                card_ended(team, at, pace)
+                card.wait_for_picture()
+                card.pictured = card.count.commits
+                show(team + WRITTEN, pictured)
+                for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, std.perf.now_ns() - begun - idle)] { poke64(team + CARD_DID + i, x) }
+                pictured = done + 1
             } else if peek32(at) == SPREAD {
                 // Nothing on its way uses these pages, or the processor would have waited.
                 let blocks = (peek32(at + 16) * 32, (peek32(at + 16) + peek32(at + 20)) * 32)
@@ -464,6 +485,32 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) ne
         // Nothing more to do right now: the card may begin with the passes that are complete.
         if !pace.few && seen(team + HANDED) == done { card.commit(c.arena) }
     }
+}
+/// The microseconds of a clock that everybody has, in 32 bits.
+@overflow(wrap) fn micros() -> u32 { (std.perf.now_ns() / 1000).to_u32() }
+/// The picture that the order at `at` ends is given to the card.
+@overflow(wrap)
+fn card_ended(team: u64, at: u64, pace: Sharing) needs { std.Unsafe } {
+    let behind = micros() - peek32(at + ENDED_AT)
+    poke64(team + CARD_BEHIND, peek64(team + CARD_BEHIND) + behind.to_u64())
+    if behind > pace.late { show(team + CARD_LATE, peek32(team + CARD_LATE) + 1) }
+}
+/// The console's picture is over. One that is shown ends with that, and any other ends here, so that what it brought gets to the card.
+@overflow(wrap)
+fn GsPort.end_picture(mut g: GsPort) needs { std.Unsafe, Host, CoresMac } {
+    if !g.card { return }
+    g.look_after()
+    if g.showing {
+        g.showing = false
+        return
+    }
+    g.send_words()
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
+    poke32(at, ENDS)
+    poke32(at + ENDED_AT, g.field_at)
+    g.sent += 1
+    g.ended = g.sent
 }
 /// The number of ready orders, once there are more than `old`, or somebody waits, or it's over.
 fn card_next(team: u64, old: u32, granted: u32, spin: u32) -> u32 needs { std.Unsafe, Host } {
@@ -1153,6 +1200,7 @@ fn GsPort.order_picture(mut g: GsPort, s: Screen, page: u32, now: bool) needs { 
     poke32(at + 8, g.shows)
     poke32(at + 16, page)
     poke32(at + 20, if now { 1 } else { 0 })
+    poke32(at + ENDED_AT, if now { g.field_at } else { micros() })
     poke32(at + 24, s.w)
     poke32(at + 28, s.h)
     // The blocks that it shows.
@@ -1234,6 +1282,8 @@ pub fn GsPort.show_by_card(mut g: GsPort) -> bool needs { std.Unsafe, Host } {
     g.order_picture(s, g.page, true)
     g.hand_out()
     g.shown = g.sent
+    g.ended = g.sent
+    g.showing = true
     true
 }
 /// Whether the card may still be busy with what was drawn at another scale.

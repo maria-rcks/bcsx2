@@ -97,7 +97,7 @@ pub fn vu1_work(room: u64, mem: Mem, pace: Sharing) needs { CoresMac, std.Unsafe
     w.gs.tally.on = peek32(room + V_COUNTS + 64) != 0
     let done: u64 = 0
     while true {
-        let job = front_next(room, done, pace.spin)
+        let job = front_next(room, done, pace.vu1_spin)
         if job == done { break }
         let begun = w.gs.tally.clock()
         w.vu1_job(room)

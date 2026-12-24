@@ -85,7 +85,7 @@ pub fn play(args: [str]) -> u8 needs { std.Unsafe, Host, CoresMac, Metal, Window
         let d = fork { team_work(team, at, 3, hands) }
         let e = fork { team_work(team, at, 4, hands) }
         let f = fork { team_work(team, at, 5, hands) }
-        let g = fork { card_work(if memory == 0 { 0 } else { team }, at, memory, cache, Sharing {}) }
+        let g = fork { card_work(if memory == 0 { 0 } else { team }, at, memory, cache, Sharing { card: 0 }) }
         let out: u8 = 1
         if card && (memory == 0 || !card_there(team)) { std.sys.Stdio.eprintln("bcsx2: there is no graphics card that can draw this. ${reason(memory)}") } else {
             out = play_all(at, begin, file.len(), times, only, sums, simple, png, team, hands, memory, turns)

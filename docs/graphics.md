@@ -105,6 +105,15 @@ The main thread's chip only keeps what a program can see, and the clock. It runs
 - The main thread waits for it when the graphics memory is read, when 32 MB are full, and at the end of a field until the field before is through. So no picture is more than one behind.
 - A recording and `--compare` keep everything on the main thread.
 
+## Fast and slow cores
+
+On an Apple M2 each busy fast core lowers the clock of the others, and a thread that only looks for work is busy too. In a fight of a game, the main thread took 17.8 ms for a picture while the card's worker had a fast core, and 14.6 ms with it on a slow one. A loop that only counts ran faster by the same 10%, so it was the clock. When the card draws, these are the settings (`src/sharing.blood`, `--pace` changes them):
+
+- The card's worker has the class `background`, the only one that surely keeps it off the fast cores.
+- A thread without work sleeps after 500 looks. Work is handed over in larger pieces, and the card gets a command buffer with each picture.
+- At the end of a picture nothing is held back: the console's VBlank sends all that was written to the drawing thread, that sends all its orders to the worker, and the worker gives them to the card.
+- macOS holds `background` back on a low battery, or when others fill the slow cores. When two pictures within a second reach the card more than 4 ms after the console was done with them, the drawing thread lifts the worker for 5 seconds. `--log` says how often.
+
 ## On the graphics card
 
 `src/gs/card.blood` gives primitives to the card, `metal.blood` talks to Metal, and `shader.blood` is the pixel code once more, with the same whole numbers. It has to give the same bits as the reference: `bcsx2 play --sums --card TAPE` against `--simple`. `--metal` lets the emulator draw that way. In a Mac's window the card draws unless `--hands` asks for the cores, and the menu's "Draw with the Graphics Card" changes between both while a game runs. The card is opened while the window comes up, and a game begins when both are ready. After a second without it, or when no card can, the cores draw.

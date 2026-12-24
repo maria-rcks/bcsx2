@@ -120,7 +120,7 @@ fn GsPort.stream(mut g: GsPort, kind: u32, a: u32, x: u64) needs { std.Unsafe, H
     poke32(to, kind)
     poke32(to + 4, a)
     poke64(to + 8, x)
-    if g.piped - g.pipe_shown >= g.pace.batch { g.stream_on() }
+    if g.piped - g.pipe_shown >= g.now_shared().batch { g.stream_on() }
 }
 @overflow(wrap)
 fn GsPort.stream_packets(mut g: GsPort, path: u32, at: u64, n: u32) needs { std.Unsafe, Host } {
@@ -130,7 +130,7 @@ fn GsPort.stream_packets(mut g: GsPort, path: u32, at: u64, n: u32) needs { std.
     poke32(to + 4, path)
     poke64(to + 8, n.to_u64())
     let _ = Host.copy(to + 16, at, size)
-    if g.piped - g.pipe_shown >= g.pace.batch { g.stream_on() }
+    if g.piped - g.pipe_shown >= g.now_shared().batch { g.stream_on() }
 }
 /// An order that has to be done before the main thread goes on. Two numbers more lie behind it.
 @overflow(wrap)
@@ -158,11 +158,12 @@ fn GsPort.look_front(mut g: GsPort) needs { std.Unsafe } {
     g.waited = peek64(at + 24)
     g.count.waits = peek64(at + 32)
     g.count.pixels = peek64(at + 40)
+    g.lifts = peek32(at + 64)
 }
 /// A field ended. The one before has to be through.
 @overflow(wrap)
 fn GsPort.stream_field(mut g: GsPort, n: u64) needs { std.Unsafe, Host } {
-    g.stream(F_FIELD, 0, n)
+    g.stream(F_FIELD, micros(), n)
     g.stream_on()
     g.pipe_fields += 1
     let begun = g.tally.clock()
@@ -318,6 +319,7 @@ fn GsPort.tell_lead(mut g: GsPort, pipe: u64) needs { std.Unsafe } {
     poke64(at + 24, g.waited)
     poke64(at + 32, g.count.waits)
     poke64(at + 40, g.pixels())
+    poke32(at + 64, g.lifts)
     if g.card {
         let ns = g.card_time()
         if ns != 0 {
@@ -351,7 +353,7 @@ pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host,
     g.tally.on = peek32(pipe + P_COUNTED + 512) != 0
     let done: u64 = 0
     while true {
-        let ready = front_next(pipe, done, pace.spin)
+        let ready = front_next(pipe, done, g.now_shared().spin)
         if ready == done { return }
         let begun = g.tally.clock()
         while done != ready {
@@ -378,6 +380,8 @@ pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host,
                 }
                 F_FIELD => {
                     g.field(x)
+                    g.field_at = a
+                    g.end_picture()
                     g.hand_out()
                     g.tell_lead(pipe)
                     show(pipe + P_FIELDS, peek32(pipe + P_FIELDS) + 1)
@@ -393,7 +397,10 @@ pub fn front_work(pipe: u64, vram: u64, pace: Sharing) needs { std.Unsafe, Host,
                         F_READ => g.download(x, a)
                         F_HIRE => g.hire(x, a)
                         F_HIRE_CARD => g.hire_card(x, y)
-                        F_DISMISS => g.dismiss()
+                        F_DISMISS => {
+                            g.lift_no_more()
+                            g.dismiss()
+                        }
                         F_RESCALE => g.rescale(x, a)
                         _ => g.catch_up()
                     }

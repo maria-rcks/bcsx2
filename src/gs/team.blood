@@ -27,9 +27,9 @@ const DONE: u64 = 1024
 /// The order at which each worker is ready to meet, and to part again.
 const MET: u64 = 1024 + 16
 const PARTED: u64 = 1024 + 24
-const STATES: u64 = 0x1000
 const STATE: u64 = 0x800
-const STATES_KEPT: u32 = 64
+/// Fewer than a picture has, but enough that a worker on a slow core rarely makes the preparing thread wait.
+const STATES_KEPT: u32 = 1024
 const DESKS: u64 = 0x21000
 const DESK: u64 = 0x8000
 const ORDERS: u64 = 0x61000
@@ -43,7 +43,8 @@ const SPOOL_MOST: u64 = 0x400000
 const UPLOADS_KEPT: u32 = 64
 /// Four blocks as they will be when the uploads on the ring are done, for palettes.
 const PALETTE_ROOM: u64 = SPOOL + SPOOL_SIZE
-const TEAM_SIZE: u64 = PALETTE_ROOM + 0x1000
+const STATES: u64 = PALETTE_ROOM + 0x1000
+const TEAM_SIZE: u64 = STATES + 0x200000
 /// How many uploads are noted for palettes.
 const RING_UPLOADS: u32 = 512
 /// Orders that aren't primitives.
@@ -272,7 +273,7 @@ fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } 
     poke32(at + 12, (j.last + more).to_u32())
     std.ffi.MutPtr.from_raw<Order>(at + 16).write(j)
     g.sent += 1
-    if (g.sent & (g.pace.orders - 1)) == 0 { g.hand_out() }
+    if (g.sent & (g.now_shared().orders - 1)) == 0 { g.hand_out() }
 }
 /// Waits until the ring has a free place.
 @inline @overflow(wrap) fn GsPort.room(mut g: GsPort) needs { std.Unsafe, Host } {
@@ -296,16 +297,18 @@ fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } 
 fn GsPort.tell_state(mut g: GsPort) needs { std.Unsafe, Host } {
     g.state_known = true
     g.tally.add(T_STATES, 1)
-    let slot = (g.states & (STATES_KEPT - 1)).to_u64()
+    // The processor's own cores would only lose their caches to more.
+    let kept: u32 = if g.card { STATES_KEPT } else { 64 }
+    let slot = (g.states & (kept - 1)).to_u64()
     g.states += 1
     // Nobody may still draw with what is in that place.
-    if g.states > STATES_KEPT {
+    if g.states > kept {
         g.hand_out()
         let begun = g.tally.clock()
         while (g.state_used[slot] - g.slowest).to_i32() > 0 { g.look_around() }
         g.tally.since(T_WAIT_STATE, begun)
     }
-    g.state_used[(slot + STATES_KEPT.to_u64() - 1) & (STATES_KEPT.to_u64() - 1)] = g.sent
+    g.state_used[(slot + kept.to_u64() - 1) & (kept.to_u64() - 1)] = g.sent
     let to = g.team + STATES + slot * STATE
     let indexed = (g.draw.mode & TEXTURED) != 0 && g.draw.tex.indexed
     std.ffi.MutPtr.from_raw<Known>(to).write(Known { draw: g.draw, how_sampled: g.how_sampled, indexed })
