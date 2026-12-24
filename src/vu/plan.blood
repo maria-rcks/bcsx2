@@ -396,3 +396,47 @@ pub fn Vu.freeze(mut v: Vu) {
     v.p_at = 0
     v.frozen = true
 }
+
+/// Which pairs of instructions a program can get to from `roots`, in their order. What lies behind it in the memory,
+/// left by others, isn't in it. A jump by a register can go anywhere, so that needs another root once it happens.
+/// Second, for each place: 1 or 3 when everything from there on is known, 2 when only that one pair is, behind a branch
+/// or the end, and 0 for nothing.
+@overflow(wrap)
+pub fn vu_reach(code: u64, which: u32, roots: Vec<u32>) -> (Vec<u32>, Vec<u8>) needs { std.Unsafe } {
+    let pairs: u32 = if which == 0 { 0x1ff } else { 0x7ff }
+    // 1: it runs from here on. 2: only this one runs, behind a branch or the end.
+    let seen: [u8; 2048] = [0; 2048]
+    let open: Vec<u32> = []
+    for r in roots { open.push(r & pairs) }
+    while open.len() > 0 {
+        let i = open.pop() ?? 0
+        if (seen[i.to_u64()] & 1) != 0 { continue }
+        seen[i.to_u64()] |= 1
+        let lower = peek32(code + i.to_u64() * 8)
+        let upper = peek32(code + i.to_u64() * 8 + 4)
+        let branches = (upper >> 31) == 0 && is_vu_branch(lower)
+        let ends = (upper & 0x40000000) != 0
+        let behind = (i + 1) & pairs
+        if !branches && !ends {
+            open.push(behind)
+            continue
+        }
+        seen[behind.to_u64()] |= 2
+        let next = peek32(code + behind.to_u64() * 8)
+        if (peek32(code + behind.to_u64() * 8 + 4) >> 31) == 0 && is_vu_branch(next) { open.push((behind + 1 + imm11(next)) & pairs) }
+        if branches {
+            let id = lower >> 25
+            // JR and JALR only know in a register where to.
+            if id != 0x24 && id != 0x25 { open.push((i + 1 + imm11(lower)) & pairs) }
+            // All but B and JR can come back or not be taken.
+            if id != 0x20 && id != 0x24 { open.push((i + 2) & pairs) }
+        }
+    }
+    let out: Vec<u32> = []
+    let on: Vec<u8> = []
+    for i in 0u32..pairs + 1 {
+        if seen[i.to_u64()] != 0 { out.push(i) }
+        on.push(seen[i.to_u64()])
+    }
+    (out, on)
+}

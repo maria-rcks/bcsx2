@@ -145,6 +145,10 @@ fn in_words(what: str) -> (u64, str) {
         return (1, "${iop_name(p[1], n) ?? "a function without a known name"}, number $n of the library ${p[1]}")
     }
     if what.starts_with("video.mode ") { return (3, "the video mode ${video_name((std.num.parse_u64(what.split(" ")[1]) ?? 0).to_u32())}") }
+    if what.starts_with("fifo.") {
+        let device = match what[5..13] { "10004000" => "vector unit 0", "10005000" => "vector unit 1", "10006000" => "the graphics chip", _ => "the video decoder" }
+        return (3, "data for $device while its queue was full, so that data was lost")
+    }
     if what.starts_with("ee.tlb.map") { return (0, "a mapping of memory that we don't follow (${what.split("map ")[1]})") }
     if what.starts_with("ee.trap") { return (0, "a trap, with which a program stops when it finds a mistake") }
     if what.starts_with("ee.break") { return (0, "a break, with which a program stops when it finds a mistake") }
