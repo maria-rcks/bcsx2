@@ -398,7 +398,39 @@ fn Machine.module_args(mut m: Machine, first: str, args: [u8]) -> (u32, u32) nee
     (count, at)
 }
 
-/// Starts module `id` in the running thread. `args` are texts, each with its zero byte. Where `result` is
+/// Runs the start function of the module at `i`, and `f` behind it. The console's loader does that on a thread of its own, which is
+/// more urgent than nearly all, and the caller waits. Modules rely on it: they start threads of theirs first, and then make
+/// what these wait for.
+@overflow(wrap)
+fn Machine.module_run(mut m: Machine, i: u64, count: u32, args: u32, f: Frame) needs { std.Unsafe, Host } {
+    let info = m.iop.k.modules[i].info
+    let id = m.thread_create(0x02000000, 0, m.iop.k.modules[i].entry, 0x1000, 8)
+    let t = if id.to_i32() < 0 { 0u64 } else { m.iop.k.thread(id) }
+    if t == 0 {
+        let _ = m.memory_give(args)
+        return m.iop_ret(id)
+    }
+    // Its own global pointer, for its functions and for the threads that it makes.
+    m.iop.k.threads[t].gp = m.iop_word(info + 20)
+    m.thread_begin(t, count, args, 0)
+    m.iop.k.threads[t].saved.r[7] = info
+    m.iop.k.threads[t].saved.r[31] = m.iop_stub(0, CALL_END)
+    // Behind `f` the thread ends and is deleted.
+    let g = f
+    g.ra = m.iop_stub(10, 9)
+    g.sp = m.iop.k.threads[t].saved.r[29]
+    m.iop.k.threads[t].frames.push(g)
+    m.block_iop(ON_MODULE, id)
+}
+/// The answer for whoever waits for the start function on this thread.
+fn Machine.module_answer(mut m: Machine, x: u32) {
+    let id = m.iop.k.threads[m.iop.k.current].id
+    for i in 1..m.iop.k.threads.len() {
+        if m.iop.k.threads[i].waits_on == ON_MODULE && m.iop.k.threads[i].wait_id == id { m.iop.k.release(i, x) }
+    }
+}
+
+/// Starts module `id`, and the running thread waits for it. `args` are texts, each with its zero byte. Where `result` is
 /// not 0, the module's answer goes there.
 @overflow(wrap)
 pub fn Machine.module_start(mut m: Machine, id: u32, path: str, args: [u8], result: u32) needs { std.Unsafe, Host } {
@@ -408,18 +440,15 @@ pub fn Machine.module_start(mut m: Machine, id: u32, path: str, args: [u8], resu
     if (flags & 15) != M_LOADED { return m.iop_ret(err(206)) }
     m.module_set_flags(info, (flags & 0xfff0) | M_STARTING)
     let (count, at) = m.module_args(path, args)
-    m.iop_run(m.iop.k.modules[i].entry, [count, at, 0, info], Frame { after: .Module, a: id, b: result, c: at, d: m.iop.cpu.r[28] })
-    // Its own global pointer, for its functions and for the threads that it makes.
-    m.iop.cpu.r[28] = m.iop_word(info + 20)
+    m.module_run(i, count, at, Frame { after: .Module, a: id, b: result, c: at })
 }
 
 /// A module's start function is back. With an odd answer the module doesn't stay.
 @overflow(wrap)
 fn Machine.module_started(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe, Host } {
-    m.iop.cpu.r[28] = f.d
     let _ = m.memory_give(f.c)
     if f.b != 0 { m.iop_set_word(f.b, x) }
-    m.iop_ret(f.a)
+    m.module_answer(f.a)
     let .Some(i) = m.iop.k.module_live(f.a) else { return }
     let info = m.iop.k.modules[i].info
     match x & 3 {
@@ -449,21 +478,21 @@ fn Machine.module_stop(mut m: Machine, id: u32, itself: bool, args: [u8], result
     let extra = if itself { 1u32 } else { 0 }
     m.module_set_flags(info, (flags & 0xfff0) | M_STOPPING | extra)
     let (count, at) = m.module_args(if itself { "self" } else { "other" }, args)
-    m.iop_run(m.iop.k.modules[i].entry, [0 - count, at, 0, info], Frame { after: .Stopped, a: id, b: result, c: at, d: extra })
+    m.module_run(i, 0 - count, at, Frame { after: .Stopped, a: id, b: result, c: at, d: extra })
 }
 @overflow(wrap)
 fn Machine.module_stopped(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe } {
     let _ = m.memory_give(f.c)
     if f.b != 0 { m.iop_set_word(f.b, x) }
-    let .Some(i) = m.iop.k.module_live(f.a) else { return m.iop_ret(err(202)) }
+    let .Some(i) = m.iop.k.module_live(f.a) else { return m.module_answer(err(202)) }
     let info = m.iop.k.modules[i].info
     let rest = m.module_flags(info) & 0xfff0
     if (x & 3) == 1 {
         m.module_set_flags(info, rest | M_STOPPED | f.d)
-        return m.iop_ret(f.a)
+        return m.module_answer(f.a)
     }
     m.module_set_flags(info, rest | M_STARTED)
-    m.iop_ret(err(209))
+    m.module_answer(err(209))
 }
 /// Removes a module that was stopped or never started. Its number, or an error.
 fn Machine.module_unload(mut m: Machine, id: u32) -> u32 needs { std.Unsafe, Host } {

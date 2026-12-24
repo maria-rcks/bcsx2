@@ -8,6 +8,7 @@
 #include <sysclib.h>
 #include <xmodload.h>
 #include <ioman.h>
+#include <thbase.h>
 #include "say.h"
 IRX_ID("tmain", 1, 1);
 #define PART(name) "host:" FROM "/" name
@@ -68,6 +69,14 @@ int _start(int argc, char **argv) {
 	SAY("the system's own can't be stopped, and one that isn't there neither", StopModule(SearchModuleByName("Stdio"), 0, 0, &res) == -211 && StopModule(9999, 0, 0, &res) == -202);
 	r = LoadStartModule(PART("part1.irx"), 6, "leave", &res);
 	SAY("a module that doesn't want to stay is gone", r > 0 && res == 1 && SearchModuleByName("tmod1") == -202);
+
+	// Asked by a thread that isn't urgent, as the loader's is that serves the main processor.
+	iop_thread_info_t me;
+	ChangeThreadPriority(0, 88);
+	r = LoadStartModule(PART("part1.irx"), 5, "late", &res);
+	SAY("a module's start comes to its end before the threads that it makes run", r > 0 && res == 2 && ReferThreadStatus(0, &me) == 0 && me.currentPriority == 88);
+	ChangeThreadPriority(0, 8);
+	SAY("and it can go", StopModule(r, 4, "yes", &res) == r && UnloadModule(r) == r);
 
 	LMWOoption o;
 	char *area = AllocLoadMemory(1, 0x4000, 0);

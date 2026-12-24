@@ -19,6 +19,8 @@ pub const ON_VBLANK: u32 = 8
 pub const ON_DISC: u32 = 9
 pub const ON_CALL: u32 = 10
 pub const ON_SOUND: u32 = 11
+/// The start function of a module, which runs on a thread of its own.
+pub const ON_MODULE: u32 = 12
 
 pub struct IopThread {
     id: u32 = 0
@@ -331,7 +333,7 @@ fn Machine.lib_thbase(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
             if i == 0 { return m.iop_ret(err(407)) }
             let w: [u32; 13] = [
                 m.iop.k.threads[i].attr, m.iop.k.threads[i].option, m.iop.k.threads[i].status, m.iop.k.threads[i].entry
-                m.iop.k.threads[i].stack, m.iop.k.threads[i].stack_size, 0, m.iop.k.threads[i].first_priority
+                m.iop.k.threads[i].stack, m.iop.k.threads[i].stack_size, m.iop.k.threads[i].gp, m.iop.k.threads[i].first_priority
                 m.iop.k.threads[i].priority, m.iop.k.threads[i].waits_on, m.iop.k.threads[i].wait_id, m.iop.k.threads[i].wakeups, 0,
             ]
             for k in 0u32..13u32 { m.iop_set_word(a1 + k * 4, w[k.to_u64()]) }
