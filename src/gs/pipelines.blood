@@ -143,7 +143,8 @@ fn builds_end(memory: u64) needs { std.Unsafe, Host } {
 
 /// The builder. `known` says that `folder` has files for this shader.
 @overflow(wrap)
-fn build_work(memory: u64, builder: Builder, folder: str, known: bool) needs { std.Unsafe, Host, Metal, std.sys.Fs } {
+fn build_work(memory: u64, builder: Builder, folder: str, known: bool, quality: u32) needs { CoresMac, std.Unsafe, Host, Metal, std.sys.Fs } {
+    take_quality(quality)
     let b = builder
     if !folder.is_empty() { b.open(if known { "$folder/pipelines.metal" } else { "" }) }
     let first: u32 = 0

@@ -65,6 +65,8 @@ const GRANTED: u64 = 640
 const CARD: u64 = 768
 /// Everything up to this order is in the graphics memory, or was replaced by something that is, except what is drawn.
 const WRITTEN: u64 = CARD + 72
+/// Passes and command buffers so far, and the nanoseconds that the worker had something to do, as of the last shown picture.
+const CARD_DID: u64 = CARD + 80
 /// Somebody wants the card. It isn't opened before.
 const ASKED: u64 = 896
 
@@ -238,8 +240,9 @@ fn GsPort.wait_for_card(mut g: GsPort) needs { std.Unsafe, Host } {
 
 /// The card worker. `memory` is CARD_MEMORY large. Pipelines are kept in `folder`, unless that is empty.
 @overflow(wrap)
-pub fn card_work(team: u64, vram: u64, memory: u64, folder: str) needs { std.Unsafe, Host, Metal, Window, std.tasks.Tasks, std.sys.Fs } {
+pub fn card_work(team: u64, vram: u64, memory: u64, folder: str, pace: Sharing) needs { CoresMac, std.Unsafe, Host, Metal, Window, std.tasks.Tasks, std.sys.Fs } {
     if team == 0 || memory == 0 { return }
+    take_quality(pace.card)
     let _ = Host.lock(team + LOCK)
     poke32(team + ASLEEP, peek32(team + ASLEEP) + 1)
     std.sync.fence(.SeqCst)
@@ -261,8 +264,8 @@ pub fn card_work(team: u64, vram: u64, memory: u64, folder: str) needs { std.Uns
     card.warm_up(memory)
     show(team + CARD, 1)
     scope {
-        let b = fork { build_work(memory, builder, folder, known) }
-        card_draw(mut card, team, vram, memory)
+        let b = fork { build_work(memory, builder, folder, known, pace.builder) }
+        card_draw(mut card, team, vram, memory, pace)
         builds_end(memory)
         b.join_ok()
     }
@@ -318,7 +321,7 @@ fn Gpu.warm_up(mut card: Gpu, memory: u64) needs { std.Unsafe, Host, Metal } {
 }
 /// Takes primitives from the ring until it is closed.
 @overflow(wrap)
-fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsafe, Host, Metal, Window } {
+fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) needs { std.Unsafe, Host, Metal, Window } {
     let c = Collected {}
     let done = peek32(team + DONE)
     // Works out which pixels a line has.
@@ -331,7 +334,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
     while true {
         let granted = peek32(team + GRANTED)
         let rest = std.perf.now_ns()
-        let ready = card_next(team, done, granted)
+        let ready = card_next(team, done, granted, pace.spin)
         idle += std.perf.now_ns() - rest
         while done != ready {
             let at = team + ORDERS + (done & (ORDERS_KEPT - 1)).to_u64() * ORDER
@@ -388,6 +391,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 c.new_ones = 0
                 card.wait_for_picture()
                 show(team + WRITTEN, pictured)
+                for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, std.perf.now_ns() - begun - idle)] { poke64(team + CARD_DID + i, x) }
                 pictured = done + 1
                 // Now the shown picture before this one is done. Its time and that of those left out before it:
                 let number = peek32(at + 8)
@@ -458,12 +462,12 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
             return
         }
         // Nothing more to do right now: the card may begin with the passes that are complete.
-        if seen(team + HANDED) == done { card.commit(c.arena) }
+        if !pace.few && seen(team + HANDED) == done { card.commit(c.arena) }
     }
 }
 /// The number of ready orders, once there are more than `old`, or somebody waits, or it's over.
-fn card_next(team: u64, old: u32, granted: u32) -> u32 needs { std.Unsafe, Host } {
-    for _i in 0u32..20000u32 {
+fn card_next(team: u64, old: u32, granted: u32, spin: u32) -> u32 needs { std.Unsafe, Host } {
+    for _i in 0u32..spin {
         let now = seen(team + HANDED)
         if now != old || peek32(team + WISH) != granted || peek32(team + CLOSED) != 0 { return now }
     }
