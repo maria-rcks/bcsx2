@@ -140,13 +140,15 @@ const T_RESETS: u64 = 27
 pub const T_CALLS: u64 = 28
 const T_EVENTS: u64 = 29
 pub const T_IPU: u64 = 30
-const TALLY: u64 = 31
-const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us"
+pub const T_PATCHES: u64 = 31
+pub const T_DEVICES: u64 = 32
+const TALLY: u64 = 33
+const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us code_patches device_accesses"
 
 pub struct Tally {
     pub on: bool = false
-    pub n: [u64; 31] = [0; 31]
-    before: [u64; 31] = [0; 31]
+    pub n: [u64; 33] = [0; 33]
+    before: [u64; 33] = [0; 33]
     /// For uploads: what lay at a place last, as numbers for place and bytes.
     seen: Vec<(u64, u64)> = []
     /// The kernel's functions, by number.
@@ -186,6 +188,7 @@ pub fn Machine.tally_line(mut m: Machine, picture: u64) -> str {
     t[T_INTERPRETED] = m.jit.interpreted
     t[T_RESETS] = m.jit.resets
     t[T_EVENTS] = m.events
+    t[T_DEVICES] = m.jit.slow
     let out = "$picture"
     for i in 0u64..TALLY {
         let x = t[i] - m.gs.tally.before[i]

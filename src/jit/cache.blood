@@ -30,6 +30,8 @@ pub shareable extern service CacheMac {
 
 @derive(Copy) struct Translation { pc: u32, words: u32, source: u32, code: u64 }
 @derive(Copy) struct Far { at: u64, pc: u32 }
+/// In place of `pc`, for a load or store that goes to its stub already.
+const PATCHED: u32 = 0xffffffff
 
 pub struct Jit {
     pub on: bool = false
@@ -189,6 +191,7 @@ fn Machine.write_code(mut m: Machine, at: u64, code: [u8]) needs { Host, CacheLi
 /// Points the jump at `at` to `to`.
 @overflow(wrap)
 fn Machine.connect(mut m: Machine, at: u64, to: u64) needs { Host, CacheLinux, CacheMac } {
+    m.gs.tally.add(T_PATCHES, 1)
     let out = std.bytes.Bytes.new()
     if m.jit.arm { out.push_u32_le(aimed(0x14000000, (at - m.jit.base).to_u32(), (to - m.jit.base).to_u32())) } else {
         out.push_byte(0xe9)
@@ -334,11 +337,13 @@ fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLin
             if to != 0 && resets == m.jit.resets && !m.jit.single { m.connect(join.at, to) }
         }
         SLOW => {
-            // From now on it goes to its stub at once, without a fault.
             m.jit.slow += 1
-            let site = m.jit.sites[n]
-            let stub = peek64(m.jit.faults + FAULT_STACK + n * 16 + 8)
-            m.connect(site.at, stub)
+            // From now on it goes to its stub at once, without a fault. That is written only the first time: it takes far longer
+            // than the access, since the memory has to be opened for writing and the host's instruction cache emptied.
+            if m.jit.sites[n].pc != PATCHED {
+                m.connect(m.jit.sites[n].at, peek64(m.jit.faults + FAULT_STACK + n * 16 + 8))
+                m.jit.sites[n].pc = PATCHED
+            }
             m.interpret_one()
         }
         IDLE => if m.waits_for_event() {
