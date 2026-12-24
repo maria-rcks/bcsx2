@@ -120,9 +120,19 @@ fn Vif.vector(mut f: Vif) {
     }
 }
 
-/// Unpacks as much as has come. True when the command is finished.
+/// Which fields a line of the mask lets anything into, a bit for each.
 @overflow(wrap)
-fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
+fn written_by(how: u32) -> u8 {
+    let out: u8 = 0
+    for k in 0u32..4u32 { if ((how >> (k * 2)) & 3) != 3 { out |= 1u8 << k.to_u8() } }
+    out
+}
+fn mark_fields(at: u64, fields: u8) needs { std.Unsafe } { poke8(at, peek8(at) | fields) }
+
+/// Unpacks as much as has come. True when the command is finished. With `marks`, each quadword has a byte there for the fields that
+/// were written.
+@overflow(wrap)
+fn Vif.unpack(mut f: Vif, data: u64, quads: u32, marks: u64) -> bool needs { std.Unsafe } {
     let cl = f.cycle & 0xff
     let wl = (f.cycle >> 8) & 0xff
     if wl == 0 { wl = 256 }
@@ -150,6 +160,7 @@ fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
                 poke32(at + k * 4, x)
             } else if how == 1 { poke32(at + k * 4, f.row[k]) } else if how == 2 { poke32(at + k * 4, f.col[line.to_u64()]) }
         }
+        if marks != 0 { mark_fields(marks + (f.to & quads).to_u64(), if masked { written_by(f.mask >> (line * 8)) } else { 15 }) }
         f.to += 1
         f.step += 1
         f.num -= 1
@@ -170,7 +181,7 @@ fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
 /// between two quadwords after `border` bytes and every 16 from there. Says how many bytes it used.
 /// Only for vectors that are all read from the stream.
 @overflow(wrap)
-fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quads: u32) -> u32 needs { std.Unsafe } {
+fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quads: u32, marks: u64) -> u32 needs { std.Unsafe } {
     let cl = f.cycle & 0xff
     let wl = (f.cycle >> 8) & 0xff
     let kind = (f.code >> 24) & 15
@@ -179,12 +190,13 @@ fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quad
     let n = have / size
     if n > f.num { n = f.num }
     if n == 0 { return 0 }
-    if (f.code & 0x10000000) != 0 || (f.mode != 0 && kind != 15) { return f.unpack_masked(from, n, border, data, quads) }
+    if (f.code & 0x10000000) != 0 || (f.mode != 0 && kind != 15) { return f.unpack_masked(from, n, border, data, quads, marks) }
     let to = f.to
     let step = f.step
     let at = from
     for i in 0u32..n {
         let there = data + (to & quads).to_u64() * 16
+        if marks != 0 { poke8(marks + (to & quads).to_u64(), 15) }
         // Behind three numbers comes whatever follows, but only what is here with the last of them.
         let cut = (kind >> 2) == 2 && (((i + 1) * size - border) & 15) == 0
         if kind == 12 {
@@ -238,7 +250,7 @@ fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quad
 /// whether a field takes the data, the row, the column's value for that line, or stays. Later lines go by the fourth. Or of which
 /// the row is added to the data, or keeps it.
 @overflow(wrap)
-fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quads: u32) -> u32 needs { std.Unsafe } {
+fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quads: u32, marks: u64) -> u32 needs { std.Unsafe } {
     let cl = f.cycle & 0xff
     let wl = (f.cycle >> 8) & 0xff
     let kind = (f.code >> 24) & 15
@@ -276,6 +288,7 @@ fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quad
         }
         let line = if step < 3 { step } else { 3 }
         let how = (mask >> (line * 8)) & 0xff
+        if marks != 0 { mark_fields(marks + (to & quads).to_u64(), written_by(how)) }
         for k in 0u64..4u64 {
             match (how >> (k.to_u32() * 2)) & 3 {
                 0 => {
@@ -347,12 +360,12 @@ fn Machine.vif_feed_work(mut m: Machine, which: u32, at: u64, n: u32) -> u32 nee
         // What is left in the queue came right before this, so it all lies in one piece.
         let waiting = m.vu.vif[w].count
         if waiting <= took * 4 && m.vu.vif[w].is_plain() && !m.vu.vif[w].stalled() {
-            let data = m.mem.vu + if w == 0 { 0x4000 } else { 0xc000 }
+            let data = if w == 0 { (m.mem.vu + 0x4000, 0u64) } else { m.vu1_data() }
             let used = m.vu.vif[w].used
             let here = at + took.to_u64() * 16
             let from = here - (waiting * 4).to_u64() + used.to_u64()
             let old = waiting * 4 - used
-            let gone = m.vu.vif[w].unpack_all(from, old + (n - took) * 16, old & 15, data, if w == 0 { 0xff } else { 0x3ff })
+            let gone = m.vu.vif[w].unpack_all(from, old + (n - took) * 16, old & 15, data.0, if w == 0 { 0xff } else { 0x3ff }, data.1)
             if gone > old {
                 // The last quadword that was touched is in the queue then, and in it what is left. Without
                 // more to come for this command, the next one begins at a whole word.
@@ -480,7 +493,10 @@ fn Machine.vif_begin(mut m: Machine, which: u32, code: u32) needs { std.Unsafe, 
     let one = w == 1
     if cmd >= 0x60 {
         m.gs.tally.one_more((2u64 << 60) | (cmd.to_u64() << 24) | ((m.vu.vif[w].cycle & 0xffff).to_u64() << 8) | (m.vu.vif[w].mode & 3).to_u64())
-        if one && m.vu.unit[1].running && ((imm & 0x8000) == 0 || m.vu.vif[1].offset == 0) { m.vu.late += 1 }
+        if one && m.vu.unit[1].running && ((imm & 0x8000) == 0 || m.vu.vif[1].offset == 0) {
+            m.vu.late += 1
+            m.vu1_stand_still()
+        }
         let to = imm & 0x3ff
         if one && (imm & 0x8000) != 0 { to += m.vu.vif[w].tops }
         m.vu.vif[w].to = to
@@ -528,8 +544,8 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
     let cmd = (code >> 24) & 0x7f
     m.vu.vif[w].waits = false
     if cmd >= 0x60 {
-        let data = m.mem.vu + if w == 0 { 0x4000 } else { 0xc000 }
-        return m.vu.vif[w].unpack(data, if w == 0 { 0xff } else { 0x3ff })
+        let data = if w == 0 { (m.mem.vu + 0x4000, 0u64) } else { m.vu1_data() }
+        return m.vu.vif[w].unpack(data.0, if w == 0 { 0xff } else { 0x3ff }, data.1)
     }
     match cmd {
         0x10 | 0x11 | 0x13 | 0x14 | 0x15 | 0x17 => {
@@ -612,7 +628,7 @@ fn Machine.vif_waits(mut m: Machine, which: u32) {
 
 /// Starts a program with the data that was unpacked for it. VIF1 then turns to its other buffer.
 @overflow(wrap)
-fn Machine.vif_start(mut m: Machine, which: u32, pc: u32) {
+fn Machine.vif_start(mut m: Machine, which: u32, pc: u32) needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
     m.vu.vif[w].itop = m.vu.vif[w].itops
     if w == 1 {

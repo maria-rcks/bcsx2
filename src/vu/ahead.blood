@@ -1,0 +1,345 @@
+/// VU1 on a thread of its own.
+///
+/// From its start to its end a program of VU1 only gets what lay ready for it, and all that others see of it are its packets and its
+/// end. So the other thread runs it as far ahead as it likes, and writes down each packet with its data and its time. The main
+/// thread goes on meanwhile, and sends each packet when its time has come on the console, as it would without the thread.
+///
+/// Three things come back to the program from outside:
+///
+/// - **Its packets may have to wait.** While the unit stands at XGKICK its pipelines stand too, so a wait moves all that comes later by
+///   the same time and changes nothing else. The main thread adds it (`Away.later`).
+/// - **New data in its memory.** What VIF1 unpacks while a program runs is for the next one. It goes to a place beside the memory, and
+///   into it when the program is over. Data that don't go into the other half of the double buffer count as late, as before, and
+///   from then on the unit runs on the main thread, near to it.
+/// - **Somebody who looks at its memory or registers.** Then the main thread waits until the other one stands still. That is at the
+///   program's end or after a fixed number of cycles, never where it just happens to be.
+///
+/// The main thread never goes past a time for which it doesn't know what VU1 does. So nothing depends on which thread is faster.
+namespace bcsx2
+
+// The shared memory. The number of the last job, the lock and the bell are where front.blood has them for its stream.
+/// How many bytes of notes there are, up to when nothing else happens, the last finished job, and whether the thread can work.
+const V_NOTED: u64 = 2048
+const V_REACHED: u64 = 2176
+const V_DONE: u64 = 2304
+const V_READY: u64 = 2432
+/// For `--counts-to`: nanoseconds, visits, interpreted instructions and blocks.
+const V_COUNTS: u64 = 2560
+const V_JOB: u64 = 2688
+const V_UNIT: u64 = 0x1000
+/// The memory for data that come while a program runs, and which fields of each quadword did.
+const V_BESIDE: u64 = 0x4000
+const V_MARKS: u64 = 0x8000
+/// What the interpreter had to do, when the thread is done with everything.
+const V_LISTS: u64 = 0x10000
+const V_NOTES: u64 = 0x20000
+/// A job ends when it has written so much. One packet more fits behind that.
+const V_ENOUGH: u64 = 0x400000
+const V_SIZE: u64 = V_NOTES + V_ENOUGH + 0x10000
+
+/// A note has 32 bytes: what happens (these bits), how many times 16 bytes of data lie behind it, and when.
+const NOTE_PACKET: u32 = 1
+const NOTE_END: u32 = 2
+/// The thread stands still, but the program isn't over.
+const NOTE_STILL: u32 = 4
+
+/// How far a program runs in one job, in cycles. Few are that long.
+const VU1_JOB: u64 = 16384
+/// How often the thread says how far it is.
+const VU1_STEP: u64 = 512
+
+/// What the main thread knows of the other one.
+@derive(Copy) pub struct Away {
+    /// The shared memory, or 0 without a thread.
+    pub room: u64 = 0
+    /// A program runs there. The unit on the main thread only says that it runs.
+    pub on: bool = false
+    /// The thread stands still, and the unit's memory is as it left it.
+    still: bool = false
+    job: u64 = 0
+    /// The next note, how many bytes of them are known, and up to when nothing else happens.
+    next: u64 = 0
+    noted: u64 = 0
+    reached: u64 = 0
+    /// How much later everything is than the thread thinks, because packets had to wait.
+    later: u64 = 0
+    /// The code memory has changed since the unit last ran on the main thread.
+    changed: bool = false
+}
+
+/// Shared memory for the thread, or 0.
+pub fn vu1_open(count: bool) -> u64 needs { std.Unsafe, Host } {
+    let room = Host.map(0, V_SIZE, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
+    if room == std.u64.MAX { return 0 }
+    let _ = Host.lock_init(room + P_LOCK, 0)
+    let _ = Host.bell_init(room + P_BELL, 0)
+    poke32(room + V_COUNTS + 64, if count { 1 } else { 0 })
+    room
+}
+
+// ---- The other thread
+
+/// Runs programs of VU1 until the room is closed. `mem` is the console's memory.
+pub fn vu1_work(room: u64, mem: Mem) needs { std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
+    if room == 0 { return }
+    // Only its VU1 is ever used, with machine code of its own.
+    let w = Machine.new(mem)
+    let able = w.jit_open(false)
+    show(room + V_READY, if able { 1 } else { 2 })
+    if !able { return }
+    w.gs.tally.on = peek32(room + V_COUNTS + 64) != 0
+    let done: u64 = 0
+    while true {
+        let job = front_next(room, done)
+        if job == done { break }
+        let begun = w.gs.tally.clock()
+        w.vu1_job(room)
+        w.gs.tally.since(T_VU1, begun)
+        if w.gs.tally.on { for (i, x) in [(0u64, w.gs.tally.n[T_VU1]), (8u64, w.vu.native.entered), (16u64, w.vu.native.interpreted), (24u64, w.vu_block_count())] { poke64(room + V_COUNTS + i, x) } }
+        done = job
+        show_far(room + V_DONE, done)
+    }
+    let i: u64 = 0
+    for (key, n) in w.gs.tally.many {
+        poke64(room + V_LISTS + i, key)
+        poke64(room + V_LISTS + i + 8, n)
+        i += 16
+    }
+}
+
+/// Runs the program up to its end or the job's.
+@overflow(wrap)
+fn Machine.vu1_job(mut w: Machine, room: u64) needs { std.Unsafe, Host, CacheLinux, CacheMac } {
+    w.vu.unit[1] = std.ffi.Ptr.from_raw<Vu>(room + V_UNIT).read()
+    let until = peek64(room + V_JOB)
+    if peek32(room + V_JOB + 8) != 0 { w.vu.native.begins[1] = true }
+    if peek32(room + V_JOB + 12) != 0 { w.vu.native.changed[1] = true }
+    let data = w.mem.vu + 0xc000
+    let noted: u64 = 0
+    while true {
+        let now = w.vu.unit[1].time
+        let what = NOTE_STILL
+        if now < until && noted < V_ENOUGH {
+            let halt = w.vu_run_native(1, if now + VU1_STEP < until { now + VU1_STEP } else { until })
+            w.vu_translate_all()
+            if w.vu.unit[1].running && halt != .Kick {
+                show_far(room + V_REACHED, w.vu.unit[1].time)
+                continue
+            }
+            what = (if halt == .Kick { NOTE_PACKET } else { 0 }) | (if w.vu.unit[1].running { 0 } else { NOTE_END })
+        }
+        w.vu.unit[1].freeze()
+        let at = room + V_NOTES + noted
+        let size: u32 = 0
+        if (what & NOTE_PACKET) != 0 {
+            let first = w.vu.unit[1].kick & 0x3ff
+            size = packet_size(data, first)
+            // It may go round the end of the memory.
+            let whole = if size < 0x400 - first { size } else { 0x400 - first }
+            let _ = Host.copy(at + 32, data + first.to_u64() * 16, whole.to_u64() * 16)
+            if whole < size { let _ = Host.copy(at + 32 + whole.to_u64() * 16, data, (size - whole).to_u64() * 16) }
+        }
+        poke32(at, what)
+        poke32(at + 4, size)
+        poke64(at + 8, w.vu.unit[1].time)
+        noted += 32 + size.to_u64() * 16
+        let over = (what & (NOTE_END | NOTE_STILL)) != 0
+        if over { std.ffi.MutPtr.from_raw<Vu>(room + V_UNIT).write(w.vu.unit[1]) }
+        show_far(room + V_NOTED, noted)
+        if over { return }
+        show_far(room + V_REACHED, w.vu.unit[1].time)
+    }
+}
+
+/// How long the packet at quadword `first` of VU1's data is. Its own tags say that.
+@overflow(wrap)
+fn packet_size(data: u64, first: u32) -> u32 needs { std.Unsafe } {
+    let at = first
+    let size: u32 = 0
+    while size < 0x400 {
+        let tag = peek64(data + (at & 0x3ff).to_u64() * 16)
+        let loops = (tag & 0x7fff).to_u32()
+        let kinds = (tag >> 60).to_u32()
+        if kinds == 0 { kinds = 16 }
+        let body = match ((tag >> 58) & 3).to_u32() { 0 => loops * kinds, 1 => (loops * kinds + 1) >> 1, _ => loops }
+        size += 1 + body
+        at += 1 + body
+        if (tag & 0x8000) != 0 { break }
+    }
+    if size > 0x400 { 0x400 } else { size }
+}
+
+// ---- The main thread's side
+
+/// From now on programs of VU1 run on the thread behind `room`, if it can.
+pub fn Machine.vu1_lead(mut m: Machine, room: u64) needs { std.Unsafe } {
+    if room == 0 { return }
+    while seen(room + V_READY) == 0 {}
+    if seen(room + V_READY) == 1 { m.vu.away.room = room }
+}
+/// The thread has nothing more to do. What it counted goes to the rest.
+pub fn Machine.vu1_lead_no_more(mut m: Machine) needs { std.Unsafe, Host } {
+    m.vu1_stand_still()
+    m.vu.away.on = false
+    front_close(m.vu.away.room)
+}
+/// After the thread has ended.
+pub fn Machine.vu1_lists(mut m: Machine) needs { std.Unsafe } {
+    if m.vu.away.room == 0 || !m.gs.tally.on { return }
+    for i in 0u64..4096u64 {
+        let n = peek64(m.vu.away.room + V_LISTS + i * 16 + 8)
+        if n != 0 { m.gs.tally.many.push((peek64(m.vu.away.room + V_LISTS + i * 16), n)) }
+    }
+}
+
+/// Sends the unit away with the program that it has just begun. False when it has to stay.
+fn Machine.vu1_send(mut m: Machine) -> bool needs { std.Unsafe, Host } {
+    if m.vu.away.room == 0 || m.vu.late != 0 { return false }
+    std.ffi.MutPtr.from_raw<Vu>(m.vu.away.room + V_UNIT).write(m.vu.unit[1])
+    m.vu.away.on = true
+    m.vu.away.later = 0
+    let changed = m.vu.native.changed[1]
+    m.vu.native.changed[1] = false
+    if changed { m.vu.away.changed = true }
+    m.vu1_give(m.vu.unit[1].time + VU1_JOB, true, changed)
+    true
+}
+fn Machine.vu1_give(mut m: Machine, until: u64, begins: bool, changed: bool) needs { std.Unsafe, Host } {
+    let room = m.vu.away.room
+    poke64(room + V_JOB, until)
+    poke32(room + V_JOB + 8, if begins { 1 } else { 0 })
+    poke32(room + V_JOB + 12, if changed { 1 } else { 0 })
+    poke64(room + V_NOTED, 0)
+    poke64(room + V_REACHED, 0)
+    m.vu.away.still = false
+    m.vu.away.next = 0
+    m.vu.away.noted = 0
+    m.vu.away.reached = 0
+    m.vu.away.job += 1
+    show_far(room + P_HEAD, m.vu.away.job)
+    front_wake(room)
+}
+
+/// The time of the next note, once it is sure that there is none before it, or `.None` when nothing happens up to `until`.
+@overflow(wrap)
+fn Machine.vu1_next(mut m: Machine, until: u64) -> Option<u64> needs { std.Unsafe } {
+    let begun: u64 = 0
+    while m.vu.away.next == m.vu.away.noted {
+        if m.vu.away.reached != 0 && m.vu.away.reached + m.vu.away.later >= until { break }
+        if begun == 0 { begun = m.gs.tally.clock() }
+        // In this order, so that no note before `reached` is missed.
+        m.vu.away.reached = seen_far(m.vu.away.room + V_REACHED)
+        m.vu.away.noted = seen_far(m.vu.away.room + V_NOTED)
+    }
+    if begun != 0 { m.gs.tally.since(T_WAIT_VU1, begun) }
+    if m.vu.away.next == m.vu.away.noted { return .None }
+    .Some(peek64(m.vu.away.room + V_NOTES + m.vu.away.next + 8) + m.vu.away.later)
+}
+
+/// Lets everything happen that VU1 did up to `until`.
+@overflow(wrap)
+fn Machine.vu1_follow(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
+    while m.vu.away.on {
+        let .Some(at) = m.vu1_next(until) else { return }
+        if at > until { return m.vu_look_at(at) }
+        let note = m.vu.away.room + V_NOTES + m.vu.away.next
+        let what = peek32(note)
+        let size = peek32(note + 4)
+        m.vu.unit[1].time = at
+        if (what & NOTE_PACKET) != 0 {
+            // A second packet waits for the first, and the unit with it.
+            m.vu.kick_held = m.gs.kicked.len() > 0
+            if m.vu.kick_held { return m.vu_look_at(m.cpu.cycles + SLICE) }
+            m.vu_send_packet(note + 32, size, size)
+            m.vu.away.later += m.vu.unit[1].time - at
+        }
+        m.vu.away.next += 32 + size.to_u64() * 16
+        if (what & NOTE_END) != 0 {
+            m.vu1_home()
+            m.vu.unit[1].running = false
+            m.vu_ended(1)
+        } else if (what & NOTE_STILL) != 0 {
+            if m.vu.late != 0 {
+                m.vu1_home()
+                m.vu1_stays()
+                return m.vu1_run(until)
+            }
+            m.vu1_stand_still()
+            m.vu1_give(peek64(note + 8) + VU1_JOB, false, false)
+        }
+    }
+}
+
+/// Waits until the thread stands still, and brings the memory up to date.
+fn Machine.vu1_stand_still(mut m: Machine) needs { std.Unsafe } {
+    if !m.vu.away.on || m.vu.away.still { return }
+    let begun = m.gs.tally.clock()
+    while seen_far(m.vu.away.room + V_DONE) != m.vu.away.job {}
+    m.gs.tally.since(T_WAIT_VU1, begun)
+    m.vu1_bring_in()
+}
+/// What came for the memory meanwhile goes there.
+@overflow(wrap)
+fn Machine.vu1_bring_in(mut m: Machine) needs { std.Unsafe } {
+    m.vu.away.still = true
+    let from = m.vu.away.room + V_BESIDE
+    let to = m.mem.vu + 0xc000
+    for i in 0u64..128u64 {
+        let eight = peek64(m.vu.away.room + V_MARKS + i * 8)
+        if eight == 0 { continue }
+        poke64(m.vu.away.room + V_MARKS + i * 8, 0)
+        for k in 0u64..8u64 {
+            let fields = (eight >> (k * 8)) & 15
+            let at = (i * 8 + k) * 16
+            if fields == 15 {
+                poke64(to + at, peek64(from + at))
+                poke64(to + at + 8, peek64(from + at + 8))
+            } else if fields != 0 { for f in 0u64..4u64 { if ((fields >> f) & 1) != 0 { poke32(to + at + f * 4, peek32(from + at + f * 4)) } } }
+        }
+    }
+}
+/// Where VIF1 writes, and where it says which fields: into the memory itself with 0.
+fn Machine.vu1_data(mut m: Machine) -> (u64, u64) needs { std.Unsafe } {
+    if m.vu.away.on && !m.vu.away.still {
+        // Whether the thread is through already makes no difference, except that this is the shorter way.
+        if seen_far(m.vu.away.room + V_DONE) != m.vu.away.job { return (m.vu.away.room + V_BESIDE, m.vu.away.room + V_MARKS) }
+        m.vu1_bring_in()
+    }
+    (m.mem.vu + 0xc000, 0u64)
+}
+
+/// The unit's registers as the thread left them. `time` is the console's, and what only the main thread knows stays.
+fn Machine.vu1_registers(mut m: Machine) needs { std.Unsafe } {
+    m.vu1_stand_still()
+    let time = m.vu.unit[1].time
+    let busy = m.vu.unit[1].kick_until
+    m.vu.unit[1] = std.ffi.Ptr.from_raw<Vu>(m.vu.away.room + V_UNIT).read()
+    m.vu.unit[1].time = time
+    m.vu.unit[1].kick_until = busy
+}
+/// The unit is back.
+fn Machine.vu1_home(mut m: Machine) needs { std.Unsafe } {
+    m.vu1_registers()
+    m.vu.away.on = false
+    m.vu.unit[1].running = true
+}
+/// Machine code for the unit on the main thread has to look at the code memory again.
+fn Machine.vu1_stays(mut m: Machine) {
+    if m.vu.away.changed { m.vu.native.changed[1] = true }
+    m.vu.away.changed = false
+    m.vu.native.begins[1] = true
+}
+/// Before somebody uses the unit's registers while a program runs, and after. They see them as they are where the thread stands.
+fn Machine.vu1_borrow(mut m: Machine) needs { std.Unsafe } {
+    if !m.vu.away.on { return }
+    m.vu1_registers()
+    m.vu.unit[1].running = true
+}
+fn Machine.vu1_give_back(mut m: Machine) needs { std.Unsafe } {
+    if !m.vu.away.on { return }
+    let there = std.ffi.Ptr.from_raw<Vu>(m.vu.away.room + V_UNIT).read()
+    let v = m.vu.unit[1]
+    v.running = there.running
+    v.time = there.time
+    std.ffi.MutPtr.from_raw<Vu>(m.vu.away.room + V_UNIT).write(v)
+}

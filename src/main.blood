@@ -277,7 +277,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         // need one each. Every worker has to get a thread: the drawing waits for all of them. And three
         // more fast cores are what an M2 has.
         let free = std.tasks.Tasks.width().to_u32()
-        let own: u32 = (if can { 4u32 } else { 2u32 }) + (if o.thread { 1u32 } else { 0u32 })
+        let own: u32 = (if can { 4u32 } else { 2u32 }) + (if o.thread { 2u32 } else { 0u32 })
         let most = if free <= own { 0 } else if free - own > 3 { 3 } else { free - own }
         if hands > most { hands = most }
     }
@@ -288,6 +288,11 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     let lead = o.thread && o.tape.is_empty() && free > 2
     if lead && !o.window && hands + 2 > free { hands = free - 2 }
     let pipe = if lead { front_open(!o.counts.is_empty()) } else { 0 }
+    // VU1 gets one too, if that leaves one for the drawing.
+    let away = o.thread && m.vu.native.on && free > 3
+    if away && !o.window && hands + 3 > free { hands = free - 3 }
+    let room = if away { vu1_open(!o.counts.is_empty()) } else { 0 }
+    let mem = m.mem
     let team = if hands == 0 { 0 } else { team_open() }
     let desk = if can { team_open() } else { 0 }
     let memory = if desk != 0 { card_memory() } else { 0 }
@@ -306,7 +311,9 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let f = fork { team_work(team, vram, 5, hands) }
         let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory, o.cache) }
         let h = fork { front_work(pipe, vram) }
+        let i = fork { vu1_work(room, mem) }
         if pipe != 0 { m.gs.lead(pipe) }
+        m.vu1_lead(room)
         // In a window `follow_menu` lets the card go on as soon as it is open, which is before the first picture.
         if o.metal && !o.window && memory != 0 && card_there(desk) { m.gs.hire_card(desk, memory) } else { m.gs.hire(team, hands) }
         if o.metal && !o.window && !m.gs.card {
@@ -373,6 +380,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         m.gs.dismiss()
         if pipe != 0 { m.gs.lead_no_more() }
         front_close(pipe)
+        m.vu1_lead_no_more()
         team_close(team)
         team_close(desk)
         a.join_ok()
@@ -383,7 +391,9 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         f.join_ok()
         g.join_ok()
         h.join_ok()
+        i.join_ok()
     }
+    m.vu1_lists()
     let _ = std.sys.Stdio.write_out(m.out) ?? ()
     let _ = std.sys.Stdio.write_err_bytes(m.traced) ?? ()
     if !o.png.is_empty() {

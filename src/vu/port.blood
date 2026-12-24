@@ -21,8 +21,8 @@ pub struct VuPort {
     /// How often data came for VU1 while a program ran, and not into the other half of a double buffer. The program may see them
     /// later than on a console (docs/vu-recompiler.md), so the page says how often.
     pub late: u64 = 0
-    /// For `--counts-to`: what a thread for VU1 would save.
-    pub shadow: Shadow = Shadow {}
+    /// VU1's own thread, if there is one: see ahead.blood.
+    pub away: Away = Away {}
     pub native: VuNative = VuNative.off()
     pub log: VifLog = VifLog { last: std.VecDeque.new() }
 }
@@ -30,7 +30,7 @@ pub struct VuPort {
 /// How long a unit runs at a time, in cycles, while nobody asks for its state.
 pub const SLICE: u64 = 256
 
-/// How far VU1 runs ahead at most. It stops at the first thing that anybody can see. What it reads meanwhile, its data and its
+/// How far VU1 runs ahead on the main thread, beyond what somebody needs to know. It stops at the first thing that anybody can see. What it reads meanwhile, its data and its
 /// registers, is as it was when it ran, so whoever changes them under a running program comes too late by up to so much. On a console
 /// that is a race too, which is what the double buffer is for. A console program that does it once anyway (`VuPort.late`) gets a
 /// unit that stays near from then on.
@@ -41,17 +41,17 @@ const VU1_NEAR: u64 = 256
 const M_PATIENCE: u64 = 4096
 
 /// Starts unit `which` at instruction `pc`.
-pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) {
+pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) needs { std.Unsafe, Host } {
     m.vu.unit[(which & 1).to_u64()].start(pc, m.cpu.cycles)
     if which == 0 { m.vu.native.astray = false }
     m.vu.native.begins[(which & 1).to_u64()] = true
     if which == 1 {
         m.gs.tally.add(T_STARTS, 1)
-        m.vu.shadow.fresh = true
     }
     if m.trace { m.note("vu$which starts at ${hex(pc)}") }
     if which == 1 {
         m.vu_nothing_due()
+        if !m.vu1_send() { m.vu1_stays() }
         m.vu_look_at(m.cpu.cycles + 4)
     } else { m.vu_look_at(m.cpu.cycles + SLICE) }
 }
@@ -118,10 +118,10 @@ fn Machine.vu_run(mut m: Machine, which: u32, until: u64) needs { std.Unsafe, Ho
 /// then, and nobody has to look every few cycles whether they have.
 @overflow(wrap)
 fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
+    if m.vu.away.on { return m.vu1_follow(until) }
     while m.vu.unit[1].running {
         if m.vu.due != 0 {
             if m.vu.due > until { return m.vu_look_at(m.vu.due) }
-            m.shadow_meets()
             let kicks = m.vu.kicks
             let ends = m.vu.ends
             m.vu_nothing_due()
@@ -149,19 +149,43 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
                 continue
             }
         }
-        let ahead = if m.vu.late == 0 { VU1_AHEAD } else { VU1_NEAR }
-        let to = until + ahead
-        if m.vu.unit[1].time >= to { return m.vu_look_at(m.vu.unit[1].time - ahead / 4) }
-        let mem = m.mem
-        let begun = m.gs.tally.clock()
+        if m.vu.late != 0 {
+            // It stays near, and somebody has to look in time.
+            if m.vu.unit[1].time >= until + VU1_NEAR { return m.vu_look_at(m.vu.unit[1].time - VU1_NEAR / 4) }
+            m.vu1_go(until + VU1_NEAR)
+        } else {
+            if m.vu.unit[1].time > until { return }
+            m.vu1_go(until + VU1_AHEAD)
+        }
+    }
+}
+/// Runs VU1 to `to`, or to the next thing that others see, and notes when that is.
+@overflow(wrap)
+fn Machine.vu1_go(mut m: Machine, to: u64) needs { std.Unsafe, Host } {
+    let mem = m.mem
+    while m.vu.unit[1].time < to {
         let halt = if m.vu.native.on { m.vu_run_native(1, to) } else { m.vu.unit[1].run(mem, to, true) }
-        m.shadow_ran(begun)
         if m.vu.unit[1].running && halt != .Kick { continue }
+        // While a packet waits, the pipelines stand too.
+        m.vu.unit[1].freeze()
         m.vu.kicks = halt == .Kick
         m.vu.ends = !m.vu.unit[1].running
         m.vu.unit[1].running = true
         m.vu.due = if m.vu.unit[1].time == 0 { 1 } else { m.vu.unit[1].time }
+        return
     }
+}
+/// Up to when the main processor can run, `until` at most, before VU1 does something that others see. That is planned then.
+@overflow(wrap)
+pub fn Machine.vu1_known(mut m: Machine, until: u64) -> u64 needs { std.Unsafe, Host } {
+    if !m.vu.unit[1].running || m.vu.kick_held || m.vu.late != 0 && !m.vu.away.on { return until }
+    let was = m.spend(SPENT_VU)
+    if m.vu.away.on { if m.vu1_next(until) is .Some(at) { m.vu_look_at(at) } } else {
+        if m.vu.due == 0 && m.vu.unit[1].time <= until { m.vu1_go(until + VU1_AHEAD) }
+        if m.vu.due != 0 { m.vu_look_at(m.vu.due) }
+    }
+    let _ = m.spend(was)
+    if m.queue.first < until { m.queue.first } else { until }
 }
 
 fn Machine.vu_ended(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
@@ -171,32 +195,25 @@ fn Machine.vu_ended(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
     if m.vu.vif[w].waits { m.vif_wake(which) }
 }
 
-/// Sends the packet at `kick`. Its own tags say how long it is.
+/// Sends the packet at `kick`. It may go round the end of the memory.
 @overflow(wrap)
 fn Machine.vu_kick(mut m: Machine) needs { std.Unsafe, Host } {
     let data = m.mem.vu + 0xc000
     let first = m.vu.unit[1].kick & 0x3ff
-    let at = first
-    let size: u32 = 0
-    while size < 0x400 {
-        let tag = peek64(data + (at & 0x3ff).to_u64() * 16)
-        let loops = (tag & 0x7fff).to_u32()
-        let kinds = (tag >> 60).to_u32()
-        if kinds == 0 { kinds = 16 }
-        let body = match ((tag >> 58) & 3).to_u32() { 0 => loops * kinds, 1 => (loops * kinds + 1) >> 1, _ => loops }
-        size += 1 + body
-        at += 1 + body
-        if (tag & 0x8000) != 0 { break }
-    }
-    if size > 0x400 { size = 0x400 }
+    let size = packet_size(data, first)
+    let whole = if size < 0x400 - first { size } else { 0x400 - first }
+    m.vu_send_packet(data + first.to_u64() * 16, whole, size)
+}
+/// Sends a packet of `size` times 16 bytes. What doesn't lie at `at` any more, behind the first `whole`, is at the memory's beginning.
+@overflow(wrap)
+fn Machine.vu_send_packet(mut m: Machine, at: u64, whole: u32, size: u32) needs { std.Unsafe, Host } {
     // The bus carries 16 bytes in two cycles, and the next packet waits for this one.
     let busy = m.kick_through()
     if busy > m.vu.unit[1].time { m.vu.unit[1].time = busy }
     m.vu.unit[1].kick_until = m.vu.unit[1].time + size.to_u64() * 2
-    // It may go round the end of the memory. What can't leave now waits on the other side, in `m.gs.kicked`.
-    let whole = if size < 0x400 - first { size } else { 0x400 - first }
-    let _ = m.gif_feed(1, data + first.to_u64() * 16, whole)
-    if whole < size { let _ = m.gif_feed(1, data, size - whole) }
+    // What can't leave now waits on the other side, in `m.gs.kicked`.
+    let _ = m.gif_feed(1, at, whole)
+    if whole < size { let _ = m.gif_feed(1, m.mem.vu + 0xc000, size - whole) }
     // The graphics chip may need longer to draw it.
     m.vu.unit[1].kick_until = m.kick_through()
 }
@@ -206,7 +223,13 @@ fn Machine.kick_through(m: Machine) -> u64 { if m.gs_until(1) > m.vu.unit[1].kic
 
 /// VU0 reads or writes a register of VU1 through its data memory.
 @overflow(wrap)
-fn Machine.vu_window(mut m: Machine) {
+fn Machine.vu_window(mut m: Machine) needs { std.Unsafe } {
+    m.vu1_borrow()
+    m.vu_window_open()
+    m.vu1_give_back()
+}
+@overflow(wrap)
+fn Machine.vu_window_open(mut m: Machine) {
     let what = m.vu.unit[0].window
     m.vu.unit[1].gather()
     m.vu.unit[0].window = 0
@@ -427,6 +450,8 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
         22 => m.vu.unit[0].q = x
         27 => m.vu.start_at = x & 0xffff
         28 => {
+            m.vu1_borrow()
+            if (x & 0x300) != 0 { m.vu.away.on = false }
             for which in 0u32..2u32 {
                 let w = which.to_u64()
                 let bits = x >> (which * 8)
@@ -445,10 +470,12 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
                     if m.vu.vif[w].waits { m.vif_wake(which) }
                 }
             }
+            m.vu1_give_back()
         }
         31 => {
             // It waits for the program before. An endless one is replaced.
             m.vu_run(1, m.cpu.cycles + 0x100000)
+            if m.vu.away.on { m.vu1_home() }
             m.vu.unit[1].started_at = x & 0xffff
             m.vu_start(1, x)
         }
