@@ -43,6 +43,12 @@ pub shareable extern service Window {
     /// The game begins or goes on, and has to be ready every `period` nanoseconds. For its own thread.
     fn punctual(period: u64) -> i32 = "bcsx2_app_punctual"
     fn sleep(ns: u64) = "bcsx2_app_sleep"
+    /// For each thread that works on a picture with the console's: 1 promises its share of the time, 2 also joins the group.
+    fn join(period: u64, how: i32) -> i32 = "bcsx2_app_join"
+    /// The group's work for a picture begins, and has to be done after so many nanoseconds, or is done, with 0.
+    fn interval(ns: u64) = "bcsx2_app_interval"
+    /// The microseconds that this thread has worked since it last asked, and from bit 32 on those on slow cores.
+    fn cores() -> u64 = "bcsx2_app_cores"
 }
 
 /// Samples that should be waiting to be played: enough for a late picture, and not more.
@@ -77,6 +83,8 @@ pub struct Show {
     general: u32 = 0
     /// How fine the card draws.
     pace: Pace = Pace {}
+    /// What each second is made of, for `--log`.
+    pub seconds: Option<Second> = .None
 }
 /// So many late pictures are named one by one.
 const LATE_NAMED: u64 = 12
@@ -229,8 +237,80 @@ pub fn Machine.follow_sharpness(mut m: Machine, mut s: Show, memory: u64) needs 
     }
 }
 
-fn begin_playing(period: u64) needs { Window, std.sys.Stdio } {
-    if Window.punctual(period) != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late") }
+fn Machine.begin_playing(mut m: Machine, period: u64) needs { std.Unsafe, Host, Window, std.sys.Stdio } {
+    let refused = Window.punctual(period)
+    let how = m.gs.pace.group
+    if how != 0 {
+        let no = Window.join(period, how.to_i32())
+        if no != 0 { refused = no }
+        // The drawing thread and VU1's do the same for themselves.
+        if m.gs.pipe != 0 { m.gs.stream(F_JOIN, how, period) }
+        m.vu1_shares(how, period)
+    }
+    if refused != 0 { std.sys.Stdio.eprintln("bcsx2: macOS promises this game no time of its own, so pictures may come late (error $refused)") }
+}
+
+/// A second of pictures in a window. Times are nanoseconds, all together and the most for one picture.
+@derive(Copy) pub struct Second {
+    number: u64 = 0
+    pictures: u64 = 0
+    /// Late pictures: because the console's thread worked too long, waited for the drawing thread or VU1's, was woken too late, or began
+    /// late because the picture before was late.
+    main_late: u64 = 0
+    drawing_late: u64 = 0
+    vu1_late: u64 = 0
+    woken_late: u64 = 0
+    after_late: u64 = 0
+    main: u64 = 0
+    main_most: u64 = 0
+    waited: u64 = 0
+    drawing: u64 = 0
+    drawing_most: u64 = 0
+    /// As they stood at the last picture, and the others at the beginning of the second.
+    waited_before: u64 = 0
+    drawing_before: u64 = 0
+    worker_before: u64 = 0
+    card_before: u64 = 0
+    cores_before: [u64; 2] = [0; 2]
+    vu1_waited: u64 = 0
+    vu1_waited_before: u64 = 0
+    vu1_before: [u64; 3] = [0; 3]
+    /// Whether the last picture was late, and by how much this one began too late.
+    was_late: bool = false
+    behind: u64 = 0
+}
+fn tenths(ns: u64) -> str { "${ns / 1000000}.${ns / 100000 % 10}" }
+fn share(part: u64, all: u64) -> str { "${if all == 0 { 0 } else { part * 100 / all }}% on slow cores" }
+
+/// Adds the picture that took `span` until now, and says what the last second was made of.
+@overflow(wrap)
+fn Second.picture(mut s: Second, m: Machine, span: u64, period: u64, late: bool) needs { std.Unsafe, Window, std.sys.Stdio } {
+    let d = m.gs.did
+    let for_vu1 = m.vu.away.waited - s.vu1_waited_before
+    s.vu1_waited_before = m.vu.away.waited
+    s.vu1_waited += for_vu1
+    let waited = d.waited - s.waited_before
+    let drawing = d.drawing - s.drawing_before
+    s.waited_before = d.waited
+    s.drawing_before = d.drawing
+    let own = if span > waited + for_vu1 { span - waited - for_vu1 } else { 0 }
+    s.pictures += 1
+    s.main += own
+    s.waited += waited
+    s.drawing += drawing
+    if own > s.main_most { s.main_most = own }
+    if drawing > s.drawing_most { s.drawing_most = drawing }
+    if late {
+        if own > period { s.main_late += 1 } else if span > period && for_vu1 > waited { s.vu1_late += 1 } else if span > period { s.drawing_late += 1 } else if s.was_late { s.after_late += 1 } else { s.woken_late += 1 }
+    }
+    s.was_late = late
+    if s.pictures * period < 1000000000 { return }
+    let n = s.pictures
+    let c = Window.cores()
+    let v = m.vu1_worked()
+    let all = s.main_late + s.drawing_late + s.vu1_late + s.woken_late + s.after_late
+    std.sys.Stdio.eprintln("second ${s.number}: $n pictures, $all late (main ${s.main_late}, drawing ${s.drawing_late}, VU1 ${s.vu1_late}, woken ${s.woken_late}, after a late one ${s.after_late}) | main ${tenths(s.main / n)} ms, most ${tenths(s.main_most)}, waited ${tenths(s.waited / n)} and for VU1 ${tenths(s.vu1_waited / n)}, ${share(c >> 32, c & 0xffffffff)} | VU1 ${tenths((v[0] - s.vu1_before[0]) / n)}, ${share(v[1] - s.vu1_before[1], v[2] - s.vu1_before[2])} | drawing ${tenths(s.drawing / n)}, most ${tenths(s.drawing_most)}, ${share(d.drawing_cores[0] - s.cores_before[0], d.drawing_cores[1] - s.cores_before[1])} | card's worker ${tenths((d.worker - s.worker_before) / n)} | card ${tenths((d.card - s.card_before) / n)} | lifted ${m.gs.lifts} times")
+    s = Second { number: s.number + 1, waited_before: d.waited, drawing_before: d.drawing, worker_before: d.worker, card_before: d.card, cores_before: d.drawing_cores, vu1_waited_before: s.vu1_waited_before, vu1_before: v, was_late: late }
 }
 /// Whether the thread was on fast cores, for the line at the end. Empty where nobody can say.
 fn slow_line() -> str needs { Window } {
@@ -240,12 +320,12 @@ fn slow_line() -> str needs { Window } {
 
 /// Waits for the time of the next picture, then takes the buttons as they are now.
 @overflow(wrap)
-pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory: u64) needs { std.Unsafe, Window, std.sys.Stdio } {
+pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory: u64) needs { std.Unsafe, Host, Window, std.sys.Stdio } {
     let general = if m.gs.card { card_general(memory) } else { 0 }
     // A picture lasts as long as the console's field, and the program can change that.
     let changed = s.period != m.video.period()
     s.period = m.video.period()
-    if s.due == 0 || changed { begin_playing(s.period) }
+    if s.due == 0 || changed { m.begin_playing(s.period) }
     if s.due == 0 { s.due = std.perf.now_ns() }
     let pretend = s.rest_at != 0 && s.pictures == s.rest_at
     if pretend || Window.away() != 0 {
@@ -255,13 +335,18 @@ pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory
             Window.sleep(1000000000)
         }
         while Window.away() != 0 && Window.closing() == 0 { Window.sleep(20000000) }
-        begin_playing(s.period)
+        m.begin_playing(s.period)
         s.due = std.perf.now_ns() + s.period
     }
     let now = std.perf.now_ns()
     if m.gs.left_out != s.left_out {
         s.left_out = m.gs.left_out
         s.behind = true
+    }
+    if s.seconds is .Some(x) && s.pictures > 0 {
+        let y = x
+        y.picture(m, now - s.begun, s.period, now > s.due)
+        s.seconds = .Some(y)
     }
     if now > s.due {
         if s.pictures > 0 {
@@ -287,6 +372,7 @@ pub fn Machine.await_picture(mut m: Machine, mut s: Show, recorded: bool, memory
     s.helped = general != s.general
     s.general = general
     s.begun = std.perf.now_ns()
+    if m.gs.pace.group == 2 { Window.interval(s.period) }
     s.waited = m.gs.waited
     m.spent_go_on()
 }

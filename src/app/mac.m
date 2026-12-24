@@ -359,6 +359,60 @@ uint64_t bcsx2_app_buttons(void) {
 // The game waits while its window is minimised or the app is hidden.
 int32_t bcsx2_app_away(void) { return atomic_load(&away); }
 
+// How much of each picture's time the calling thread needs.
+static int32_t promise(uint64_t period_ns) {
+  mach_timebase_info_data_t b;
+  mach_timebase_info(&b);
+  double ticks = (double)b.denom / b.numer;
+  thread_time_constraint_policy_data_t p = { (uint32_t)(period_ns * ticks), (uint32_t)(8e6 * ticks), (uint32_t)(14e6 * ticks), 1 };
+  return thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+}
+
+// Threads that work on the same picture can say so: a workgroup with a deadline, as programs for sound use it. Then macOS
+// gives all of them what they need until then, and nobody has to stay awake for it. The calls are looked up, because they
+// are only there since macOS 11.
+static void *group;
+static _Thread_local bool member;
+static _Thread_local uint64_t token[8];   // os_workgroup_join_token_s has 40 bytes
+static void leave_group(void) {
+  void (*leave)(void *, void *) = (void (*)(void *, void *))dlsym(RTLD_DEFAULT, "os_workgroup_leave");
+  if (member && leave) leave(group, token);
+  member = false;
+}
+// For each thread that works with the console's, itself included: 1 only promises its share of a picture, 2 also joins the
+// group. 0 when that worked.
+int32_t bcsx2_app_join(uint64_t period_ns, int32_t how) {
+  int32_t refused = promise(period_ns);
+  if (how < 2 || member) return refused;
+  if (!group) {   // the console's thread comes first
+    void *(*create)(const char *, uint32_t, void *) = (void *(*)(const char *, uint32_t, void *))dlsym(RTLD_DEFAULT, "AudioWorkIntervalCreate");
+    if (create) group = create("bcsx2.picture", 32, NULL);   // OS_CLOCK_MACH_ABSOLUTE_TIME
+  }
+  int (*join)(void *, void *) = (int (*)(void *, void *))dlsym(RTLD_DEFAULT, "os_workgroup_join");
+  if (!group || !join) return -1;
+  int error = join(group, token);
+  member = error == 0;
+  return error;
+}
+// The work for a picture begins and has to be done in so many nanoseconds, or it is done, with 0. For the console's thread.
+void bcsx2_app_interval(uint64_t ns) {
+  static int (*start)(void *, uint64_t, uint64_t, void *), (*finish)(void *, void *);
+  static bool open;
+  if (!member) return;
+  if (!start) {
+    start = (int (*)(void *, uint64_t, uint64_t, void *))dlsym(RTLD_DEFAULT, "os_workgroup_interval_start");
+    finish = (int (*)(void *, void *))dlsym(RTLD_DEFAULT, "os_workgroup_interval_finish");
+    if (!start || !finish) { member = false; return; }
+  }
+  if (open) finish(group, NULL);
+  open = false;
+  if (ns == 0) return;
+  mach_timebase_info_data_t b;
+  mach_timebase_info(&b);
+  uint64_t now = mach_absolute_time();
+  open = start(group, now, now + ns * b.denom / b.numer, NULL) == 0;
+}
+
 // The game begins, or goes on after a rest. For the console's own thread, and the order counts: first the activity, then
 // how much of each picture's time this thread needs. The other way round, or with the activity asked for on another
 // thread, macOS put this one on slow cores in about 130 of the first 200 pictures.
@@ -366,11 +420,7 @@ int32_t bcsx2_app_punctual(uint64_t period_ns) {
   @autoreleasepool {
     if (!activity) activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"A game runs"];
   }
-  mach_timebase_info_data_t b;
-  mach_timebase_info(&b);
-  double ticks = (double)b.denom / b.numer;
-  thread_time_constraint_policy_data_t p = { (uint32_t)(period_ns * ticks), (uint32_t)(8e6 * ticks), (uint32_t)(14e6 * ticks), 1 };
-  int32_t refused = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+  int32_t refused = promise(period_ns);
   worked = slow = 0;
   atomic_store(&resting, false);
   return refused;
@@ -378,6 +428,8 @@ int32_t bcsx2_app_punctual(uint64_t period_ns) {
 // The game waits or has ended. Gives back what `punctual` asked for, on the same thread.
 void bcsx2_app_rest(void) {
   atomic_store(&resting, true);
+  bcsx2_app_interval(0);
+  leave_group();
   thread_standard_policy_data_t p = { 0 };
   thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_STANDARD_POLICY, (thread_policy_t)&p, THREAD_STANDARD_POLICY_COUNT);
   @autoreleasepool {
@@ -400,6 +452,19 @@ static int count_now(struct counts *to) {
     if (!ask || sysctlbyname("hw.nperflevels", &kinds, &n, NULL, 0) || kinds < 2 || kinds > KINDS) kinds = -1;
   }
   return kinds > 0 && !ask(4, to, sizeof *to * (size_t)kinds) ? kinds : 0;
+}
+// What the calling thread has worked since it last asked: microseconds on slow cores from bit 32 on, and on all of them below.
+uint64_t bcsx2_app_cores(void) {
+  static _Thread_local struct counts last[KINDS];
+  struct counts here[KINDS] = { 0 };
+  int kinds = count_now(here);
+  mach_timebase_info_data_t b;
+  mach_timebase_info(&b);
+  uint64_t part[2] = { 0, 0 };
+  for (int i = 0; i < kinds; i++) part[i > 0] += here[i].user + here[i].system - last[i].user - last[i].system;
+  memcpy(last, here, sizeof last);
+  uint64_t us = b.denom * 1000ull;
+  return (part[1] * b.numer / us) << 32 | ((part[0] + part[1]) * b.numer / us & 0xffffffff);
 }
 // Around the work for one picture.
 void bcsx2_app_work_begins(void) { if (quiet && worked < FIRST) counting = count_now(before) > 0; }

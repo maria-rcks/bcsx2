@@ -27,6 +27,10 @@ const V_READY: u64 = 2432
 /// For `--counts-to`: nanoseconds, visits, interpreted instructions and blocks.
 const V_COUNTS: u64 = 2560
 const V_JOB: u64 = 2688
+/// For a window: how the thread shares each picture's time, how long that is, and how often this was said. And what it worked, in
+/// nanoseconds, with the microseconds on slow cores and on all.
+const V_SHARES: u64 = 2816
+const V_WORKED: u64 = 2944
 const V_UNIT: u64 = 0x1000
 /// The memory for data that come while a program runs, and which fields of each quadword did.
 const V_BESIDE: u64 = 0x4000
@@ -69,6 +73,8 @@ const VU1_STEP: u64 = 512
     gone: u32 = 0
     /// How often a program had to run again.
     pub recalls: u64 = 0
+    /// Nanoseconds that the main thread waited to know more, when somebody counts.
+    pub waited: u64 = 0
     /// The code memory has changed since the unit last ran on the main thread.
     changed: bool = false
 }
@@ -85,7 +91,7 @@ pub fn vu1_open(count: bool) -> u64 needs { std.Unsafe, Host } {
 // ---- The other thread
 
 /// Runs programs of VU1 until the room is closed. `mem` is the console's memory.
-pub fn vu1_work(room: u64, mem: Mem, pace: Sharing) needs { CoresMac, std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
+pub fn vu1_work(room: u64, mem: Mem, pace: Sharing) needs { CoresMac, Window, std.Unsafe, Host, Signals, CacheLinux, CacheMac } {
     if room == 0 { return }
     take_quality(pace.vu1)
     // Only its VU1 is ever used, with machine code of its own.
@@ -95,11 +101,30 @@ pub fn vu1_work(room: u64, mem: Mem, pace: Sharing) needs { CoresMac, std.Unsafe
     if !able { return }
     w.gs.tally.on = peek32(room + V_COUNTS + 64) != 0
     let done: u64 = 0
+    let heard: u32 = 0
+    let worked: u64 = 0
+    let jobs: u64 = 0
     while true {
         let job = front_next(room, done, pace.vu1_spin)
         if job == done { break }
-        let begun = w.gs.tally.clock()
+        let said = seen(room + V_SHARES + 16)
+        if said != heard {
+            heard = said
+            let _ = Window.join(peek64(room + V_SHARES + 8), peek32(room + V_SHARES).to_i32())
+        }
+        let begun = std.perf.now_ns()
         w.vu1_job(room)
+        if pace.log {
+            worked += std.perf.now_ns() - begun
+            jobs += 1
+            // Asking for the cores takes longer than this, so not each time.
+            if (jobs & 255) == 0 {
+                let c = Window.cores()
+                poke64(room + V_WORKED + 8, peek64(room + V_WORKED + 8) + (c >> 32))
+                poke64(room + V_WORKED + 16, peek64(room + V_WORKED + 16) + (c & 0xffffffff))
+            }
+            poke64(room + V_WORKED, worked)
+        }
         w.gs.tally.since(T_VU1, begun)
         if w.gs.tally.on { for (i, x) in [(0u64, w.gs.tally.n[T_VU1]), (8u64, w.vu.native.entered), (16u64, w.vu.native.interpreted), (24u64, w.vu_block_count())] { poke64(room + V_COUNTS + i, x) } }
         done = job
@@ -185,6 +210,19 @@ pub fn Machine.vu1_lead(mut m: Machine, room: u64) needs { std.Unsafe } {
     while seen(room + V_READY) == 0 {}
     if seen(room + V_READY) == 1 { m.vu.away.room = room }
 }
+/// The thread promises its share of each picture's time too, from its next program on.
+pub fn Machine.vu1_shares(m: Machine, how: u32, period: u64) needs { std.Unsafe } {
+    let at = m.vu.away.room + V_SHARES
+    if m.vu.away.room == 0 { return }
+    poke32(at, how)
+    poke64(at + 8, period)
+    show(at + 16, peek32(at + 16) + 1)
+}
+/// What the thread worked so far, in nanoseconds, and the microseconds on slow cores and on all.
+pub fn Machine.vu1_worked(m: Machine) -> [u64; 3] needs { std.Unsafe } {
+    let at = m.vu.away.room + V_WORKED
+    if m.vu.away.room == 0 { [0; 3] } else { [peek64(at), peek64(at + 8), peek64(at + 16)] }
+}
 /// The thread has nothing more to do. What it counted goes to the rest.
 pub fn Machine.vu1_lead_no_more(mut m: Machine) needs { std.Unsafe, Host } {
     m.vu1_recall(m.cpu.cycles)
@@ -233,12 +271,15 @@ fn Machine.vu1_next(mut m: Machine, until: u64) -> Option<u64> needs { std.Unsaf
     let begun: u64 = 0
     while m.vu.away.next == m.vu.away.noted {
         if m.vu.away.reached != 0 && m.vu.away.reached + m.vu.away.later >= until { break }
-        if begun == 0 { begun = m.gs.tally.clock() }
+        if begun == 0 { begun = if m.gs.pace.log || m.gs.tally.on { std.perf.now_ns() } else { 1 } }
         // In this order, so that no note before `reached` is missed.
         m.vu.away.reached = seen_far(m.vu.away.room + V_REACHED)
         m.vu.away.noted = seen_far(m.vu.away.room + V_NOTED)
     }
-    if begun != 0 { m.gs.tally.since(T_WAIT_VU1, begun) }
+    if begun > 1 {
+        m.gs.tally.since(T_WAIT_VU1, begun)
+        m.vu.away.waited += std.perf.now_ns() - begun
+    }
     if m.vu.away.next == m.vu.away.noted { return .None }
     .Some(peek64(m.vu.away.room + V_NOTES + m.vu.away.next + 8) + m.vu.away.later)
 }

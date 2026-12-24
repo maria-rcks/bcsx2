@@ -1,9 +1,12 @@
 /// How the threads share the processor's cores: how long each spins before it sleeps, how much work is handed over at once, and
 /// which of them may run on slow cores.
 ///
-/// On an Apple M2 every fast core that is busy lowers the clock of the others, also when it only looks for work. Measured in a fight of
-/// a game, with a loop that only counts: with the card's worker on a slow core and short looks, the main thread ran 10% faster.
-/// So the defaults are what was best there. Only the class `background` keeps a thread off the fast cores for sure.
+/// On an Apple M2 every fast core that is busy lowers the clock of the others. Measured in a fight of a game, with a loop that only
+/// counts: with the card's worker on a slow core, the main thread ran 10% faster. Only the class `background` keeps a thread off the
+/// fast cores for sure.
+///
+/// But a thread that sleeps and wakes often gets a slow core or a low clock. In a window, on battery and with low power mode on, the
+/// same fight ran at half speed with short looks (`spin=500`) and at full speed with long ones. So the default is long.
 namespace bcsx2
 
 @target(os: "macos")
@@ -17,7 +20,7 @@ pub shareable extern service CoresMac {
 
 @derive(Copy) pub struct Sharing {
     /// How often a thread without work looks for some before it sleeps.
-    pub spin: u32 = 500
+    pub spin: u32 = 20000
     /// So many bytes of the stream are written before the drawing thread hears of them, and it lays out so many orders before the
     /// card's worker does. A power of two.
     pub batch: u64 = 65536
@@ -27,9 +30,8 @@ pub shareable extern service CoresMac {
     /// The quality of service of VU1's thread, the drawing thread, the card's worker and the builder of pipelines, or 0 for what
     /// they have.
     pub vu1: u32 = 0
-    /// How often VU1's thread looks for the next program before it sleeps. It has hundreds in a picture, and waking it costs the main
-    /// thread more than a look costs the clock.
-    pub vu1_spin: u32 = 4000
+    /// How often VU1's thread looks for the next program before it sleeps. It has hundreds in a picture, so it would wake as often.
+    pub vu1_spin: u32 = 20000
     /// VU1 has no thread of its own.
     pub vu1_stays: bool = false
     pub drawing: u32 = 0
@@ -37,6 +39,11 @@ pub shareable extern service CoresMac {
     /// A picture that is through so many microseconds after the console was makes the card's worker late. See `GsPort.look_after`.
     pub late: u32 = 4000
     pub builder: u32 = 0
+    /// In a window: 1, the drawing thread and VU1's promise macOS their share of a picture's time as the console's does. 2, all also join a
+    /// workgroup with a deadline for each picture.
+    pub group: u32 = 0
+    /// The drawing thread counts on which cores it was.
+    pub log: bool = false
 }
 
 /// When the processor's cores draw, all of them are busy anyway, and what counts is that they begin soon.
@@ -89,6 +96,10 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
             "card" => {
                 p.card = class
                 class != 0
+            }
+            "group" => {
+                p.group = if value == "time" { 1 } else if value == "work" { 2 } else { 0 }
+                value == "none" || p.group != 0
             }
             "builder" => {
                 p.builder = class

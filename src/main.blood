@@ -34,7 +34,7 @@ const HELP: str = """
       --rest-at N  after N pictures in the window, wait for a second as if it were minimised
       --mute       begin without sound, which the menu can turn on
       --metal      let the graphics card draw, on a Mac. In a window it does anyway, and the menu changes it
-      --pace LIST  for measuring: spin=N,batch=BYTES,orders=N,commits=few|many,late=US,vu1spin=N,vu1=CLASS|off,drawing=CLASS,card=CLASS,builder=CLASS
+      --pace LIST  for measuring: spin=N,batch=BYTES,orders=N,commits=few|many,late=US,group=none|time|work,vu1spin=N,vu1=CLASS|off,drawing=CLASS,card=CLASS,builder=CLASS
       --one-thread keep all of the graphics' preparation on the main thread
       --hands N    let the processor draw, with N more cores. 3 without it
       --scale N    with the graphics card: draw 2 or 3 times as fine
@@ -277,7 +277,8 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
     let until = m.cpu.cycles + o.seconds * 60 * Video {}.field
     let rows: Vec<SpentRow> = []
     let counts = tally_head()
-    let show = Show { on: o.window && o.window_from == 0, rest_at: o.rest_at }
+    let show = Show { on: o.window && o.window_from == 0, rest_at: o.rest_at, seconds: if o.window && o.log { .Some(Second {}) } else { .None } }
+    let pace = Sharing { log: o.window && o.log, ..o.pace }
     let shown_since = begun
     let by_card = false
     let scale: u32 = 1
@@ -321,10 +322,10 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
         let d = fork { team_work(team, vram, 3, hands) }
         let e = fork { team_work(team, vram, 4, hands) }
         let f = fork { team_work(team, vram, 5, hands) }
-        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory, o.cache, o.pace) }
-        let h = fork { front_work(pipe, vram, o.pace) }
-        let i = fork { vu1_work(room, mem, o.pace) }
-        m.gs.pace = o.pace
+        let g = fork { card_work(if memory == 0 { 0 } else { desk }, vram, memory, o.cache, pace) }
+        let h = fork { front_work(pipe, vram, pace) }
+        let i = fork { vu1_work(room, mem, pace) }
+        m.gs.pace = pace
         if pipe != 0 { m.gs.lead(pipe) }
         m.vu1_lead(room)
         // In a window `follow_menu` lets the card go on as soon as it is open, which is before the first picture.
@@ -362,6 +363,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
             if show.on {
                 m.show(mut show)
                 Window.work_ends()
+                if pace.group == 2 { Window.interval(0) }
                 if show.pictures <= o.first { firsts = "$firsts${m.first_line(show, memory)}" }
             }
             if m.spent.on { rows.push(m.spent_row(fields)) }

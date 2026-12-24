@@ -77,6 +77,8 @@ const CARD_BEHIND: u64 = CARD + 136
 /// For `--counts-to`: whether the worker counts, and the nanoseconds of `time_to_count` there, once a picture.
 const CARD_COUNTS: u64 = CARD + 144
 const CARD_COUNTED: u64 = CARD + 152
+/// The nanoseconds that the card itself worked, as of the last picture.
+const CARD_NS: u64 = CARD + 168
 /// Where the order that ends a picture has the time when the console did.
 const ENDED_AT: u64 = 376
 /// Somebody wants the card. It isn't opened before.
@@ -406,6 +408,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) ne
                 card_ended(team, at, pace)
                 card.wait_for_picture()
                 show(team + WRITTEN, pictured)
+                poke64(team + CARD_NS, card.count.ns)
                 for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, std.perf.now_ns() - begun - idle)] { poke64(team + CARD_DID + i, x) }
                 pictured = done + 1
                 // Now the shown picture before this one is done. Its time and that of those left out before it:
@@ -426,6 +429,7 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64, pace: Sharing) ne
                 card.wait_for_picture()
                 card.pictured = card.count.commits
                 show(team + WRITTEN, pictured)
+                poke64(team + CARD_NS, card.count.ns)
                 for (i, x) in [(0u64, card.count.passes), (8u64, card.count.commits), (16u64, std.perf.now_ns() - begun - idle)] { poke64(team + CARD_DID + i, x) }
                 pictured = done + 1
             } else if peek32(at) == SPREAD {
@@ -497,7 +501,11 @@ fn card_ended(team: u64, at: u64, pace: Sharing) needs { std.Unsafe } {
     let behind = micros() - peek32(at + ENDED_AT)
     let counted = behind.to_u64()
     poke64(team + CARD_BEHIND, peek64(team + CARD_BEHIND) + behind.to_u64())
-    if peek32(team + CARD_COUNTS) != 0 { poke64(team + CARD_COUNTED, peek64(team + CARD_COUNTED) + time_to_count(mut counted)) }
+    if peek32(team + CARD_COUNTS) != 0 {
+        poke64(team + CARD_COUNTED, peek64(team + CARD_COUNTED) + time_to_count(mut counted))
+        // Without a use for the result, the compiler leaves out the loop.
+        poke64(team + CARD_COUNTED + 8, counted)
+    }
     if behind > pace.late { show(team + CARD_LATE, peek32(team + CARD_LATE) + 1) }
 }
 /// The console's picture is over. One that is shown ends with that, and any other ends here, so that what it brought gets to the card.
