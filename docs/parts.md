@@ -93,3 +93,5 @@ Needed: Blood 0.0.22, clang, lld, and ps2dev 2.0.0 for its samples. For the arm6
 | `tools/build-mac.sh DIR FILE.elf...` | a folder for a Mac with a script that links it and runs both |
 
 What passes today has to go on passing. Write down in ORIGINS.md whatever you read. The source of GPL emulators stays closed.
+
+**Where the time goes:** `bcsx2 --sample FILE --sample-from N --sample-to N` looks a thousand times in a second where the console's thread is, between these two pictures, and needs no tool of the system for it. The file has the samples by part of the translated code and by function, then the 40 places that were hit most, and how many samples were missed. A place next to a slow instruction gets too many of them: on an M2, changes of the float mode seemed to cost 1.5 ms of a picture, and leaving them out saved half a millisecond. So a part's sum says more than one address, and only a run before and after says what a change brought.

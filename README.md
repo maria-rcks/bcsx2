@@ -5,7 +5,9 @@
 
 A PlayStation 2 emulator written in [Blood](https://blood-lang.org), for Macs with Apple silicon and for Linux. It needs no BIOS and contains none, and no games.
 
-Early work. A free 2D game, SuperTux, plays from its disc with sound and controller. No commercial game runs yet.
+Early work. The first commercial 3D game plays at full speed on an M2 Mac, with a late picture now and then. Others are untested, and many will need something that is still missing: bcsx2 then says what. The free SuperTux plays too.
+
+On a Mac, `bcsx2.app` keeps your games in a library with covers. It starts them from disc images that you made of your own discs.
 
 ## How much faster
 
