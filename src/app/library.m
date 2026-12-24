@@ -9,9 +9,11 @@
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <objc/runtime.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 enum { WAY_BACK = 0, QUIT = 70 };                       // how a game ends: main.blood
 enum { COVER_WIDE = 360, COVER_HIGH = 504 };            // a cover's pixels, 5 to 7
@@ -419,9 +421,10 @@ static NSToolbarItemIdentifier const ADD = @"add", FIND = @"find";
   grid.allowsEmptySelection = YES;
   grid.backgroundColors = @[ NSColor.clearColor ];
   grid.accessibilityLabel = @"Games";
-  [grid registerClass:LibraryItem.class forItemWithIdentifier:@"game"];
   __weak LibraryHost *me = self;
   grid.collectionViewLayout = [[NSCollectionViewCompositionalLayout alloc] initWithSectionProvider:^NSCollectionLayoutSection *(NSInteger s, id<NSCollectionLayoutEnvironment> around) { return [me sectionFor:around.container.effectiveContentSize.width]; }];
+  // After the layout: with a new one, the grid forgets what was registered.
+  [grid registerClass:LibraryItem.class forItemWithIdentifier:@"game"];
   source = [[NSCollectionViewDiffableDataSource alloc] initWithCollectionView:grid itemProvider:^NSCollectionViewItem *(NSCollectionView *v, NSIndexPath *at, NSNumber *number) {
     LibraryItem *item = [v makeItemWithIdentifier:@"game" forIndexPath:at];
     LibraryTile *tile = (LibraryTile *)item.view;
@@ -962,6 +965,14 @@ static NSString *text_of(const uint8_t *text, uint64_t len) { return [[NSString 
 // For a test: what went wrong, in words.
 static void say_why(NSException *x) {
   fprintf(stderr, "EXCEPTION %s: %s\n%s\n", x.name.UTF8String, x.reason.UTF8String, [x.callStackSymbols componentsJoinedByString:@"\n"].UTF8String);
+  _exit(3);
+}
+// What is thrown while AppKit lays out or draws never gets that far: it catches it and stops the program without a word.
+static void say_why_instead(id me, SEL what, NSException *x) { say_why(x); }
+static void name_exceptions(void) {
+  NSSetUncaughtExceptionHandler(say_why);
+  Method m = class_getClassMethod(NSApplication.class, NSSelectorFromString(@"_crashOnException:"));
+  if (m) method_setImplementation(m, (IMP)say_why_instead);
 }
 
 int32_t bcsx2_library_disc_inside(void) { @autoreleasepool { return [NSBundle.mainBundle pathForResource:@"start" ofType:@"iso"] != nil; } }
@@ -973,7 +984,7 @@ void bcsx2_library_run(const char *folder, const char *png, int32_t look, int32_
     if (png[0]) picture = [NSURL fileURLWithPath:[NSString stringWithUTF8String:png]].path;
     trial = tried;
     hushed = picture || trial;
-    if (hushed) NSSetUncaughtExceptionHandler(say_why);
+    if (hushed) name_exceptions();
     covers = [NSCache new];
     covers.totalCostLimit = 64 << 20;
     makers = [NSOperationQueue new];

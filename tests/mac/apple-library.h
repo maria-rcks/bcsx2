@@ -48,6 +48,7 @@ typedef enum : NSUInteger { NSUTF8StringEncoding = 4 } NSStringEncoding;
 @interface NSBundle (More) @property (readonly) NSURL *executableURL; @end
 @interface NSException : NSObject @property (readonly) NSString *name, *reason; @property (readonly) NSArray<NSString *> *callStackSymbols; @end
 typedef void NSUncaughtExceptionHandler(NSException *); void NSSetUncaughtExceptionHandler(NSUncaughtExceptionHandler *);
+typedef void (*IMP)(void); typedef struct objc_method *Method; Method class_getClassMethod(Class, SEL); IMP method_setImplementation(Method, IMP);
 typedef NSString *NSNotificationName;
 @interface NSNotification (More) @property (readonly) id object; @property (readonly) NSDictionary *userInfo; @end
 @interface NSNotificationCenter : NSObject @property (class, readonly) NSNotificationCenter *defaultCenter; - (void)addObserver:(id)o selector:(SEL)s name:(NSNotificationName)n object:(id)x; @end
