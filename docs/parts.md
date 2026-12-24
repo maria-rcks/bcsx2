@@ -15,6 +15,7 @@
 | Something that isn't there yet | `m.miss("gs.psm 1b")`. Names of libraries, modules and devices and numbers only. **Never the program's data, its text or the names of its files:** players see this on a page (`src/wants.blood`, "What's Missing" in the menu, `--page FILE`, `--log`) and may pass it on. Kernel functions are `ee.kernel.HEX` and `iop.LIBRARY.NUMBER`, which the page turns into names |
 | A program that stops by a mistake | set `m.fault` to the reason in plain words, beside `m.stopped = true` |
 | A register that changes with time alone, such as a counter | Set `m.unsteady = true` when it is read. Loops that only wait are skipped to the next event, unless they read such a register. Everything else that a program can wait for has to change in an event |
+| Work that is done ahead, or on another thread | How far it is may never decide whether or when an event is planned, since that changes the console's time. VU1's next packet is only planned once it is due before the main processor's next stop (`vu1_known`). `--counts-to` has to be the same in every run and with `--one-thread` |
 | Something that a read or a kernel call changes, such as a queue that gets shorter | Set `m.quiet = false`. A loop with calls in it is skipped too, once a whole round of it left everything as it was (`waits_far` in `src/jit/idle.blood`), and this says that it didn't |
 | Following a program | `if m.trace { m.note("...") }`, printed with `--trace` |
 

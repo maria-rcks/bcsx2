@@ -623,6 +623,8 @@ fn Machine.vif_go_on(mut m: Machine, which: u32) -> bool needs { std.Unsafe, Hos
 /// The command can't go on now. It is tried again when the program ends, and from time to time.
 fn Machine.vif_waits(mut m: Machine, which: u32) {
     m.vu.vif[(which & 1).to_u64()].waits = true
+    // The end of VU1's program wakes its interface by itself.
+    if which == 1 && m.vu.unit[1].running { return }
     if !m.planned(.Vu) { m.plan(.Vu, SLICE) }
 }
 

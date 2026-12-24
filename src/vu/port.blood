@@ -122,7 +122,11 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
     // The end of a program may start the next one, and that may go to the thread again.
     while m.vu.unit[1].running && !m.vu.away.on {
         if m.vu.due != 0 {
-            if m.vu.due > until { return m.vu_look_at(m.vu.due) }
+            // One that stays near plans that itself. For others `vu1_known` does, in time.
+            if m.vu.due > until {
+                if m.vu.late != 0 { m.vu_look_at(m.vu.due) }
+                return
+            }
             let kicks = m.vu.kicks
             let ends = m.vu.ends
             m.vu_nothing_due()
@@ -194,7 +198,7 @@ pub fn Machine.vu1_known(mut m: Machine, until: u64) -> u64 needs { std.Unsafe, 
     let was = m.spend(SPENT_VU)
     if m.vu.away.on { if m.vu1_next(until) is .Some(at) { m.vu_look_at(at) } } else {
         if m.vu.due == 0 && m.vu.unit[1].time <= until { m.vu1_go(until + VU1_AHEAD) }
-        if m.vu.due != 0 { m.vu_look_at(m.vu.due) }
+        if m.vu.due != 0 && m.vu.due <= until { m.vu_look_at(m.vu.due) }
     }
     let _ = m.spend(was)
     if m.queue.first < until { m.queue.first } else { until }

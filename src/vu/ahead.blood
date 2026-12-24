@@ -267,7 +267,8 @@ fn Machine.vu1_give(mut m: Machine, until: u64, begins: bool, changed: bool) nee
     front_wake(room)
 }
 
-/// The time of the next note, once it is sure that there is none before it, or `.None` when nothing happens up to `until`.
+/// The time of the next note, or `.None` when nothing happens up to `until`. A later one that is known already isn't told: how much
+/// is known depends on which thread is faster, and nothing on the console may.
 @overflow(wrap)
 fn Machine.vu1_next(mut m: Machine, until: u64) -> Option<u64> needs { Host, std.Unsafe } {
     let begun: u64 = 0
@@ -283,7 +284,8 @@ fn Machine.vu1_next(mut m: Machine, until: u64) -> Option<u64> needs { Host, std
         m.vu.away.waited += std.perf.now_ns() - begun
     }
     if m.vu.away.next == m.vu.away.noted { return .None }
-    .Some(peek64(m.vu.away.room + V_NOTES + m.vu.away.next + 8) + m.vu.away.later)
+    let at = peek64(m.vu.away.room + V_NOTES + m.vu.away.next + 8) + m.vu.away.later
+    if at > until { .None } else { .Some(at) }
 }
 
 /// Lets everything happen that VU1 did up to `until`.
@@ -291,7 +293,6 @@ fn Machine.vu1_next(mut m: Machine, until: u64) -> Option<u64> needs { Host, std
 fn Machine.vu1_follow(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
     while m.vu.away.on {
         let .Some(at) = m.vu1_next(until) else { return }
-        if at > until { return m.vu_look_at(at) }
         let note = m.vu.away.room + V_NOTES + m.vu.away.next
         let what = peek32(note)
         let size = peek32(note + 4)
