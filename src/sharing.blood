@@ -1,26 +1,42 @@
 /// How the threads share the processor's cores: how long each spins before it sleeps, how much work is handed over at once, and
-/// which of them may run on slow cores. For measuring on a Mac, where a busy core slows down the others.
+/// which of them may run on slow cores.
+///
+/// On an Apple M2 every fast core that is busy lowers the clock of the others, also when it only looks for work. Measured in a fight of
+/// a game, with a loop that only counts: with the card's worker on a slow core and short looks, the main thread ran 10% faster.
+/// So the defaults are what was best there. Only the class `background` keeps a thread off the fast cores for sure.
 namespace bcsx2
 
 @target(os: "macos")
-pub shareable extern service CoresMac { fn quality(class: u32, behind: i32) -> i32 = "pthread_set_qos_class_self_np" }
+pub shareable extern service CoresMac {
+    fn quality(class: u32, behind: i32) -> i32 = "pthread_set_qos_class_self_np"
+    fn this_thread() -> u64 = "pthread_self"
+    /// Lifts another thread, also one that gets no time at all right now, until the end is called with the answer.
+    fn lift(thread: u64, class: u32, behind: i32) -> u64 = "pthread_override_qos_class_start_np"
+    fn lift_ends(lift: u64) -> i32 = "pthread_override_qos_class_end_np"
+}
 
 @derive(Copy) pub struct Sharing {
     /// How often a thread without work looks for some before it sleeps.
-    pub spin: u32 = 20000
+    pub spin: u32 = 500
     /// So many bytes of the stream are written before the drawing thread hears of them, and it lays out so many orders before the
     /// card's worker does. A power of two.
-    pub batch: u64 = 4096
-    pub orders: u32 = 32
+    pub batch: u64 = 65536
+    pub orders: u32 = 512
     /// The card only gets command buffers with a finished picture, when somebody waits, or when one is full.
-    pub few: bool = false
+    pub few: bool = true
     /// The quality of service of the drawing thread, the card's worker and the builder of pipelines, or 0 for what they have.
     pub drawing: u32 = 0
-    pub card: u32 = 0
+    pub card: u32 = 0x09
+    /// A picture that is through so many microseconds after the console was makes the card's worker late. See `GsPort.look_after`.
+    pub late: u32 = 4000
     pub builder: u32 = 0
 }
 
-/// Reads `spin=2000,batch=65536,orders=512,commits=few,card=utility`. What isn't known is named in the second value.
+/// When the processor's cores draw, all of them are busy anyway, and what counts is that they begin soon.
+const BY_CORES: Sharing = Sharing { spin: 20000, batch: 4096, orders: 32 }
+@inline fn GsPort.now_shared(g: GsPort) -> Sharing { if g.card { g.pace } else { BY_CORES } }
+
+/// Reads `spin=2000,batch=4096,orders=32,commits=many,card=utility,late=8000`. What isn't known is named in the second value.
 pub fn sharing_from(text: str) -> (Sharing, str) {
     let p = Sharing {}
     let odd = ""
@@ -32,6 +48,10 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
         let good = match two[0] {
             "spin" => {
                 p.spin = number.to_u32()
+                value == "0" || number > 0
+            }
+            "late" => {
+                p.late = number.to_u32()
                 number > 0
             }
             "batch" => {
@@ -44,7 +64,7 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
             }
             "commits" => {
                 p.few = value == "few"
-                p.few
+                p.few || value == "many"
             }
             "drawing" => {
                 p.drawing = class
@@ -67,6 +87,38 @@ pub fn sharing_from(text: str) -> (Sharing, str) {
 
 /// For the thread that calls it.
 pub fn take_quality(class: u32) needs { CoresMac } { if class != 0 && std.os.target() is .MacOs { let _ = CoresMac.quality(class, 0) } }
+
+/// How often in a second the card's worker may be late, for how long it is lifted then, and to what.
+const LATE_ONCE: u64 = 1000000000
+const LIFTED: u64 = 5000000000
+const LIFTED_TO: u32 = 0x19
+
+/// macOS holds threads of the class `background` back when the slow cores are busy with something else, or the battery is low. So the
+/// drawing thread looks at the end of each picture whether the card's worker was late with one, and when that happens a second time
+/// within a second, lifts it for some seconds.
+@overflow(wrap)
+fn GsPort.look_after(mut g: GsPort) needs { std.Unsafe, CoresMac } {
+    if !g.card || g.pace.card == 0 { return }
+    let now = std.perf.now_ns()
+    g.look_around()
+    let late = seen(g.team + CARD_LATE)
+    let again = late != g.late_seen || (g.slowest - g.ended).to_i32() < 0
+    g.late_seen = late
+    if again {
+        if g.lift != 0 || now - g.late_at < LATE_ONCE {
+            g.lift_until = now + LIFTED
+            if g.lift == 0 && std.os.target() is .MacOs {
+                g.lift = CoresMac.lift(peek64(g.team + CARD_THREAD), LIFTED_TO, 0)
+                g.lifts += 1
+            }
+        }
+        g.late_at = now
+    } else if g.lift != 0 && now > g.lift_until { g.lift_no_more() }
+}
+fn GsPort.lift_no_more(mut g: GsPort) needs { CoresMac } {
+    if g.lift != 0 && std.os.target() is .MacOs { let _ = CoresMac.lift_ends(g.lift) }
+    g.lift = 0
+}
 
 /// Nanoseconds for a loop of 40,000 cycles on an Apple core: 10,000 times a XOR and a multiplication that wait for each other. It
 /// touches no memory, so only the core's clock changes it, and whether it is a fast core.

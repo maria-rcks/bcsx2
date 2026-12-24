@@ -93,7 +93,7 @@ pub struct GsPort {
     pub slowest: u32 = 0
     pub state_known: bool = false
     pub states: u32 = 0
-    pub state_used: [u32; 64] = [0; 64]
+    pub state_used: [u32; 1024] = [0; 1024]
     /// For each page, which buffer waiting primitives draw into there, and whether they read it.
     pub owner: [u32; 512] = [0; 512]
     pub read_by: [bool; 512] = [false; 512]
@@ -129,6 +129,16 @@ pub struct GsPort {
     pub pace: Sharing = Sharing {}
     /// What `time_to_count` calculates with, so that nobody can leave it out.
     counted: u64 = 1
+    /// The order that ended the last picture, whether it was shown since, and when the console was there, in microseconds.
+    pub ended: u32 = 0
+    pub showing: bool = false
+    pub field_at: u32 = 0
+    /// How often the card's worker was late, when it was last, and since when it is lifted, for how long, and how often it was.
+    pub late_seen: u32 = 0
+    pub late_at: u64 = 0
+    pub lift: u64 = 0
+    pub lift_until: u64 = 0
+    pub lifts: u32 = 0
     pub piped: u64 = 0
     pub pipe_shown: u64 = 0
     pub pipe_read: u64 = 0
@@ -171,6 +181,7 @@ pub fn GsPort.field(mut g: GsPort, n: u64) needs { std.Unsafe, Host } {
     if g.pipe == 0 && g.tally.on {
         g.tally.n[T_COUNTING_DRAWING] += time_to_count(mut g.counted)
         if g.card { for i in 0u64..3u64 { g.tally.n[T_CARD_PASSES + i] = peek64(g.team + CARD_DID + i * 8) } }
+        if g.card { g.tally.n[T_CARD_BEHIND] = peek64(g.team + CARD_BEHIND) }
     }
 }
 
