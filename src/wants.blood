@@ -130,6 +130,7 @@ fn in_words(what: str) -> (u64, str) {
         ("iop.module.kind", "a module of a kind that we don't know"), ("iop.modload.19.functions", "a module that the game wanted to read with functions of its own. We read it ourselves"),
         ("iop.disc.layer", "a disc image that is too large for one layer, but the second one wasn't found in it"), ("iop.disc.order", "an order to the disc drive that we don't know"),
         ("iop.disc.command", "a command to the disc drive that we don't know"), ("iop.exception.", "an exception on the second processor that nobody took care of"),
+        ("iop.sound.reverb", "an interrupt for an address in the memory of the sound chip's reverb. Ours only comes when a voice, a transfer or the chip's small rings get there"),
         ("iop.excepman.kind", "a function for a kind of exception that never reaches it"),
     ] { if what.starts_with(name) {
         let number = if p.len() == 4 && p[1] != "modload" { " (${p[3]})" } else if p.len() == 3 && p[1] == "exception" { " (${p[2]})" } else { "" }

@@ -41,6 +41,8 @@ pub struct Spu {
     ring: u32 = 0
     /// Halves that asked for an interrupt: bits 2 and 3 of a register.
     told: u32 = 0
+    /// An interrupt address inside a reverb's memory was seen. That is noted once.
+    in_reverb: bool = false
     /// What it plays: left and right, 16 bits each.
     pub out: std.bytes.Bytes
     /// Keep what it plays for whoever takes it.
@@ -53,6 +55,59 @@ pub fn Spu.new() -> Spu {
     Spu { ram: Vec.filled(0x100000, 0u16), cores: move cores, regs: Vec.filled(1024, 0u16), out: std.bytes.Bytes.new() }
 }
 
+/// Whether a half of the chip waits for an address.
+@inline fn Spu.armed(s: Spu) -> bool { ((s.cores[0].attr | s.cores[1].attr) & 0x40) != 0 }
+
+/// Whether one that waits has its address in the 16 bytes at `at`.
+@inline @overflow(wrap)
+fn Spu.waits_for(s: Spu, at: u32) -> bool {
+    ((s.cores[0].attr & 0x40) != 0 && s.cores[0].irq_at - at < 8) || ((s.cores[1].attr & 0x40) != 0 && s.cores[1].irq_at - at < 8)
+}
+
+/// How many samples until a voice or a small ring comes to an address that is waited for, or `SAMPLES_AHEAD` when that is
+/// further away. This way nobody has to look after every sample, and the interrupt still comes in the right one.
+const SAMPLES_AHEAD: u64 = 8
+@overflow(wrap)
+fn Spu.until_touch(s: Spu) -> u64 {
+    let first = SAMPLES_AHEAD
+    for c in 0u64..2u64 {
+        let at = s.cores[c].irq_at
+        if (s.cores[c].attr & 0x40) == 0 || at < 0x400 || at >= 0x2800 { continue }
+        let n = ((at - s.ring) & 0x1ff).to_u64() + 1
+        if n < first { first = n }
+    }
+    for c in 0u64..2u64 {
+        for i in 0u64..24u64 {
+            // The fastest that it can be, when the voice before bends it.
+            let step = s.cores[c].voices[i].pitch
+            if ((s.cores[c].pmon >> i.to_u32()) & 1) != 0 && i > 0 { step = step * 2 }
+            if step > 0x3fff { step = 0x4000 }
+            let gone = (s.cores[c].voices[i].at << 12) + s.cores[c].voices[i].part
+            if gone + step * (first.to_u32() - 1) < 28 << 12 { continue }
+            let flags = s.cores[c].voices[i].flags
+            let again = s.cores[c].voices[i].again
+            let next = s.cores[c].voices[i].next
+            let end: u32 = 28 << 12
+            loop (going: bool = true) {
+                if !going { break }
+                let n: u64 = if gone >= end { 1 } else if step == 0 { SAMPLES_AHEAD } else { ((end - gone + step - 1) / step).to_u64() + 1 }
+                if n >= first { break }
+                let block = (if (flags & 1) != 0 { again } else { next }) & 0xffff8
+                if s.waits_for(block) {
+                    first = n
+                    break
+                }
+                flags = s.ram[block.to_u64()].to_u32() >> 8
+                if (flags & 4) != 0 { again = block }
+                next = (block + 8) & 0xfffff
+                end += 28 << 12
+                continue(true)
+            }
+        }
+    }
+    first
+}
+
 /// Notes that memory from `at` on was touched, `n` steps of 16 bits.
 @inline @overflow(wrap)
 fn Spu.touch(mut s: Spu, at: u32, n: u32) {
@@ -63,7 +118,7 @@ fn Spu.touch(mut s: Spu, at: u32, n: u32) {
 @overflow(wrap)
 fn Spu.tick(mut s: Spu) {
     let ring = s.ring
-    let armed = ((s.cores[0].attr | s.cores[1].attr) & 0x40) != 0
+    let armed = s.armed()
     if armed {
         // The small rings at the start of the memory: voices 1 and 3, both mixes, and the streams.
         for c in 0u64..2u64 {
@@ -184,6 +239,22 @@ fn Machine.spu_tell(mut m: Machine) {
     if new != 0 { m.iop_raise(IRQ_SOUND) }
 }
 
+/// The reverb's reads and writes ask for an interrupt too, but no document says which of them. So ours don't, and when a
+/// program waits for an address in there, that is noted.
+fn Machine.reverb_interrupt_note(mut m: Machine) {
+    if m.iop.spu.in_reverb { return }
+    for c in 0u64..2u64 {
+        if (m.iop.spu.cores[c].attr & 0x40) == 0 { continue }
+        let at = m.iop.spu.cores[c].irq_at
+        for r in 0u64..2u64 {
+            if (m.iop.spu.cores[r].attr & 0x80) == 0 || m.iop.spu.cores[r].reverb.end <= m.iop.spu.cores[r].reverb.from { continue }
+            if at < m.iop.spu.cores[r].reverb.from || at > m.iop.spu.cores[r].reverb.end { continue }
+            m.iop.spu.in_reverb = true
+        }
+    }
+    if m.iop.spu.in_reverb { m.miss("iop.sound.reverb") }
+}
+
 @overflow(wrap)
 fn Machine.spu_due(mut m: Machine) needs { std.Unsafe, Host } {
     m.spu_catch_up()
@@ -200,8 +271,13 @@ fn Machine.spu_due(mut m: Machine) needs { std.Unsafe, Host } {
 /// stream's buffer.
 @overflow(wrap)
 fn Machine.spu_plan(mut m: Machine) {
-    let armed = ((m.iop.spu.cores[0].attr | m.iop.spu.cores[1].attr) & 0x40) != 0
-    let next = m.iop.now + SAMPLE * (if armed { 8 } else { 256 - (m.iop.spu.ring & 0xff).to_u64() })
+    let half = 256 - (m.iop.spu.ring & 0xff).to_u64()
+    let next = m.iop.now + SAMPLE * half
+    if m.iop.spu.armed() {
+        m.reverb_interrupt_note()
+        let soon = m.iop.spu.until_touch()
+        next = m.iop.spu.at + SAMPLE * (if half < soon { half } else { soon })
+    }
     for c in 0u64..2u64 {
         let until = m.iop.spu.cores[c].busy_until
         if until != 0 && until < next { next = until }
@@ -325,6 +401,12 @@ fn Machine.spu_write(mut m: Machine, p: u32, word: u32, size: u32) needs { std.U
         return m.spu_write(p + 2, word >> 16, 2)
     }
     m.spu_catch_up()
+    m.spu_put(p, word)
+    // Whatever was written can bring the next interrupt closer.
+    if m.iop.spu.armed() { m.spu_plan() }
+}
+@overflow(wrap)
+fn Machine.spu_put(mut m: Machine, p: u32, word: u32) needs { std.Unsafe, Host } {
     let x = word.to_u16()
     let r = p & 0x7fe
     m.iop.spu.regs[(r / 2).to_u64()] = x

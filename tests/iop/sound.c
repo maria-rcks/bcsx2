@@ -78,7 +78,7 @@ int _start(int argc, char **argv) {
 	play(0, 5, 0x1000, 0x1000);
 	n = count(0, AT + 3 * 16, 100);
 	SAY("a voice comes by once in every round of its loop", n == 10 || n == 11);
-	SAY("in even steps", shortest >= 448 - 16 && longest <= 448 + 16);
+	SAY("in even steps", shortest >= 448 - 1 && longest <= 448 + 1);
 	SAY("the first half of the chip asked", which == 1);
 	n = count(1, AT + 3 * 16, 100);
 	SAY("the other half sees the same memory", (n == 10 || n == 11) && which == 2);
@@ -86,7 +86,7 @@ int _start(int argc, char **argv) {
 	SAY("it comes once when nobody switches it on again", count(0, AT + 3 * 16, 100) == 1);
 	again = stream = 1;
 	n = count(0, AT, 100);
-	SAY("an address that moves on is met twice in a round", n >= 20 && n <= 22 && shortest >= 224 - 16 && longest <= 224 + 16);
+	SAY("an address that moves on is met twice in a round", n >= 20 && n <= 22 && shortest >= 224 - 1 && longest <= 224 + 1);
 	stream = 0;
 	sceSdSetParam(0 | (5 << 1) | SD_VPARAM_PITCH, 0x2000);
 	n = count(0, AT + 3 * 16, 100);
@@ -101,7 +101,7 @@ int _start(int argc, char **argv) {
 
 	// The chip writes some of its voices and mixes into small rings of 512 samples.
 	n = count(0, 0x800 + 0x100, 200);
-	SAY("the rings at the start of the memory go around 94 times a second", n >= 18 && n <= 19 && shortest >= 512 - 16 && longest <= 512 + 16);
+	SAY("the rings at the start of the memory go around 94 times a second", n >= 18 && n <= 19 && shortest >= 512 - 1 && longest <= 512 + 1);
 
 	again = 0;
 	called = 0;
