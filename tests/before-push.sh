@@ -4,7 +4,7 @@
 #        tests/before-push.sh source    only names the source as it is now, by a checksum
 # When all of it passes, out/before-push says for which source and commit. tools/build-mac.sh looks
 # there and makes no package from any other source.
-# Needs Blood 0.0.19, clang, lld, git, and for arm64 qemu-user, gcc-aarch64-linux-gnu and
+# Needs Blood 0.0.22, clang, lld, git, and for arm64 qemu-user, gcc-aarch64-linux-gnu and
 # libc6-dev-arm64-cross (the names of Debian and Ubuntu).
 # Besides ps2autotests, which is fetched, it compares the programs of ps2sdk's samples in SAMPLES (or
 # ~/samples) and bench/*.elf, as far as they are there.

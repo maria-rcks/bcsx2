@@ -1,7 +1,7 @@
 Package {
     name: "proof_pace"
     entry: "proof_pace.main"
-    toolchain: "0.0.19"
+    toolchain: "0.0.22"
     ffi: Ffi {
         symbols: [
             "nanosleep", "mach_absolute_time", "mach_wait_until", "mach_timebase_info", "mach_thread_self",

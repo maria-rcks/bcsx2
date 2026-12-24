@@ -1,7 +1,7 @@
 Package {
     name: "proof_jit"
     entry: "proof_jit.main"
-    toolchain: "0.0.19"
+    toolchain: "0.0.22"
     ffi: Ffi {
         symbols: [
             "mmap", "mprotect", "munmap", "memmove", "sigaction", "shm_open", "shm_unlink", "ftruncate", "memfd_create",

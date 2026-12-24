@@ -57,7 +57,7 @@ All parts share the namespace `bcsx2`, so two parts can't both call a type `Bloc
 
 ## Working on it
 
-Needed: Blood 0.0.19, clang, lld, and ps2dev 2.0.0 for its samples. For the arm64 half also qemu-user, `gcc-aarch64-linux-gnu` and `libc6-dev-arm64-cross`.
+Needed: Blood 0.0.22, clang, lld, and ps2dev 2.0.0 for its samples. For the arm64 half also qemu-user, `gcc-aarch64-linux-gnu` and `libc6-dev-arm64-cross`.
 
 | Command | What it does |
 |---|---|

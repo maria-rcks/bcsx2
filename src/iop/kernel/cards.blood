@@ -63,10 +63,11 @@ fn Machine.card_open(mut m: Machine, p: u64, path: str, mode: u32) -> u32 needs 
             // Making a file that is there already empties it.
             if (old.mode & M_FILE) == 0 { return err(4) }
             m.card_release(p, old.cluster)
-            old.cluster = LAST
-            old.length = 0
-            old.mode &= 0xffffff7f
-            let _ = m.card_put_entry(p, old, 0)
+            let empty = old
+            empty.cluster = LAST
+            empty.length = 0
+            empty.mode &= 0xffffff7f
+            let _ = m.card_put_entry(p, empty, 0)
             found = m.card_find(p, names)
         }
     }

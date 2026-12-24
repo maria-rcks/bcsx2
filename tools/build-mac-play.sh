@@ -4,7 +4,7 @@
 #   on the Mac: DIR/run.sh   links it, compares every field of each tape, and the last picture of each
 #               program, with what this machine drew, and times cores against card. Nothing is installed.
 #               The discs have to be SuperTux as in bench/game.sh, or Freedoom.
-# Needs blood 0.0.19 and clang here, and Apple's command line tools there. BCSX2 names a build for this
+# Needs blood 0.0.22 and clang here, and Apple's command line tools there. BCSX2 names a build for this
 # machine, or one is made. Record tapes with `bcsx2 --tape`, and only from programs that may be passed on.
 set -eu
 out=$(realpath -m "$1"); shift

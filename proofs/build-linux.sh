@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build one proof for this processor and for arm64 Linux, and run both.
-# usage: proofs/build-linux.sh NAME      needs blood 0.0.19, clang, lld, qemu-aarch64 and arm64 glibc
+# usage: proofs/build-linux.sh NAME      needs blood 0.0.22, clang, lld, qemu-aarch64 and arm64 glibc
 set -eu
 cd "$(dirname "$0")/$1"
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT

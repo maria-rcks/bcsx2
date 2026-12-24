@@ -2,7 +2,7 @@ Package {
     name: "bcsx2"
     version: "0.0.1"
     entry: "bcsx2.main"
-    toolchain: "0.0.19"
+    toolchain: "0.0.22"
     ffi: Ffi {
         symbols: ["pthread_mutex_*", "pthread_cond_*", "mmap", "pipe", "read", "write", "munmap", "mprotect", "memcpy", "memset", "memcmp", "ftruncate", "memfd_create", "__errno_location", "__error", "shm_open", "shm_unlink", "open", "openat", "pread", "lseek", "close", "fdopendir", "readdir", "closedir", "sigaction", "sigaltstack", "signal",
             "__clear_cache", "pthread_jit_write_protect_np", "pthread_set_qos_class_self_np", "pthread_self", "pthread_override_qos_class_start_np", "pthread_override_qos_class_end_np", "sys_icache_invalidate", "bcsx2_*", "@indirect",
