@@ -168,7 +168,7 @@ fn Vif.unpack(mut f: Vif, data: u64, quads: u32) -> bool needs { std.Unsafe } {
 
 /// The same for data that lies in memory in one piece: `have` bytes from `from` on, with a border
 /// between two quadwords after `border` bytes and every 16 from there. Says how many bytes it used.
-/// Only for vectors that are all read from the stream and written as they are.
+/// Only for vectors that are all read from the stream, without an addition.
 @overflow(wrap)
 fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quads: u32) -> u32 needs { std.Unsafe } {
     let cl = f.cycle & 0xff
@@ -179,6 +179,7 @@ fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quad
     let n = have / size
     if n > f.num { n = f.num }
     if n == 0 { return 0 }
+    if (f.code & 0x10000000) != 0 { return f.unpack_masked(from, n, border, data, quads) }
     let to = f.to
     let step = f.step
     let at = from
@@ -233,11 +234,73 @@ fn Vif.unpack_all(mut f: Vif, from: u64, have: u32, border: u32, data: u64, quad
     n * size
 }
 
+/// `n` vectors of that kind of which not every field is written: for each of the first four lines of a cycle, the mask says
+/// whether a field takes the data, the row, the column's value for that line, or stays. Later lines go by the fourth.
+@overflow(wrap)
+fn Vif.unpack_masked(mut f: Vif, from: u64, n: u32, border: u32, data: u64, quads: u32) -> u32 needs { std.Unsafe } {
+    let cl = f.cycle & 0xff
+    let wl = (f.cycle >> 8) & 0xff
+    let kind = (f.code >> 24) & 15
+    let size = unpack_size(f.code)
+    let unsigned = (f.code & 0x4000) != 0
+    let each = 4u32 >> (kind & 3)
+    let fields = (kind >> 2) + 1
+    let to = f.to
+    let step = f.step
+    let at = from
+    let x: [u32; 4] = f.last
+    for i in 0u32..n {
+        let there = data + (to & quads).to_u64() * 16
+        let cut = fields == 3 && (((i + 1) * size - border) & 15) == 0
+        if kind == 15 {
+            let h = peek16(at).to_u32()
+            x = [(h & 31) << 3, ((h >> 5) & 31) << 3, ((h >> 10) & 31) << 3, (h >> 15) << 7]
+        } else if each == 4 {
+            x[0] = peek32(at)
+            x[1] = if fields == 1 { x[0] } else { peek32(at + 4) }
+            x[2] = if fields < 3 { x[0] } else { peek32(at + 8) }
+            x[3] = if fields < 3 { x[1] } else if cut { 0 } else { peek32(at + 12) }
+        } else {
+            for k in 0u32..4u32 {
+                let y: u32 = 0
+                if !(k == 3 && cut) {
+                    let place = at + ((if fields == 1 { 0 } else if fields == 2 { k & 1 } else { k }) * each).to_u64()
+                    y = if each == 2 { peek16(place).to_u32() } else { peek8(place).to_u32() }
+                    if !unsigned { if each == 2 && y >= 0x8000 { y |= 0xffff0000 } else if each == 1 && y >= 0x80 { y |= 0xffffff00 } }
+                }
+                x[k.to_u64()] = y
+            }
+        }
+        let line = if step < 3 { step } else { 3 }
+        let how = (f.mask >> (line * 8)) & 0xff
+        for k in 0u64..4u64 {
+            match (how >> (k.to_u32() * 2)) & 3 {
+                0 => poke32(there + k * 4, x[k])
+                1 => poke32(there + k * 4, f.row[k])
+                2 => poke32(there + k * 4, f.col[line.to_u64()])
+                _ => {}
+            }
+        }
+        at += size.to_u64()
+        to += 1
+        step += 1
+        if step >= wl {
+            step = 0
+            to += cl - wl
+        }
+    }
+    f.last = x
+    f.to = to
+    f.step = step
+    f.num -= n
+    n * size
+}
+
 /// Whether the command that runs now is an unpacking like that.
 fn Vif.is_plain(f: Vif) -> bool {
     let wl = (f.cycle >> 8) & 0xff
     let kind = (f.code >> 24) & 15
-    f.busy && ((f.code >> 24) & 0x70) == 0x60 && wl != 0 && (f.cycle & 0xff) >= wl && (f.mode == 0 || kind == 15) && kind != 3 && kind != 7 && kind != 11
+    f.busy && ((f.code >> 24) & 0x60) == 0x60 && wl != 0 && (f.cycle & 0xff) >= wl && (f.mode == 0 || kind == 15) && kind != 3 && kind != 7 && kind != 11
 }
 
 /// Words that the interface keeps for itself: 8 quadwords, or 16 on VIF1.
