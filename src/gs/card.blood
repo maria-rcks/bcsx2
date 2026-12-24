@@ -63,6 +63,8 @@ const RESCALE: u32 = 10
 const WISH: u64 = 512
 const GRANTED: u64 = 640
 const CARD: u64 = 768
+/// Everything up to this order is in the graphics memory, or was replaced by something that is, except what is drawn.
+const WRITTEN: u64 = CARD + 72
 /// Somebody wants the card. It isn't opened before.
 const ASKED: u64 = 896
 
@@ -324,6 +326,8 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
     let known = Known { draw: Draw {}, how_sampled: 0, indexed: false }
     let begun = std.perf.now_ns()
     let idle: u64 = 0
+    // Up to where the ring was done with the last shown picture.
+    let pictured = done
     while true {
         let granted = peek32(team + GRANTED)
         let rest = std.perf.now_ns()
@@ -383,6 +387,8 @@ fn card_draw(mut card: Gpu, team: u64, vram: u64, memory: u64) needs { std.Unsaf
                 card.commit(c.arena)
                 c.new_ones = 0
                 card.wait_for_picture()
+                show(team + WRITTEN, pictured)
+                pictured = done + 1
                 // Now the shown picture before this one is done. Its time and that of those left out before it:
                 let number = peek32(at + 8)
                 if card.shown_number != card.timed_number {

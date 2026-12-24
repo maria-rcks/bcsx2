@@ -61,11 +61,25 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
     let how = g.r[0x1c]
     let bw = if straight { (how & 0x3f).to_u32() } else { 1 }
     let p = c.pages(from, bw, if straight { ((how >> 12) & 0x3ff).to_u32() } else { 15 })
-    let near: (u64, u32) = (0, 0)
+    // Which of its blocks lie in the team's room, a bit for each.
+    let apart: u32 = 0
+    let size = c.block_size()
     if g.in_use((p.0, p.1 + 16), false) {
-        // It may just have been uploaded. Then its data is still here.
-        if !straight { near = g.on_its_way(c.psm, from, if n == 256 { 16 } else { 8 }, if n == 256 { 16 } else { 2 }) }
-        if near.0 == 0 {
+        // Mostly something else in its pages is on the ring, or it was just uploaded. Neither needs a wait.
+        let known = !straight
+        let k: u32 = 0
+        while known && k < (if n == 256 { 256 / (size.0 * size.1) } else { 1 }) {
+            let block = (c.at(c.row(from, bw, ((k * size.0) >> 4) * size.1), (k * size.0) & 15) >> (c.units - 14)) & 0x3fff
+            match g.block_after(block, g.team + PALETTE_ROOM + k.to_u64() * 256) {
+                0 => known = false
+                1 => {}
+                _ => apart |= 1u32 << k
+            }
+            k += 1
+        }
+        if !known {
+            apart = 0
+            g.tally.add(if straight { T_PALETTE_ROWS } else if g.drawn_at[((from >> 5) & 511).to_u64()] != 0 { T_PALETTE_DRAWN } else { T_PALETTE_SENT }, 1)
             g.why = T_WAIT_PALETTE
             g.catch_up()
         }
@@ -83,7 +97,9 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
             x = (i & 7) | ((i >> 1) & 8)
             y = ((i >> 4) & 14) | ((i >> 3) & 1)
         }
-        let color = if near.0 != 0 { c.line_up(near.0, y * near.1 + x) } else { c.get(g.vram, c.at(c.row(from, bw, y), x)) }
+        let at = c.at(c.row(from, bw, y), x)
+        let k = if apart == 0 { 0 } else { (y / size.1) * (16 / size.0) + x / size.0 }
+        let color = if ((apart >> k) & 1) != 0 { c.get(g.team + PALETTE_ROOM + k.to_u64() * 256, at & ((1u32 << (c.units - 14)) - 1)) } else { c.get(g.vram, at) }
         let to = first + i
         if c.bits == 16 { g.clut[(to & 511).to_u64()] = color.to_u16() } else {
             g.clut[(to & 255).to_u64()] = color.to_u16()
@@ -200,9 +216,4 @@ fn GsPort.level(g: GsPort, t: Texture, level: u32, u: i32, v: i32, inside: bool)
     let u = u >> level.to_i32()
     let v = v >> level.to_i32()
     if inside { g.smooth(t, level, u, v) } else { g.texel(t, level, u >> 16, v >> 16) }
-}
-
-/// Pixel `i` of data that isn't in the graphics memory yet, for formats of 32 and 16 bits.
-@inline fn Layout.line_up(l: Layout, data: u64, i: u32) -> u32 needs { std.Unsafe } {
-    if l.bits == 16 { peek16(data + i.to_u64() * 2).to_u32() } else { peek32(data + i.to_u64() * 4) & if l.bits == 24 { 0xffffffu32 } else { 0xffffffffu32 } }
 }

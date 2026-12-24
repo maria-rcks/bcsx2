@@ -79,9 +79,13 @@ pub struct GsPort {
     /// Single pixels are only listed, with their place and coverage.
     pub listing: bool = false
     pub dots: Vec<(i32, i32, u32)> = []
-    /// Small uploads that are still on their way, for palettes: the newest is number `upload_small`.
-    pub small: [Sent; 32] = [Sent {}; 32]
-    pub upload_small: u32 = 0
+    /// The uploads on the ring that may not be in the graphics memory yet, for palettes: number `ring_first` up to `ring_uploads`,
+    /// and for each page one more than the newest that reaches it. `ring_lost` when there were too many to note.
+    pub on_ring: Vec<Sent> = []
+    pub ring_first: u32 = 0
+    pub ring_uploads: u32 = 0
+    pub ring_lost: bool = false
+    pub sent_to: [u32; 512] = [0; 512]
     /// For each page, how many orders there were when a primitive last wrote to it.
     pub drawn_at: [u32; 512] = [0; 512]
     /// Jobs on the ring so far, and how many the slowest worker has surely done.

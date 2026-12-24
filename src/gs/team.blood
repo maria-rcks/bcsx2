@@ -41,10 +41,11 @@ const SPOOL: u64 = ORDERS + 384 * 8192
 const SPOOL_SIZE: u64 = 0x1000000
 const SPOOL_MOST: u64 = 0x400000
 const UPLOADS_KEPT: u32 = 64
-/// The data of the last small uploads.
-const SMALLS: u64 = SPOOL + SPOOL_SIZE
-const SMALL: u64 = 0x1000
-const TEAM_SIZE: u64 = SMALLS + 32 * 0x1000
+/// Four blocks as they will be when the uploads on the ring are done, for palettes.
+const PALETTE_ROOM: u64 = SPOOL + SPOOL_SIZE
+const TEAM_SIZE: u64 = PALETTE_ROOM + 0x1000
+/// How many uploads are noted for palettes.
+const RING_UPLOADS: u32 = 512
 /// Orders that aren't primitives.
 const UPLOAD: u32 = 5
 const MEET: u32 = 6
@@ -210,7 +211,7 @@ pub fn GsPort.hire(mut g: GsPort, team: u64, hands: u32) needs { std.Unsafe, Hos
     // Notes about another team's ring mean nothing on this one.
     g.states = 0
     g.uploads = 0
-    g.upload_small = 0
+    g.forget_uploads()
     g.drawn_at = [0; 512]
     // What this team drew before it was dismissed is in both counts.
     for k in 0u32..hands { g.count.pixels -= peek64(team + DONE + k.to_u64() * 128 + 8) }
@@ -349,7 +350,7 @@ pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
     if g.any_busy {
         g.busy = [0; 512]
         g.any_busy = false
-        g.upload_small = 0
+        g.forget_uploads()
         g.drawn_at = [0; 512]
     }
 }
@@ -416,11 +417,7 @@ fn GsPort.send_upload(mut g: GsPort, from: u64, size: u64) -> bool needs { std.U
     let p = t.pages()
     for i in p.0..p.1 { g.busy[(i & 511).to_u64()] |= 1 }
     g.any_busy = true
-    // Every upload is remembered, but only the data of small ones.
-    let i = (g.upload_small & 31).to_u64()
-    g.small[i] = Sent { psm: t.l.psm, base: t.base, end: p.1 * 32, w: t.w, h: t.h, whole: first == 0 && n == left && t.x == 0 && t.y == 0 && size <= SMALL, order: g.sent }
-    if size <= SMALL { let _ = Host.copy(g.team + SMALLS + i * SMALL, from, size) }
-    g.upload_small += 1
+    g.note_upload(Sent { l: t.l, base: t.base, bw: t.bw, x: t.x, y: t.y, w: t.w, h: t.h, end: p.1, first, n, start, order: g.sent })
     let now = first + n
     g.move_.at_x = (now % t.w.to_u64()).to_u32()
     g.move_.at_y = (now / t.w.to_u64()).to_u32()
@@ -435,27 +432,135 @@ pub fn GsPort.pixels(g: GsPort) -> u64 needs { std.Unsafe } {
     n
 }
 
-/// An upload on the ring: its format, the blocks it may reach, its size, whether its data is here.
-@derive(Copy) pub struct Sent { psm: u32 = 0, base: u32 = 0, end: u32 = 0, w: u32 = 0, h: u32 = 0, whole: bool = false, order: u32 = 0 }
+/// An upload on the ring: its rectangle, the page behind its last, which of its pixels came with it, where they begin in the spool,
+/// counted without end, and its order.
+@derive(Copy) pub struct Sent {
+    l: Layout = Layout {}
+    base: u32 = 0
+    bw: u32 = 0
+    x: u32 = 0
+    y: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    end: u32 = 0
+    first: u64 = 0
+    n: u64 = 0
+    start: u64 = 0
+    order: u32 = 0
+}
 
-/// Where the data is that will be in block `base` as `w` by `h` pixels of format `psm`, and its width,
-/// when the last thing on the ring that writes there is a small upload. 0 otherwise.
+/// How many pixels a block has across and down.
+@inline fn Layout.block_size(l: Layout) -> (u32, u32) { match l.units { 20 => (8, 8), 21 => (16, 8), 22 => (16, 16), _ => (32, 16) } }
+
+/// Where block `block` lies in the upload's buffer: its first pixel. `.None` when it isn't in any row that the upload writes.
 @overflow(wrap)
-fn GsPort.on_its_way(g: GsPort, psm: u32, base: u32, w: u32, h: u32) -> (u64, u32) {
-    let k: u32 = 0
-    while k < 32 && k < g.upload_small {
-        k += 1
-        let i = ((g.upload_small - k) & 31).to_u64()
-        let s = g.small[i]
-        // Palettes of 256 colors take up to 4 blocks.
-        if s.base >= base + 4 || s.end <= base { continue }
-        let page = ((base >> 5) & 511).to_u64()
-        let after = ((base + 3) >> 5) & 511
-        let late = (g.drawn_at[page] != 0 && (g.drawn_at[page] - s.order).to_i32() > 0) || (g.drawn_at[after.to_u64()] != 0 && (g.drawn_at[after.to_u64()] - s.order).to_i32() > 0)
-        if late || !s.whole || s.psm != psm || s.base != base || s.w < w || s.h < h { return (0, 0) }
-        return (g.team + SMALLS + i * SMALL, s.w)
+fn Sent.block_at(s: Sent, block: u32) -> Option<(u32, u32)> {
+    let far = (block - s.base) & 0x3fff
+    let page = far >> 5
+    let across = if s.l.wide == 7 { s.bw >> 1 } else { s.bw }
+    let row = s.y >> s.l.high
+    // Inside one row of pages the width doesn't matter, and may be missing. See `Transfer.once`.
+    let column: u32 = 0
+    if row == (s.y + s.h - 1) >> s.l.high {
+        if page < row * across { return .None }
+        column = page - row * across
+    } else {
+        row = page / across
+        column = page % across
     }
-    (0, 0)
+    let size = s.l.block_size()
+    let y: u32 = 0
+    while (y >> s.l.high) == 0 {
+        let x: u32 = 0
+        while (x >> s.l.wide) == 0 {
+            let inside = X_AT[(s.l.table + x).to_u64()] ^ Y_AT[(s.l.table + y).to_u64()] ^ s.l.flip
+            if ((inside >> (s.l.units - 14)) & 31) == (far & 31) { return .Some(((column << s.l.wide) + x, (row << s.l.high) + y)) }
+            x += size.0
+        }
+        y += size.1
+    }
+    .None
+}
+
+fn GsPort.forget_uploads(mut g: GsPort) {
+    g.ring_first = 0
+    g.ring_uploads = 0
+    g.ring_lost = false
+    g.sent_to = [0; 512]
+}
+@overflow(wrap)
+fn GsPort.note_upload(mut g: GsPort, s: Sent) needs { std.Unsafe } {
+    if g.on_ring.is_empty() { g.on_ring = Vec.filled(RING_UPLOADS.to_u64(), Sent {}) }
+    if g.ring_uploads - g.ring_first == RING_UPLOADS {
+        // Those that surely are in the memory make way. The card says that once for each picture, for the one before.
+        g.look_around()
+        let through = if g.card { seen(g.team + WRITTEN) } else { g.slowest }
+        while g.ring_first != g.ring_uploads && (g.on_ring[(g.ring_first & (RING_UPLOADS - 1)).to_u64()].order - through).to_i32() <= 0 { g.ring_first += 1 }
+        if g.ring_uploads - g.ring_first == RING_UPLOADS { g.ring_lost = true }
+    }
+    if g.ring_lost { return }
+    g.on_ring[(g.ring_uploads & (RING_UPLOADS - 1)).to_u64()] = s
+    g.ring_uploads += 1
+    for i in (s.base >> 5)..s.end { g.sent_to[(i & 511).to_u64()] = g.ring_uploads }
+}
+
+/// Block `block` as it will be after everything on the ring so far, without waiting: 1 when the graphics memory has it already, 2 when
+/// it was put together at `to` from the memory and the data of uploads, in the order they came. What they don't write there stays as
+/// it is meanwhile, and what they do is written over here. 0 when only waiting helps, because something is drawn in its page.
+@overflow(wrap)
+fn GsPort.block_after(mut g: GsPort, block: u32, to: u64) -> u32 needs { std.Unsafe, Host } {
+    if g.ring_lost { return 0 }
+    let page = (block >> 5) & 511
+    let drawn = g.drawn_at[page.to_u64()]
+    // From the newest back to one that writes the whole block. What came before that doesn't matter.
+    let after = g.sent_to[page.to_u64()]
+    if after < g.ring_first { after = g.ring_first }
+    let k = after
+    let whole = false
+    let first = k
+    while k > g.ring_first && !whole {
+        k -= 1
+        let s = g.on_ring[(k & (RING_UPLOADS - 1)).to_u64()]
+        if page < (s.base >> 5) || page >= s.end { continue }
+        let .Some((x, y)) = s.block_at(block) else { continue }
+        let size = s.l.block_size()
+        if x >= s.x + s.w || x + size.0 <= s.x || y >= s.y + s.h || y + size.1 <= s.y { continue }
+        // Newer data may have taken its room in the spool.
+        if g.spool - s.start > SPOOL_SIZE { return 0 }
+        first = k
+        if x < s.x || y < s.y || x + size.0 > s.x + s.w || y + size.1 > s.y + s.h { continue }
+        let from = (y - s.y).to_u64() * s.w.to_u64() + (x - s.x).to_u64()
+        let last = from + (size.1 - 1).to_u64() * s.w.to_u64() + (size.0 - 1).to_u64()
+        whole = from >= s.first && last < s.first + s.n && (s.l.units != 20 || s.l.bits == 32) && (drawn == 0 || (drawn - s.order).to_i32() <= 0)
+    }
+    if !whole {
+        if drawn != 0 { return 0 }
+        if first == after { return 1 }
+        let _ = Host.copy(to, g.vram + (block & 0x3fff).to_u64() * 256, 256)
+    }
+    for i in first..after {
+        let s = g.on_ring[(i & (RING_UPLOADS - 1)).to_u64()]
+        if page < (s.base >> 5) || page >= s.end { continue }
+        let .Some((x, y)) = s.block_at(block) else { continue }
+        let size = s.l.block_size()
+        let data = g.team + SPOOL + (s.start & (SPOOL_SIZE - 1))
+        for py in y..y + size.1 {
+            if py < s.y || py >= s.y + s.h { continue }
+            for px in x..x + size.0 {
+                if px < s.x || px >= s.x + s.w { continue }
+                let n = (py - s.y).to_u64() * s.w.to_u64() + (px - s.x).to_u64() - s.first
+                if n >= s.n { continue }
+                let c = match s.l.bits {
+                    32 => peek32(data + n * 4)
+                    16 => peek16(data + n * 2).to_u32()
+                    8 => peek8(data + n).to_u32()
+                    _ => (peek8(data + (n >> 1)) >> ((n & 1) * 4).to_u8()).to_u32() & 15
+                }
+                s.l.put(to, s.l.at(s.l.row(0, 1, py), px) & ((1u32 << (s.l.units - 14)) - 1), c)
+            }
+        }
+    }
+    2
 }
 
 /// Whether anything on the ring writes to pages `p`, or, with `change`, reads them.
