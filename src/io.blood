@@ -18,7 +18,7 @@ pub fn Machine.io_read(mut m: Machine, address: u32) -> u32 needs { std.Unsafe, 
         return if (a & 4) != 0 { (x >> 32).to_u32() } else { x.to_u32() }
     }
     if (a >> 16) == 0x1100 {
-        if (a & 0x8000) != 0 { m.vu1_recall(m.cpu.cycles) }
+        if (a & 0x8000) != 0 { m.vu1_settle() }
         return peek32(m.mem.vu + vu_place(a))
     }
     if (a >> 16) != 0x1000 { return 0 }
@@ -59,7 +59,7 @@ pub fn Machine.io_write(mut m: Machine, address: u32, x: u32) needs { std.Unsafe
         return
     }
     if (a >> 16) == 0x1100 {
-        if (a & 0x8000) != 0 { m.vu1_recall(m.cpu.cycles) }
+        if (a & 0x8000) != 0 { m.vu1_settle() }
         if (a & 0x4000) == 0 { m.vu.native.changed[((a >> 15) & 1).to_u64()] = true }
         if (a & 0xc000) == 0xc000 && m.vu.unit[1].running { m.vu.late += 1 }
         poke32(m.mem.vu + vu_place(a), x)

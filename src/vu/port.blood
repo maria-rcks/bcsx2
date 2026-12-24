@@ -51,6 +51,7 @@ pub fn Machine.vu_start(mut m: Machine, which: u32, pc: u32) needs { std.Unsafe,
     if m.trace { m.note("vu$which starts at ${hex(pc)}") }
     if which == 1 {
         m.vu_nothing_due()
+        m.vu.away.stands = m.vu.unit[1].time + VU1_JOB
         if !m.vu1_send() { m.vu1_stays() }
         m.vu_look_at(m.cpu.cycles + 4)
     } else { m.vu_look_at(m.cpu.cycles + SLICE) }
@@ -125,6 +126,11 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
             let kicks = m.vu.kicks
             let ends = m.vu.ends
             m.vu_nothing_due()
+            if !kicks && !ends {
+                // A long program, which stands still for a moment as it would on the thread.
+                m.vu1_bring_in()
+                m.vu.away.stands = m.vu.unit[1].time + VU1_JOB
+            }
             if kicks && m.gs.kicked.len() > 0 {
                 // A second packet waits for the first, and the unit with it.
                 m.vu.kick_held = true
@@ -160,10 +166,11 @@ fn Machine.vu1_run(mut m: Machine, until: u64) needs { std.Unsafe, Host } {
     }
     if m.vu.away.on { m.vu1_follow(until) }
 }
-/// Runs VU1 to `to`, or to the next thing that others see, and notes when that is.
+/// Runs VU1 to `far`, or to the next thing that others see, and notes when that is.
 @overflow(wrap)
-fn Machine.vu1_go(mut m: Machine, to: u64) needs { std.Unsafe, Host } {
+fn Machine.vu1_go(mut m: Machine, far: u64) needs { std.Unsafe, Host } {
     let mem = m.mem
+    let to = if far < m.vu.away.stands { far } else { m.vu.away.stands }
     while m.vu.unit[1].time < to {
         let halt = if m.vu.native.on { m.vu_run_native(1, to) } else { m.vu.unit[1].run(mem, to, true) }
         if m.vu.unit[1].running && halt != .Kick { continue }
@@ -174,6 +181,10 @@ fn Machine.vu1_go(mut m: Machine, to: u64) needs { std.Unsafe, Host } {
         m.vu.unit[1].running = true
         m.vu.due = if m.vu.unit[1].time == 0 { 1 } else { m.vu.unit[1].time }
         return
+    }
+    if to == m.vu.away.stands {
+        m.vu.unit[1].freeze()
+        m.vu.due = m.vu.unit[1].time
     }
 }
 /// Up to when the main processor can run, `until` at most, before VU1 does something that others see. That is planned then.
@@ -192,6 +203,7 @@ pub fn Machine.vu1_known(mut m: Machine, until: u64) -> u64 needs { std.Unsafe, 
 fn Machine.vu_ended(mut m: Machine, which: u32) needs { std.Unsafe, Host } {
     let w = (which & 1).to_u64()
     m.vu.unit[w].flush()
+    if w == 1 { m.vu1_bring_in() }
     if m.vu.unit[w].stopped_by != 0 { m.raise(6 + which) }
     if m.vu.vif[w].waits { m.vif_wake(which) }
 }
@@ -210,7 +222,10 @@ fn Machine.vu_kick(mut m: Machine) needs { std.Unsafe, Host } {
 fn Machine.vu_send_packet(mut m: Machine, at: u64, whole: u32, size: u32) needs { std.Unsafe, Host } {
     // The bus carries 16 bytes in two cycles, and the next packet waits for this one.
     let busy = m.kick_through()
-    if busy > m.vu.unit[1].time { m.vu.unit[1].time = busy }
+    if busy > m.vu.unit[1].time {
+        m.vu.away.stands += busy - m.vu.unit[1].time
+        m.vu.unit[1].time = busy
+    }
     m.vu.unit[1].kick_until = m.vu.unit[1].time + size.to_u64() * 2
     // What can't leave now waits on the other side, in `m.gs.kicked`.
     let _ = m.gif_feed(1, at, whole)
@@ -225,7 +240,7 @@ fn Machine.kick_through(m: Machine) -> u64 { if m.gs_until(1) > m.vu.unit[1].kic
 /// VU0 reads or writes a register of VU1 through its data memory.
 @overflow(wrap)
 fn Machine.vu_window(mut m: Machine) needs { std.Unsafe, Host } {
-    m.vu1_recall(m.cpu.cycles)
+    m.vu1_settle()
     let what = m.vu.unit[0].window
     m.vu.unit[1].gather()
     m.vu.unit[0].window = 0
@@ -446,7 +461,7 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
         22 => m.vu.unit[0].q = x
         27 => m.vu.start_at = x & 0xffff
         28 => {
-            m.vu1_recall(m.cpu.cycles)
+            m.vu1_settle()
             for which in 0u32..2u32 {
                 let w = which.to_u64()
                 let bits = x >> (which * 8)
@@ -469,7 +484,7 @@ fn Machine.control_write(mut m: Machine, r: u32, x: u32, pc: u32) needs { std.Un
         31 => {
             // It waits for the program before. An endless one is replaced.
             m.vu_run(1, m.cpu.cycles + 0x100000)
-            m.vu1_recall(m.cpu.cycles)
+            m.vu1_settle()
             m.vu.unit[1].started_at = x & 0xffff
             m.vu_start(1, x)
         }

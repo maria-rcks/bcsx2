@@ -9,7 +9,7 @@
 /// - **Its packets may have to wait** while the one before is drawn. The unit stands at XGKICK then, and its pipelines too, so a wait
 ///   moves all that comes later by the same time and changes nothing else. The main thread adds it (`Away.later`).
 /// - **New data in its memory.** What VIF1 unpacks while a program runs is for the next one. It goes to a place beside the memory, and
-///   into it when the program is over.
+///   into it when the program is over. Without the thread it's the same, so both ways give the same result.
 /// - **Everything else**: a packet is held up behind another path and is only read when it goes out, somebody looks at the unit's
 ///   memory or registers or changes them, or data come that aren't for the other half of the double buffer. Then the main thread
 ///   takes the state from before the job and runs the program again, up to exactly that moment (`vu1_recall`). It stays here until
@@ -32,9 +32,6 @@ const V_JOB: u64 = 2688
 const V_SHARES: u64 = 2816
 const V_WORKED: u64 = 2944
 const V_UNIT: u64 = 0x1000
-/// The memory for data that come while a program runs, and which fields of each quadword did.
-const V_BESIDE: u64 = 0x4000
-const V_MARKS: u64 = 0x8000
 /// What the interpreter had to do, when the thread is done with everything.
 const V_LISTS: u64 = 0x10000
 /// The unit and its memory as they were before the job.
@@ -77,7 +74,12 @@ const VU1_STEP: u64 = 512
     pub waited: u64 = 0
     /// The code memory has changed since the unit last ran on the main thread.
     changed: bool = false
+    /// The memory for data that come while a program runs, with a byte for the fields of each quadword behind it.
+    beside: u64 = 0
+    /// Without the thread: when a program that still runs gets that data all the same.
+    stands: u64 = NEVER
 }
+const BESIDE_MARKS: u64 = 0x4000
 
 /// Shared memory for the thread, or 0.
 pub fn vu1_open(count: bool) -> u64 needs { std.Unsafe, Host } {
@@ -225,7 +227,7 @@ pub fn Machine.vu1_worked(m: Machine) -> [u64; 3] needs { std.Unsafe } {
 }
 /// The thread has nothing more to do. What it counted goes to the rest.
 pub fn Machine.vu1_lead_no_more(mut m: Machine) needs { std.Unsafe, Host } {
-    m.vu1_recall(m.cpu.cycles)
+    m.vu1_settle()
     front_close(m.vu.away.room)
 }
 /// After the thread has ended.
@@ -326,12 +328,13 @@ fn Machine.vu1_wait(mut m: Machine) needs { Host, std.Unsafe } {
 /// What came for the memory meanwhile goes there.
 @overflow(wrap)
 fn Machine.vu1_bring_in(mut m: Machine) needs { std.Unsafe } {
-    let from = m.vu.away.room + V_BESIDE
+    let from = m.vu.away.beside
+    if from == 0 { return }
     let to = m.mem.vu + 0xc000
     for i in 0u64..128u64 {
-        let eight = peek64(m.vu.away.room + V_MARKS + i * 8)
+        let eight = peek64(from + BESIDE_MARKS + i * 8)
         if eight == 0 { continue }
-        poke64(m.vu.away.room + V_MARKS + i * 8, 0)
+        poke64(from + BESIDE_MARKS + i * 8, 0)
         for k in 0u64..8u64 {
             let fields = (eight >> (k * 8)) & 15
             let at = (i * 8 + k) * 16
@@ -342,8 +345,17 @@ fn Machine.vu1_bring_in(mut m: Machine) needs { std.Unsafe } {
         }
     }
 }
-/// Where VIF1 writes, and where it says which fields: into the memory itself with 0.
-fn Machine.vu1_data(m: Machine) -> (u64, u64) { if m.vu.away.on { (m.vu.away.room + V_BESIDE, m.vu.away.room + V_MARKS) } else { (m.mem.vu + 0xc000, 0u64) } }
+/// Where VIF1 writes, and where it says which fields: into the memory itself with 0. A unit that stays near gets everything at once.
+fn Machine.vu1_data(mut m: Machine) -> (u64, u64) needs { Host } {
+    if m.vu.unit[1].running && m.vu.late == 0 {
+        if m.vu.away.beside == 0 {
+            let at = Host.map(0, 0x5000, 3, if std.os.target() is .MacOs { 0x1002 } else { 0x22 }, -1, 0)
+            if at != std.u64.MAX { m.vu.away.beside = at }
+        }
+        if m.vu.away.beside != 0 { return (m.vu.away.beside, m.vu.away.beside + BESIDE_MARKS) }
+    }
+    (m.mem.vu + 0xc000, 0u64)
+}
 
 /// The program is over, and the unit is back as the thread left it. The time is the console's.
 fn Machine.vu1_home(mut m: Machine) needs { Host, std.Unsafe } {
@@ -353,7 +365,6 @@ fn Machine.vu1_home(mut m: Machine) needs { Host, std.Unsafe } {
     m.vu.unit[1] = std.ffi.Ptr.from_raw<Vu>(m.vu.away.room + V_UNIT).read()
     m.vu.unit[1].time = time
     m.vu.unit[1].kick_until = busy
-    m.vu1_bring_in()
     m.vu.away.on = false
 }
 
@@ -371,6 +382,7 @@ fn Machine.vu1_recall(mut m: Machine, now: u64) needs { std.Unsafe, Host } {
     m.vu1_stays()
     let later = m.vu.away.later
     let left = m.vu.away.gone
+    m.vu.away.stands = peek64(m.vu.away.room + V_JOB)
     let to = if now > later { now - later } else { 0 }
     while left > 0 || m.vu.unit[1].time < to {
         m.vu1_go(if left > 0 { m.vu.unit[1].time + (1u64 << 40) } else { to })
@@ -382,7 +394,12 @@ fn Machine.vu1_recall(mut m: Machine, now: u64) needs { std.Unsafe, Host } {
     m.vu.unit[1].freeze()
     m.vu.unit[1].time += later
     if m.vu.due != 0 { m.vu.due += later }
+    m.vu.away.stands += later
     m.vu.unit[1].kick_until = busy
+}
+/// Before somebody looks at the unit or changes it while a program runs: it is here, as it is now, with all the data that came.
+fn Machine.vu1_settle(mut m: Machine) needs { std.Unsafe, Host } {
+    m.vu1_recall(m.cpu.cycles)
     m.vu1_bring_in()
 }
 /// Machine code for the unit on the main thread has to look at the code memory again.
