@@ -107,3 +107,101 @@ pub fn spent_table(rows: Vec<SpentRow>, parts: Vec<(str, u64, u64)>) -> str {
 pub fn Machine.spent_begin(mut m: Machine) {
     m.spent = Spent { on: true, since: std.perf.now_ns() }
 }
+
+// ---- What was done, for `--counts-to`
+
+/// The columns, in the order of `TALLY_NAMES`. Times are nanoseconds here and microseconds in the file.
+pub const T_PRIMS: u64 = 0
+pub const T_SETTLED: u64 = 1
+pub const T_STATES: u64 = 2
+pub const T_UPLOADS: u64 = 3
+pub const T_UPLOADED: u64 = 4
+pub const T_SAME: u64 = 5
+pub const T_SAME_BYTES: u64 = 6
+pub const T_PALETTES: u64 = 7
+pub const T_PALETTES_SAME: u64 = 8
+pub const T_COPIES: u64 = 9
+pub const T_ALONE: u64 = 10
+pub const T_PATH: u64 = 11
+pub const T_KICKS: u64 = 14
+pub const T_STARTS: u64 = 15
+pub const T_WAIT_STATE: u64 = 16
+pub const T_WAIT_UPLOAD: u64 = 17
+pub const T_WAIT_ROOM: u64 = 18
+pub const T_WAIT_PALETTE: u64 = 19
+pub const T_WAIT_OTHER: u64 = 20
+const T_VU_ENTERED: u64 = 21
+const T_VU_INTERPRETED: u64 = 22
+const T_VU_BLOCKS: u64 = 23
+pub const T_VISITS: u64 = 24
+const T_TRANSLATED: u64 = 25
+const T_INTERPRETED: u64 = 26
+const T_RESETS: u64 = 27
+pub const T_CALLS: u64 = 28
+const T_EVENTS: u64 = 29
+pub const T_IPU: u64 = 30
+const TALLY: u64 = 31
+const TALLY_NAMES: str = "picture primitives states_worked_out states_sent uploads uploaded_bytes uploads_same bytes_same palettes palettes_same copies drawn_by_processor path1 path2 path3 kicks vu1_starts wait_state_us wait_upload_us wait_ring_us wait_palette_us wait_other_us vu_visits vu_interpreted vu_blocks_new ee_visits ee_blocks_new ee_interpreted ee_forgotten kernel_calls events ipu_us"
+
+pub struct Tally {
+    pub on: bool = false
+    pub n: [u64; 31] = [0; 31]
+    before: [u64; 31] = [0; 31]
+    /// For uploads: what lay at a place last, as numbers for place and bytes.
+    seen: Vec<(u64, u64)> = []
+    /// The kernel's functions, by number.
+    pub calls: [u64; 512] = [0; 512]
+}
+@inline @overflow(wrap) pub fn Tally.add(mut t: Tally, what: u64, x: u64) { if t.on { t.n[what % TALLY] += x } }
+/// The time now, or 0 when nobody counts.
+@inline pub fn Tally.clock(t: Tally) -> u64 { if t.on { std.perf.now_ns() } else { 0 } }
+@inline @overflow(wrap) pub fn Tally.since(mut t: Tally, what: u64, begun: u64) { if t.on { t.n[what % TALLY] += std.perf.now_ns() - begun } }
+
+/// Notes `size` bytes of an upload to a place, and whether the same came there the last time.
+@overflow(wrap)
+pub fn Tally.upload(mut t: Tally, place: u64, at: u64, size: u64) needs { std.Unsafe } {
+    if !t.on { return }
+    if t.seen.is_empty() { t.seen = Vec.filled(16384, (0u64, 0u64)) }
+    let x = size
+    for i in 0u64..size / 8 { x = (x ^ peek64(at + i * 8)) * 0x100000001b3 }
+    let k = (place * 0x9e3779b97f4a7c15) >> 50
+    t.n[T_UPLOADS] += 1
+    t.n[T_UPLOADED] += size
+    if t.seen[k] == (place, x) {
+        t.n[T_SAME] += 1
+        t.n[T_SAME_BYTES] += size
+    }
+    t.seen[k] = (place, x)
+}
+
+/// The line for the picture that just ended.
+@overflow(wrap)
+pub fn Machine.tally_line(mut m: Machine, picture: u64) -> str {
+    let t = m.gs.tally.n
+    t[T_PRIMS] = m.gs.count.prims
+    t[T_VU_ENTERED] = m.vu.native.entered
+    t[T_VU_INTERPRETED] = m.vu.native.interpreted
+    t[T_VU_BLOCKS] = m.vu_block_count()
+    t[T_TRANSLATED] = m.jit.translated
+    t[T_INTERPRETED] = m.jit.interpreted
+    t[T_RESETS] = m.jit.resets
+    t[T_EVENTS] = m.events
+    let out = "$picture"
+    for i in 0u64..TALLY {
+        let x = t[i] - m.gs.tally.before[i]
+        out.push(" ${if (i >= T_WAIT_STATE && i <= T_WAIT_OTHER) || i == T_IPU { x / 1000 } else { x }}")
+    }
+    m.gs.tally.before = t
+    out.push("\n")
+    out
+}
+pub fn tally_head() -> str { "$TALLY_NAMES\n" }
+/// The kernel's functions that were called most, with how often.
+pub fn Machine.most_called(m: Machine) -> str {
+    let all: Vec<(u64, u64)> = []
+    for i in 0u64..512u64 { if m.gs.tally.calls[i] > 0 { all.push((m.gs.tally.calls[i], i)) } }
+    all.sort_by { a, b => b.0.cmp(a.0) }
+    let out = "kernel calls:"
+    for i in 0..all.len() { if i < 16 { out.push(" ${ee_name(all[i].1.to_u32()) ?? "0x${hex(all[i].1.to_u32())[5..]}"} ${all[i].0}") } }
+    out
+}

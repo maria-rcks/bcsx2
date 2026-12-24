@@ -69,6 +69,7 @@ pub struct VuNative {
     /// place where a block begins already. Every such place would get blocks of its own otherwise.
     astray: bool = false
 }
+pub fn Machine.vu_block_count(m: Machine) -> u64 { m.vu.native.blocks.len() }
 pub fn VuNative.off() -> VuNative { VuNative { blocks: [], find: Map.new(), joins: [], sides: [], wishes: [], ready: [], programs: [], program_by: Map.new(), known: Map.new() } }
 
 @overflow(wrap)

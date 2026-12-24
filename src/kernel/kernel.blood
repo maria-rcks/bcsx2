@@ -643,6 +643,10 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
     let a1 = m.cpu.w(5)
     let a2 = m.cpu.w(6)
     let a3 = m.cpu.w(7)
+    if m.gs.tally.on {
+        m.gs.tally.add(T_CALLS, 1)
+        m.gs.tally.calls[(n & 511).to_u64()] += 1
+    }
     let entry = if own || is_alarm(n) { 0u32 } else { m.replaced(n) }
     if entry != 0 {
         // The program's own version runs as a function that returns behind the SYSCALL.

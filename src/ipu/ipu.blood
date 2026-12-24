@@ -185,7 +185,9 @@ fn Machine.ipu_start(mut m: Machine, x: u32) needs { std.Unsafe, Host } {
 /// Goes on with the command at work.
 pub fn Machine.ipu_due(mut m: Machine) needs { std.Unsafe, Host } {
     if !m.ipu.busy { return }
+    let begun = m.gs.tally.clock()
     let went = m.ipu.go_on()
+    m.gs.tally.since(T_IPU, begun)
     match went {
         .On => m.plan(.Ipu, MACROBLOCK_TIME)
         .Short => m.ipu.short = true

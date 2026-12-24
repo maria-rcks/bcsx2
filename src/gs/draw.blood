@@ -59,6 +59,7 @@ pub const STRAIGHT: u32 = 256
 @overflow(wrap)
 fn GsPort.settle(mut g: GsPort) needs { std.Unsafe, Host } {
     g.stale = false
+    g.tally.add(T_SETTLED, 1)
     let mode = g.mode()
     let c = ((mode >> 9) & 1).to_u64()
     let frame = g.r[0x4c + c]

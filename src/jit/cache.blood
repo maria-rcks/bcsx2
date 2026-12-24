@@ -309,6 +309,7 @@ fn Machine.count_one(mut m: Machine) needs { std.Unsafe } {
 @overflow(wrap)
 fn Machine.native_visit(mut m: Machine) needs { std.Unsafe, Host, Code, CacheLinux, CacheMac } {
     let pc = m.cpu.pc
+    m.gs.tally.add(T_VISITS, 1)
     let code = if m.cpu.next == pc + 4 { m.code_for(pc) } else { 0 }
     if code == 0 {
         m.jit.interpreted += 1

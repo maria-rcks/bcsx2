@@ -124,6 +124,9 @@ pub struct GsPort {
 
     pub move_: Transfer = Transfer {}
     pub count: Count = Count {}
+    pub tally: Tally = Tally {}
+    /// What the next wait is for, one of `T_WAIT_...`.
+    pub why: u64 = 20
     pub tape: Tape = Tape {}
 }
 

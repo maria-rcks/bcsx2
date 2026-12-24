@@ -64,8 +64,13 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
     if g.in_use((p.0, p.1 + 16), false) {
         // It may just have been uploaded. Then its data is still here.
         if !straight { near = g.on_its_way(c.psm, from, if n == 256 { 16 } else { 8 }, if n == 256 { 16 } else { 2 }) }
-        if near.0 == 0 { g.catch_up() }
+        if near.0 == 0 {
+            g.why = T_WAIT_PALETTE
+            g.catch_up()
+        }
     }
+    g.tally.add(T_PALETTES, 1)
+    let before = if g.tally.on { g.clut } else { [0u16; 512] }
     for i in 0u32..n {
         let x = i & 7
         let y = i >> 3
@@ -84,6 +89,7 @@ fn GsPort.palette(mut g: GsPort, tex0: u64) needs { std.Unsafe, Host } {
             g.clut[((to & 255) + 256).to_u64()] = (color >> 16).to_u16()
         }
     }
+    if g.tally.on && before == g.clut { g.tally.add(T_PALETTES_SAME, 1) }
     g.stale = true
 }
 
