@@ -19,6 +19,16 @@ const END_CALL_CALL: u32 = 0x7f1
 const HANDLER_STACK: u32 = 0x80007f00
 const END_HANDLER_CALL: u32 = 0x7f0
 
+/// The table of the kernel's functions, with an address for each number, and behind it a small program for each that calls ours. SYSCALL
+/// goes by what stands in the table, so whatever a program writes there counts, with `SetSyscall` or by itself. Libraries look for the
+/// table by its contents, between 80000000 and 80080000, so an address that it holds must stand nowhere else there. They put code of
+/// their own at 80074000, 80075000 and 80076000. The entries behind FF aren't functions for programs; 12C belongs to timer 3.
+const TABLE: u32 = 0x80011f80
+const TABLE_LENGTH: u32 = 0x200
+const OURS: u32 = 0x80012800
+/// A SYSCALL with this added to its number always means our function, whatever the table says.
+const OWN_CALL: u32 = 0x1000
+
 pub struct Thread {
     status: u32 = 0
     entry: u32 = 0
@@ -60,9 +70,7 @@ pub struct Kernel {
     heap_end: u32 = 0
     vsync_flag: u32 = 0
     vsync_csr: u32 = 0
-    /// Functions of the program that replace ours, by number.
-    replaced: Map<u32, u32>
-    /// Where such a function goes back to.
+    /// Where a function of the program that replaces one of ours goes back to.
     returns: Vec<Return>
     /// The owner's settings: bit 4 for not Japanese, 1 from bit 13 for the newer kind, 1 from bit 16 for English.
     config: u32 = 0x12010
@@ -75,11 +83,52 @@ pub struct Kernel {
 }
 
 pub fn Kernel.new() -> Kernel {
-    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], replaced: Map.new(), returns: [], args: ["prog"] }
+    Kernel { threads: [Thread {}], semas: [Sema { waiting: [] }], handlers: [], alarms: [], calls: [], returns: [], args: ["prog"] }
 }
 
 /// No thread can run and no handler does.
 pub fn Kernel.idle(k: Kernel) -> bool { k.current == 0 && !k.in_handler }
+
+/// Whether the running thread is in a function that replaces one of the kernel's. No interrupt comes there, as in the kernel itself.
+fn Kernel.in_replaced(k: Kernel) -> bool {
+    for r in k.returns { if !r.in_handler && r.thread == k.current { return true } }
+    false
+}
+/// A thread that ended inside such a function doesn't come back to it.
+fn Kernel.forget_returns(mut k: Kernel, thread: u32) { k.returns.retain({ r => r.in_handler || r.thread != thread }) }
+
+/// Where our function `n` is called in the console's memory.
+@overflow(wrap)
+fn ours_at(n: u32) -> u32 { OURS + n * 16 }
+
+/// The library's repairs of the alarms: SetAlarm and its like at FC to FF, and what the kernel calls when timer 3 interrupts at 12C.
+/// The console's kernel has mistakes there and ours hasn't. Ours has no timer 3 either, so an alarm of theirs would never go off, and
+/// ours go on, although the table says otherwise.
+fn is_alarm(n: u32) -> bool { (n >= 0xfc && n <= 0xff) || n == 0x12c }
+
+/// The program's own function for number `n`, or 0 when it's still ours.
+@overflow(wrap)
+fn Machine.replaced(m: Machine, n: u32) -> u32 needs { std.Unsafe } {
+    if n >= TABLE_LENGTH { return 0 }
+    let at = m.mem.word(TABLE + n * 4)
+    if at == ours_at(n) { 0 } else { at }
+}
+
+@overflow(wrap)
+fn Machine.write_table(mut m: Machine) needs { std.Unsafe } {
+    for n in 0u32..TABLE_LENGTH {
+        let at = ours_at(n)
+        m.mem.set_word(TABLE + n * 4, at)
+        // addiu v1, zero, n; syscall; jr ra; nop
+        m.mem.set_word(at, 0x24030000 | OWN_CALL | n)
+        m.mem.set_word(at + 4, 0x0000000c)
+        m.mem.set_word(at + 8, 0x03e00008)
+        m.mem.set_word(at + 12, 0)
+    }
+    // Where the console's kernel gets the table's address from. ps2sdk reads it out of these two instructions.
+    m.mem.set_word(0x800002f0, 0x3c1a0000 | (TABLE >> 16))
+    m.mem.set_word(0x800002f8, 0x275a0000 | (TABLE & 0xffff))
+}
 
 /// Writes the kernel's own little programs and makes the first thread.
 pub fn Machine.start(mut m: Machine, entry: u32) needs { std.Unsafe } {
@@ -90,6 +139,7 @@ pub fn Machine.start(mut m: Machine, entry: u32) needs { std.Unsafe } {
     m.mem.set_word(END_HANDLER + 4, 0x0000000c)
     m.mem.set_word(END_CALL, 0x24030000 | END_CALL_CALL)
     m.mem.set_word(END_CALL + 4, 0x0000000c)
+    m.write_table()
     m.kernel.threads.push(Thread { status: RUN, entry, stack: 0x1f00000, stack_size: 0xf0000, first_priority: 0, priority: 0 })
     m.kernel.current = 1
     m.cpu.cop0[12] = 0x70030c11
@@ -195,6 +245,7 @@ fn Machine.create_thread(mut m: Machine, at: u32) -> u64 needs { std.Unsafe } {
 fn Machine.start_thread(mut m: Machine, id: u32, arg: u32) {
     let i = m.kernel.find(id, false)
     if i == 0 || m.kernel.threads[i].status != DORMANT { return m.answer(FAILED) }
+    m.kernel.forget_returns(id)
     let c = Cpu {}
     c.jump(m.kernel.threads[i].entry)
     c.set(4, sx(arg))
@@ -219,6 +270,7 @@ fn Kernel.leave_queue(mut k: Kernel, i: u64) {
 
 fn Machine.end_thread(mut m: Machine, i: u64, delete: bool) {
     m.kernel.leave_queue(i)
+    m.kernel.forget_returns(i.to_u32())
     m.kernel.threads[i].status = if delete { 0 } else { DORMANT }
     m.kernel.threads[i].priority = m.kernel.threads[i].first_priority
     m.kernel.threads[i].waits_on = 0
@@ -405,7 +457,7 @@ fn Machine.switch_handlers(mut m: Machine, dma: bool, cause: u32, on: bool) {
 /// wait for the instruction after a branch: then the caller comes back right behind it.
 @overflow(wrap)
 pub fn Machine.interrupts(mut m: Machine) -> bool {
-    if m.kernel.in_handler { return false }
+    if m.kernel.in_handler || m.kernel.in_replaced() { return false }
     let status = m.cpu.cop0[12]
     let idle = m.kernel.idle()
     if !idle && (status & 0x10007) != 0x10001 { return false }
@@ -479,7 +531,7 @@ fn Machine.plan_alarms(mut m: Machine) {
     m.plan_at(.Alarm, first)
 }
 pub fn Machine.alarms_due(mut m: Machine) {
-    if m.kernel.in_handler || (m.cpu.cop0[12] & 0x10007) != 0x10001 && !m.kernel.idle() { return m.plan(.Alarm, 64) }
+    if m.kernel.in_handler || m.kernel.in_replaced() || (m.cpu.cop0[12] & 0x10007) != 0x10001 && !m.kernel.idle() { return m.plan(.Alarm, 64) }
     let calls: Vec<Call> = []
     let now = m.cpu.cycles
     for a in m.kernel.alarms { if a.at <= now { calls.push(Call { entry: a.entry, a0: a.id, a1: a.time, a2: a.arg, gp: a.gp }) } }
@@ -497,6 +549,8 @@ fn Machine.end_replaced(mut m: Machine) {
             let _ = m.kernel.returns.remove(i) ?? r
             m.cpu.set(31, r.ra)
             m.cpu.jump(r.to)
+            // An interrupt may have waited for this.
+            m.look()
             return
         }
     }
@@ -552,12 +606,16 @@ fn Machine.map_memory(mut m: Machine, i: u32, x: [u32; 4]) needs { std.Unsafe, H
 @overflow(wrap)
 pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
     let raw = m.cpu.w(3).to_i32()
-    let n = (if raw < 0 { -raw } else { raw }).to_u32()
+    let asked = (if raw < 0 { -raw } else { raw }).to_u32()
+    // Our small programs behind the table call ours, whatever the table says.
+    let own = asked >= OWN_CALL && asked < OWN_CALL + TABLE_LENGTH
+    let n = if own { asked - OWN_CALL } else { asked }
     let a0 = m.cpu.w(4)
     let a1 = m.cpu.w(5)
     let a2 = m.cpu.w(6)
     let a3 = m.cpu.w(7)
-    if m.kernel.replaced.get_cloned(n) is .Some(entry) {
+    let entry = if own || is_alarm(n) { 0u32 } else { m.replaced(n) }
+    if entry != 0 {
         // The program's own version runs as a function that returns behind the SYSCALL.
         m.kernel.returns.push(Return { thread: m.kernel.current, in_handler: m.kernel.in_handler, to: m.cpu.pc, ra: m.cpu.r(31) })
         m.cpu.set(31, sx(END_CALL))
@@ -692,7 +750,9 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             m.kernel.threads[now].stack = base
             m.kernel.threads[now].stack_size = size
             m.kernel.threads[now].gp = a0
-            m.cpu.set(31, sx(m.cpu.w(8)))
+            // Called by a function that replaces it, this one still has to return there.
+            let last = m.kernel.returns.len()
+            if !own { m.cpu.set(31, sx(m.cpu.w(8))) } else if last > 0 { m.kernel.returns[last - 1].ra = sx(m.cpu.w(8)) }
             m.write_arguments(a3)
             m.answer(sx(top))
         }
@@ -713,8 +773,8 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             for i in 0u32..a2 / 4 { m.mem.set_word(a0 + i * 4, m.mem.word(a1 + i * 4)) }
             m.answer(sx(a0))
         }
-        // Where a function of the kernel is. Ours aren't in the console's memory, but the program's own are.
-        0x5b => m.answer(sx(m.kernel.replaced.get_cloned(if a0.to_i32() < 0 { 0 - a0 } else { a0 }) ?? 0))
+        // Where a function of the kernel is.
+        0x5b => m.answer(sx(m.mem.word(TABLE + a0 * 4)))
         0x5c => m.switch_handlers(false, a0, true)
         0x5d => m.switch_handlers(false, a0, false)
         0x5e => m.switch_handlers(true, a0, true)
@@ -736,12 +796,10 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             m.kernel.vsync_csr = a1
         }
         0x74 => {
-            let which = if a0.to_i32() < 0 { 0 - a0 } else { a0 }
-            // The console's kernel has mistakes in its alarms, so the libraries that programs bring repair them: they put functions of
-            // their own at FC to FF, and one at 12C that the kernel calls when timer 3 interrupts. Ours have no such mistakes
-            // and no timer 3, so an alarm of theirs would never go off. Then ours stay.
-            let alarms = (which >= 0xfc && which <= 0xff) || which == 0x12c
-            if a1 != 0 && !alarms { m.kernel.replaced.insert(which, a1) }
+            // The console looks at no limits, and a library reaches other places of the kernel with numbers far outside. Those that
+            // lie in the kernel's memory are written, where nothing of ours is.
+            let to = TABLE + a0 * 4
+            if a1 != 0 && (a0 < TABLE_LENGTH || (to >= OURS + TABLE_LENGTH * 16 && to < 0x80080000)) { m.mem.set_word(to, a1) } else if a1 != 0 { m.miss("ee.kernel.table ${hex(a0)}") }
         }
         0x75 => m.out.push_str(m.mem.text(a0, 1000))
         0x6b => m.dmac.ch[SIF0].chcr &= 0xfffffeff
@@ -802,10 +860,11 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
             m.answer(0)
         }
         0x82 => m.answer(0)
-        // Looks for a word in the kernel's memory, for a program that wants to change the kernel. Ours isn't there.
+        // Looks for a word in memory: from, to, and which. Its address, or 0.
         0x83 => {
-            m.miss("ee.kernel.${hex(n)}")
-            m.answer(0)
+            let at = a0 & 0xfffffffc
+            while at < a1 && m.mem.at(at) != 0 && m.mem.word(at) != a2 { at += 4 }
+            m.answer(if at < a1 && m.mem.at(at) != 0 { sx(at) } else { 0 })
         }
         _ => {
             // Nothing public says what these do, so the honest answer is that it failed.

@@ -386,7 +386,7 @@ fn run_console(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, 
 }
 
 /// Writes the page about what is missing, and shows it if wanted.
-fn Machine.write_page(m: Machine, path: str, show_it: bool) needs { std.sys.Fs, std.sys.Stdio, Window } {
+fn Machine.write_page(m: Machine, path: str, show_it: bool) needs { std.Unsafe, std.sys.Fs, std.sys.Stdio, Window } {
     save(path, std.bytes.of_str(m.wants_page()))
     if show_it { provide { std.mem.Arena } {
         let name = try { std.ffi.CStr.from_str(path)? } catch { _ => return }

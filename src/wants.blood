@@ -16,12 +16,62 @@ namespace bcsx2
     seconds: u64 = 0
     /// What the video output was asked for: interlaced, mode, and whether each field has every line.
     video: [u32; 3] = [0; 3]
+    /// The last unknown register, and how many came before it, each a little behind the other.
+    register: u32 = 0
+    row: u32 = 0
 }
+
+/// After so many unknown registers in a row a program isn't using devices, but runs through all addresses.
+const LOST: u32 = 256
+/// How far apart they may be in such a row: known ones lie between them.
+const NEAR: u32 = 0x100
 
 /// Notes that the program used something that isn't there yet.
 pub fn Machine.miss(mut m: Machine, what: str) {
     let before = m.missing.get(what) ?? Missed { count: 0, first: m.cpu.cycles, last: 0 }
     m.missing.insert(what.clone(), Missed { count: before.count + 1, first: before.first, last: m.cpu.cycles })
+}
+/// The same for a register that nothing is known of. `way` is read or write.
+@overflow(wrap)
+pub fn Machine.miss_register(mut m: Machine, way: str, a: u32) {
+    m.miss("ee.$way ${hex(a)}")
+    let step = a - m.progress.register
+    m.progress.row = if step > 0 && step <= NEAR { m.progress.row + 1 } else { 0 }
+    m.progress.register = a
+    if m.progress.row < LOST { return }
+    m.fault = "the program went through the addresses of all devices, one behind the other. It looks for something in the memory that isn't there, or it lost its way"
+    m.stopped = true
+    m.look()
+}
+/// Unknown registers that lie behind each other become one note, with the first address and the last.
+@overflow(wrap)
+fn in_rows(all: Vec<(str, Missed)>) -> Vec<(str, Missed)> {
+    let out: Vec<(str, Missed)> = []
+    let registers: Vec<(str, Missed)> = []
+    for (what, x) in all {
+        let register = (what.starts_with("ee.read ") || what.starts_with("ee.write ")) && !what.contains(" 1000f1")
+        if register { registers.push((what.clone(), x)) } else { out.push((what.clone(), x)) }
+    }
+    registers.sort_by { a, b => a.0.cmp(b.0) }
+    let i: u64 = 0
+    while i < registers.len() {
+        let way = registers[i].0.split(" ")[0].clone()
+        let from = registers[i].0.split(" ")[1].clone()
+        let to = from.clone()
+        let sum = registers[i].1
+        let k = i + 1
+        while k < registers.len() {
+            let p = registers[k].0.split(" ")
+            if p[0] != way || (std.num.parse_u64_radix(p[1], 16) ?? 0) - (std.num.parse_u64_radix(to, 16) ?? 0) > NEAR.to_u64() { break }
+            to = p[1].clone()
+            let x = registers[k].1
+            sum = Missed { count: sum.count + x.count, first: if x.first < sum.first { x.first } else { sum.first }, last: if x.last > sum.last { x.last } else { sum.last } }
+            k += 1
+        }
+        if k - i > 3 { out.push(("$way $from $to ${k - i}", sum)) } else { for j in i..k { out.push((registers[j].0.clone(), registers[j].1)) } }
+        i = k
+    }
+    out
 }
 /// Once per field.
 @overflow(wrap)
@@ -67,6 +117,7 @@ fn video_name(mode: u32) -> str {
 /// Which part of the page a note belongs to, and its words.
 fn in_words(what: str) -> (u64, str) {
     let p = what.split(".")
+    if what.starts_with("ee.kernel.table ") { return (0, "a change of the kernel far outside of its table (${what.split(" ")[1]})") }
     if p.len() == 3 && p[0] == "ee" && p[1] == "kernel" {
         let n = (std.num.parse_u64_radix(p[2], 16) ?? 0).to_u32()
         return (0, "kernel function ${ee_name(n) ?? "without a known name"}, number 0x${hex(n)[6..]}")
@@ -98,7 +149,9 @@ fn in_words(what: str) -> (u64, str) {
     if what.starts_with("ee.address") { return (0, "an access to an address that can't be") }
     if what.starts_with("ee.start") { return (2, "a program that couldn't be started") }
     for (way, words) in [("ee.read ", "read"), ("ee.write ", "written"), ("iop.read ", "read"), ("iop.write ", "written")] { if what.starts_with(way) {
-        let at = what.split(" ")[1].clone()
+        let w = what.split(" ")
+        let at = w[1].clone()
+        if w.len() == 4 { return (0, "${w[3]} unknown registers behind each other, $words from $at to ${w[2]}") }
         let which = if at.starts_with("1000f1") { "the serial port, for messages to developers" } else { "an unknown register" }
         return (if way.starts_with("ee") { 0 } else { 1 }, "$which, $words at $at")
     } }
@@ -133,7 +186,7 @@ fn Machine.iop_threads_line(m: Machine) -> str {
 }
 
 /// The whole page.
-pub fn Machine.wants_page(m: Machine) -> str {
+pub fn Machine.wants_page(m: Machine) -> str needs { std.Unsafe } {
     let out = "What this game asked for and didn't get\n\nWritten after ${seconds(m.cpu.cycles)} of the console's time. This page has only names of functions, libraries, modules and devices, and numbers.\nNothing of the game itself is on it.\n\n"
     if !m.fault.is_empty() { out = "${out}It stopped: ${m.fault}.\n\n" }
     out = "${out}How far it came\n"
@@ -145,14 +198,10 @@ pub fn Machine.wants_page(m: Machine) -> str {
     let modules = ""
     for x in m.iop.k.modules { if x.live && x.at != 0 && !x.name.is_empty() { modules = "$modules${if modules.is_empty() { "" } else { ", " }}${x.name} ${x.version >> 8}.${x.version & 0xff}" } }
     out = "$out  Modules that it loaded: ${if modules.is_empty() { "none" } else { modules }}\n"
-    let replaced = m.kernel.replaced.entries()
-    replaced.sort_by { a, b => a.0.cmp(b.0) }
-    if replaced.len() > 0 {
-        let names = ""
-        for (n, _at) in replaced { names = "$names${if names.is_empty() { "" } else { ", " }}${ee_name(n) ?? "0x${hex(n)[6..]}"}" }
-        out = "$out  Kernel functions that it replaced by its own: $names\n"
-    }
-    let all = m.missing.entries()
+    let names = ""
+    for n in 0u32..TABLE_LENGTH { if m.replaced(n) != 0 { names = "$names${if names.is_empty() { "" } else { ", " }}${ee_name(n) ?? "0x${hex(n)[5..]}"}${if is_alarm(n) { " (ours stays)" } else { "" }}" } }
+    if !names.is_empty() { out = "$out  Kernel functions that it replaced by its own: $names\n" }
+    let all = in_rows(m.missing.entries())
     all.sort_by { a, b => a.1.first.cmp(b.1.first) }
     if all.len() == 0 { return "$out\nIt got everything that it asked for.\n" }
     for (part, title) in [(0u64, "Main processor"), (1u64, "Second processor"), (2u64, "Files and devices"), (3u64, "Picture and vector units"), (4u64, "Newer versions of libraries than ours, which is no fault by itself")] {

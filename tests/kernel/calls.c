@@ -1,5 +1,5 @@
 // Kernel functions that commercial programs use and ps2sdk's own don't: alarms after the library's repair, the address
-// translation, the settings, video modes, a reset and handing over to another program. Every line says ok or WRONG. No console has printed them yet: what is right comes from
+// translation, the settings, video modes, a reset, the table of the kernel's functions and handing over to another program. Every line says ok or WRONG. No console has printed them yet: what is right comes from
 // ps2sdk's headers and ps2tek.
 #include <kernel.h>
 #include <stdio.h>
@@ -8,7 +8,8 @@
 #define SAY(what, right) printf("%s %s\n", (right) ? "ok   " : "WRONG", what)
 // The library would put its own functions in the place of the kernel's, and then nothing here would reach those.
 DISABLE_PATCHED_FUNCTIONS();
-static int call(int n, int a, int b, int c, int d, int e) {
+// A function of its own for the compiler, as in a library: what a program puts into the kernel changes registers like any other function.
+__attribute__((noipa)) static int call(int n, int a, int b, int c, int d, int e) {
 	register int v1 __asm__("$3") = n, a0 __asm__("$4") = a, a1 __asm__("$5") = b, a2 __asm__("$6") = c, a3 __asm__("$7") = d, t0 __asm__("$8") = e, v0 __asm__("$2");
 	__asm__ volatile("syscall" : "=r"(v0) : "r"(v1), "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(t0) : "memory");
 	return v0;
@@ -85,6 +86,46 @@ static void videos(void) {
 	SetGsCrt(1, 2, 0); field(); field();
 }
 
+// What the console's own libraries do before a game's first line: they put two functions into the kernel, one that looks for a word
+// and one that copies, find the kernel's table with them, and then read it, change it and put code beside it.
+static unsigned *look(unsigned *from, unsigned *to, unsigned what) { for (; from < to; from++) if (*(volatile unsigned *)from == what) return from; return 0; }
+static int copy(unsigned *to, const unsigned *from, int bytes) { for (int i = 0; i < bytes / 4; i++) to[i] = from[i]; return 0; }
+static unsigned table;
+static unsigned in_table(int n) { volatile unsigned x = 0; call(0x5a, (int)&x, table + n * 4, 4, 0, 0); return x; }
+static void to_table(int n, unsigned x) { volatile unsigned y = x; call(0x5a, table + n * 4, (int)&y, 4, 0, 0); }
+static volatile int waited = 1;
+static int (*their_wait)(int);
+static int my_wait(int id) { waited++; return their_wait(id); }
+static int answer(int a) { return a + 11; }
+static int held(void) { field(); field(); return rang; }
+static void in_kernel(void) {
+	call(0x74, 0x83, (int)look, 0, 0, 0); call(0x74, 0x5a, (int)copy, 0, 0, 0);
+	unsigned from = 0x80000000, a, b; int tries = 0;
+	do {
+		a = call(0x83, from, 0x80080000, (int)look, 0, 0); b = call(0x83, from, 0x80080000, (int)copy, 0, 0);
+		from = (a < b ? a : b) + 4;
+	} while (a && b && a - 0x83 * 4 != b - 0x5a * 4 && ++tries < 100);
+	table = a - 0x83 * 4;
+	SAY("the kernel's table is found by what a program put into it", a && b && table == b - 0x5a * 4);
+	if (!a || !b || table != b - 0x5a * 4) return;
+	SAY("at once, and nowhere else", !tries && !call(0x83, a + 4, 0x80080000, (int)look, 0, 0) && !call(0x83, b + 4, 0x80080000, (int)copy, 0, 0));
+	SAY("it's also where the kernel's own code says", (unsigned)GetSyscallHandler(0x2f) == in_table(0x2f));
+	SAY("the kernel says the same address", (unsigned)call(0x5b, 0x2f, 0, 0, 0, 0) == in_table(0x2f) && in_table(0x2f));
+	SAY("a function of the kernel can be called there", ((int (*)(void))in_table(0x2f))() == GetThreadId());
+	their_wait = (int (*)(int))in_table(0x44); call(0x74, 0x44, (int)my_wait, 0, 0, 0);
+	ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; int id = CreateSema(&s), was = waited; call(0xfc, 100, (int)wake, id, 0, 0);
+	SAY("a function around one of the kernel's waits as that one does", WaitSema(id) == id && waited == was + 1);
+	unsigned old = in_table(0x50); to_table(0x50, (unsigned)answer);
+	SAY("what a program writes into the table by itself counts", call(0x50, 31, 0, 0, 0, 0) == 42);
+	to_table(0x50, old); SAY("and it can be put back", call(0x50, 31, 0, 0, 0, 0) != 42);
+	static const unsigned sum[] = { 0x00851021, 0x03e00008, 0, 0 }; // addu v0, a0, a1; jr ra
+	call(0x5a, 0x80075000, (int)sum, sizeof sum, 0, 0); FlushCache(0); FlushCache(2); call(0x74, 0x51, 0x80075000, 0, 0, 0);
+	SAY("code that was put into the kernel runs", call(0x51, 30, 12, 0, 0, 0) == 42);
+	call(0x74, 0x52, (int)held, 0, 0, 0); rang = 0; call(0xfc, 20, (int)ring, 83, 0, 0);
+	int inside = call(0x52, 0, 0, 0, 0, 0); wait(400);
+	SAY("no interrupt comes into such a function, but behind it", inside == 0 && rang == 83);
+}
+
 // The program hands over to itself, as a game's starter does to the game. These keep their values: the start only clears what
 // has none. `old` counts what the first program's thread and handler still do.
 static volatile int old = 1, first = -1;
@@ -107,6 +148,7 @@ static int second(int count, char **args) {
 	rang = 0; call(0xfc, 200, (int)ring, 82, 0, 0); field(); field();
 	ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; int id = CreateSema(&s); call(0xfc, 100, (int)wake, id, 0, 0); WaitSema(id);
 	SAY("the threads and handlers of the one before are gone", rang == 82 && old == 1);
+	int was = waited; SignalSema(id); WaitSema(id); SAY("and what it put into the kernel", waited == was);
 	printf("done\n");
 	return 0;
 }
@@ -158,6 +200,7 @@ int main(int count, char **args) {
 	SAY("a reset empties the channel to the graphics chip", *(volatile unsigned *)0x1000a020 == 0);
 	rang = 0; call(0xfc, 20, (int)ring, 79, 0, 0); wait(400);
 	SAY("and alarms go on after it", rang == 79);
+	in_kernel();
 	hand_over();
 	return 0;
 }
