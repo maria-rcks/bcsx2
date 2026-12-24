@@ -11,13 +11,27 @@
 #include "say.h"
 static unsigned char buf[4096] __attribute__((aligned(64)));
 
+// The version of a server, as a game's library asks for it before it does anything else with it.
+static const char *version(int server) {
+	static SifRpcClientData_t c __attribute__((aligned(64)));
+	static char answer[64] __attribute__((aligned(64)));
+	memset(&c, 0, sizeof c); memset(answer, 0, sizeof answer); FlushCache(0);
+	while (sceSifBindRpc(&c, server, 0) >= 0 && !c.server);
+	sceSifCallRpc(&c, 255, 0, 0, 0, answer, 4, 0, 0);
+	return answer;
+}
+
 // As a game begins: the second processor starts again with the image on the disc. Its file manager and loader are ps2sdk's own.
 static void again(void) {
 	int fd, r, left = 0;
+	SAY("without an image the loader fits any version", !memcmp(version(0x80000006), "....", 4));
+	SAY("and the file manager is the ROM's", !memcmp(version(0x80000001), "1000", 4));
 	fioExit(); SifLoadFileExit(); SifExitRpc();
 	while (!SifIopReset("rom0:UDNL cdrom0:\\IOPRP.IMG;1", 0));
 	while (!SifIopSync());
-	SifInitRpc(0); SifLoadFileInit(); fioInit();
+	SifInitRpc(0);
+	SAY("the image's own loader says its version", !memcmp(version(0x80000006), "3100", 4));
+	SifLoadFileInit(); fioInit();
 	memset(buf, 0, sizeof buf); FlushCache(0);
 	fd = fioOpen("cdrom0:\\ONE.TXT;1", 1);
 	r = fioRead(fd, buf, sizeof buf);

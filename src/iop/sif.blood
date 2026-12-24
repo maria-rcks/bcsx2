@@ -28,6 +28,8 @@ pub struct Sif {
     stream_left: u32 = 0
     /// Modules from the image with which the main processor started this side again: name, version and file.
     image: Vec<ImageModule>
+    /// The version of the kernel that the image was made for, four digits, or nothing when it doesn't say.
+    image_version: str = ""
     /// How often it did that.
     pub restarts: u32 = 0
 }
@@ -249,7 +251,7 @@ fn Machine.sif_command_arrived(mut m: Machine) needs { std.Unsafe, Host } {
     let w: [u32; 16] = [0; 16]
     for i in 0u32..16u32 { w[i.to_u64()] = m.iop_word(COMMANDS + i * 4) }
     let id = w[2]
-    if m.trace { m.note("message ${hex(id)} (${hex(w[3])}, ${hex(w[4])}, ${hex(w[8])}, ${hex(w[13])})") }
+    if m.trace && id != 0x80000009 && id != 0x8000000a { m.note("message ${hex(id)} (${hex(w[3])}, ${hex(w[4])}, ${hex(w[8])}, ${hex(w[13])})") }
     let handler = m.sif.handlers.lookup(id) ?? (0u32, 0u32)
     if (id >> 31) == 0 && id < m.sif.user_count && m.sif.user_table != 0 { handler = (m.iop_word(m.sif.user_table + id * 8), m.iop_word(m.sif.user_table + id * 8 + 4)) }
     if handler.0 != 0 {
@@ -295,6 +297,7 @@ fn Machine.sif_command_arrived(mut m: Machine) needs { std.Unsafe, Host } {
 fn Machine.iop_reboot(mut m: Machine, command: str) needs { std.Unsafe, Host } {
     m.sif.restarts += 1
     m.sif.image = []
+    m.sif.image_version = ""
     let time: u64 = 40000
     for path in command.split(" ") {
         if !path.contains(":") || path.starts_with("rom") { continue }
@@ -304,6 +307,7 @@ fn Machine.iop_reboot(mut m: Machine, command: str) needs { std.Unsafe, Host } {
         }
         time += cycles
         m.image_read(data)
+        if version_in(data) is .Some(v) { m.sif.image_version = v }
     }
     m.sif.smflag = 0
     m.sif.to_ee.clear()
@@ -318,6 +322,20 @@ fn Machine.iop_reboot(mut m: Machine, command: str) needs { std.Unsafe, Host } {
     m.iop.k.calls.clear()
     m.iop.limit = 0
     m.iop_plan(.Boot, time)
+}
+/// The version in an image: modules of the kernel carry `PsII`, their name in 8 letters and four digits as a text.
+@overflow(wrap)
+fn version_in(d: [u8]) -> Option<str> {
+    let at: u64 = 0
+    while at + 16 <= d.len() {
+        if u32_at(d, at) == 0x49497350 {
+            let name = std.text.from_utf8_lossy(d[at + 4..at + 12])
+            let digits = std.text.from_utf8_lossy(d[at + 12..at + 16])
+            if (name == "fileio  " || name == "sysmem  " || name == "loadcore") && (std.num.parse_u64(digits) ?? 0) >= 1000 { return .Some(digits) }
+        }
+        at += 1
+    }
+    .None
 }
 /// Notes the modules in an image: a list with 16 bytes for each file, of which 10 are its name and the last 4 its size. The files
 /// lie behind each other in the same order, each from a multiple of 16 on, and the list is the second of them.

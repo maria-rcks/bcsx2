@@ -55,6 +55,9 @@ pub struct Machine {
     /// Write down every kernel call, message and interrupt.
     pub trace: bool = false
     pub traced: std.bytes.Bytes
+    /// With a number here only what is new is written down, and no more than so much.
+    pub trace_new: u64 = 0
+    trace_seen: Map<str, u64>
     /// What the program printed.
     pub out: std.bytes.Bytes
 }
@@ -64,12 +67,19 @@ pub fn Machine.new(mem: Mem) -> Machine needs { std.Unsafe } {
     for _i in 0..16384 { io.push(0) }
     Machine {
         gs: GsPort.new(mem.vram), mem, io: move io, kernel: Kernel.new(), jit: Jit.off(), sif: Sif.new(), ipu: Ipu.new(), iop: Iop.new(),
-        missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(),
+        missing: Map.new(), out: std.bytes.Bytes.new(), traced: std.bytes.Bytes.new(), trace_seen: Map.new(),
     }
 }
 
 pub fn Machine.note(mut m: Machine, what: str) {
     if !m.trace { return }
+    if m.trace_new > 0 {
+        // The same function with other numbers isn't new, except where the first number is a function too: SetSyscall and Deci2Call.
+        let key = if what.starts_with("call 00000074") || what.starts_with("call 0000007c") { what.split(",")[0].clone() } else { what.split(" (")[0].clone() }
+        if m.trace_seen.lookup(key) is .Some(_) { return }
+        m.trace_seen.insert(key, 1)
+        if m.trace_seen.len() >= m.trace_new { m.trace = false }
+    }
     m.traced.push_str("${m.cpu.cycles} thread ${m.kernel.current}: $what\n")
 }
 

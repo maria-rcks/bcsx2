@@ -622,7 +622,7 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         m.cpu.jump(entry)
         return
     }
-    if m.trace && n != END_HANDLER_CALL { m.note("call ${hex(n)} (${hex(a0)}, ${hex(a1)}, ${hex(a2)}, ${hex(a3)}) from ${hex(m.cpu.pc)}") }
+    if m.trace && n != END_HANDLER_CALL && n != END_CALL_CALL { m.note("call ${hex(n)} (${hex(a0)}, ${hex(a1)}, ${hex(a2)}, ${hex(a3)}) from ${hex(m.cpu.pc)}") }
     let now = m.kernel.current.to_u64()
     match n {
         END_HANDLER_CALL => m.end_handler()
@@ -812,7 +812,14 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
         }
         0x79 => m.answer(sx(m.sif_set_kernel_reg(a0, a1)))
         0x7a => m.answer(sx(m.sif_kernel_reg(a0)))
-        0x7c => m.answer(0)
+        // The channel to a developer's machine. There is none, and a program that hears so doesn't wait for it. 10 only prints.
+        0x7c => {
+            m.miss("ee.deci2")
+            if a0 == 0x10 {
+                m.out.push_str(m.mem.text(m.mem.word(a1), 1000))
+                m.answer(0)
+            } else { m.answer(FAILED) }
+        }
         0x7e => m.answer(0)
         0x7f => m.answer(RAM_SIZE)
         0x0d | 0x0e => {
@@ -857,6 +864,11 @@ pub fn Machine.syscall(mut m: Machine) needs { std.Unsafe, Host } {
                 if n == 0x6e { m.kernel.config2[k] = m.mem.byte(a0 + i) } else { m.mem.set_byte(a0 + i, m.kernel.config2[k]) }
                 i += 1
             }
+            m.answer(0)
+        }
+        // How far a console's board moves the picture in the modes that aren't a television's: x, y, width and height. Ours doesn't.
+        0x80 => {
+            for to in [a1, a2, a3, m.cpu.w(8)] { if to != 0 { m.mem.set_word(to, 0) } }
             m.answer(0)
         }
         0x82 => m.answer(0)

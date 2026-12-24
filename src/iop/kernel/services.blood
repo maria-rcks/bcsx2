@@ -165,6 +165,13 @@ fn Machine.service(mut m: Machine, n: u32) needs { std.Unsafe, Host } {
     }
 }
 
+/// Function 255 of the file manager and of the loader: their version as four letters. The library of the main processor compares
+/// it with its own, and may load nothing at all when it doesn't fit. Four points stand for any.
+fn Machine.reply_version(mut m: Machine, rom: str) needs { std.Unsafe, Host } {
+    let at = m.iop.k.services.reply
+    m.iop_put(at, "${if m.sif.image_version.len() == 4 { m.sif.image_version } else { rom }}....")
+    m.iop_ret(at)
+}
 /// Answers a call with one word.
 pub fn Machine.reply_word(mut m: Machine, x: u32) needs { std.Unsafe } {
     let at = m.iop.k.services.reply
@@ -176,6 +183,7 @@ pub fn Machine.reply_word(mut m: Machine, x: u32) needs { std.Unsafe } {
 
 @overflow(wrap)
 fn Machine.serve_files(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, Host } {
+    if number == 255 { return m.reply_version("1000") }
     let w = [m.iop_word(b), m.iop_word(b + 4), m.iop_word(b + 8), m.iop_word(b + 12)]
     let guest = w[0] < 32 && m.iop.k.files[w[0].to_u64()].kind == .Module
     m.iop_then(Frame { after: .FileDone })
@@ -337,7 +345,7 @@ fn Machine.serve_modules(mut m: Machine, number: u32, b: u32) needs { std.Unsafe
         8 => m.reply_word(m.module_unload(first))
         9 => m.reply_word(m.module_named(m.iop_text(b + 8, 252)))
         10 => m.reply_word(m.module_at(first))
-        255 => m.reply_word(0x104)
+        255 => m.reply_version("....")
         _ => {
             m.miss("iop.modules.$number")
             m.reply_word(err(1))

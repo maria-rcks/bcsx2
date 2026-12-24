@@ -112,6 +112,8 @@ static void in_kernel(void) {
 	SAY("it's also where the kernel's own code says", (unsigned)GetSyscallHandler(0x2f) == in_table(0x2f));
 	SAY("the kernel says the same address", (unsigned)call(0x5b, 0x2f, 0, 0, 0, 0) == in_table(0x2f) && in_table(0x2f));
 	SAY("a function of the kernel can be called there", ((int (*)(void))in_table(0x2f))() == GetThreadId());
+	int moved[4] = { 5, 6, 7, 8 }; if (in_table(0x80)) _GetGsDxDyOffset(0x50, &moved[0], &moved[1], &moved[2], &moved[3]);
+	SAY("the picture isn't moved, and that is written down", !(moved[0] | moved[1] | moved[2] | moved[3]));
 	their_wait = (int (*)(int))in_table(0x44); call(0x74, 0x44, (int)my_wait, 0, 0, 0);
 	ee_sema_t s; memset(&s, 0, sizeof s); s.max_count = 1; int id = CreateSema(&s), was = waited; call(0xfc, 100, (int)wake, id, 0, 0);
 	SAY("a function around one of the kernel's waits as that one does", WaitSema(id) == id && waited == was + 1);
@@ -200,6 +202,8 @@ int main(int count, char **args) {
 	SAY("a reset empties the channel to the graphics chip", *(volatile unsigned *)0x1000a020 == 0);
 	rang = 0; call(0xfc, 20, (int)ring, 79, 0, 0); wait(400);
 	SAY("and alarms go on after it", rang == 79);
+	static char text[] = "ok    a text for developers is printed\n"; char *said = text; FlushCache(0); call(0x7c, 0x10, (int)&said, 0, 0, 0);
+	unsigned open[4] = { 0x210, 0, (unsigned)never, (unsigned)room }; SAY("no developer's machine is there, and that is said", call(0x7c, 1, (int)open, 0, 0, 0) < 0);
 	in_kernel();
 	hand_over();
 	return 0;

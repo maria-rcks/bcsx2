@@ -114,6 +114,15 @@ fn video_name(mode: u32) -> str {
     match mode { 2 => "NTSC, 60 fields a second", 3 => "PAL, 50 fields a second", 0x50 => "480p", 0x51 => "1080i", 0x52 => "720p", 0x53 => "576p", 0x1a | 0x1b | 0x1c | 0x1d => "VGA", _ => "mode $mode" }
 }
 
+/// The module that offers a server for the main processor.
+fn server_name(number: str) -> str {
+    match number {
+        "80000001" => "FILEIO", "80000003" => "FILEIO's memory", "80000006" => "LOADFILE"
+        "80000592" | "80000593" | "80000595" | "80000596" | "80000597" | "8000059a" | "8000059c" => "CDVDFSV"
+        "80000400" => "MCSERV", "80000480" => "XMCSERV", "80000100" | "80000101" | "8000010f" | "8000011f" => "PADMAN"
+        "80000901" | "80000902" | "80000903" => "MTAPMAN", _ => "a module without a known name"
+    }
+}
 /// Which part of the page a note belongs to, and its words.
 fn in_words(what: str) -> (u64, str) {
     let p = what.split(".")
@@ -145,6 +154,8 @@ fn in_words(what: str) -> (u64, str) {
         return (1, "${iop_name(p[1], n) ?? "a function without a known name"}, number $n of the library ${p[1]}")
     }
     if what.starts_with("video.mode ") { return (3, "the video mode ${video_name((std.num.parse_u64(what.split(" ")[1]) ?? 0).to_u32())}") }
+    if what.starts_with("sif.bind.") { return (1, "the server of ${server_name(what[9..])} (${what[9..]}), which wasn't there") }
+    if what == "ee.deci2" { return (0, "the channel to a developer's machine, over which programs report mistakes") }
     if what.starts_with("fifo.") {
         let device = match what[5..13] { "10004000" => "vector unit 0", "10005000" => "vector unit 1", "10006000" => "the graphics chip", _ => "the video decoder" }
         return (3, "data for $device while its queue was full, so that data was lost")

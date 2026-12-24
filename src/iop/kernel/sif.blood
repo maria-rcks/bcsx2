@@ -197,6 +197,10 @@ fn Machine.rpc_bind(mut m: Machine, w: [u32; 16]) needs { std.Unsafe } {
             at = m.iop_word(at + 56)
         }
     }
+    // It asks again until there is one, so what is still noted at the end was asked for in vain.
+    let vain = "sif.bind.${hex(w[8])}"
+    if r[9] == 0 { m.miss(vain) } else { let _ = m.missing.remove(vain) }
+    if m.trace { m.note("server ${hex(w[8])} is ${if r[9] == 0 { "asked for in vain" } else { "found" }}") }
     m.sif_message(r, 0, [])
 }
 /// The end of a call: the same names that the call came with.
@@ -218,6 +222,7 @@ fn Machine.rpc_call(mut m: Machine, w: [u32; 16]) needs { std.Unsafe } {
     let server = w[13]
     let queue = m.iop_word(server + 64)
     if server == 0 || queue == 0 { return m.miss("sif.call.server") }
+    if m.trace { m.note("server ${hex(m.iop_word(server))} function ${hex(w[8])} (${w[9]} bytes, up to ${w[11]} back)") }
     m.iop_set_word(server + 12, w[9])
     m.iop_set_word(server + 28, w[7])
     m.iop_set_word(server + 32, w[5])
@@ -272,6 +277,7 @@ fn Machine.rpc_loop(mut m: Machine, queue: u32) needs { std.Unsafe } {
 fn Machine.rpc_served(mut m: Machine, f: Frame, x: u32) needs { std.Unsafe } {
     let server = f.a
     let size = if x == 0 { 0 } else { m.iop_word(server + 44) }
+    if m.trace { m.note("server ${hex(m.iop_word(server))} function ${hex(m.iop_word(server + 36))} is done (${if size < 4 { "nothing" } else { hex(m.iop_word(x)) }})") }
     let r: [u32; 16] = [0; 16]
     r[0] = 64 | (size << 8)
     r[2] = 0x80000008
