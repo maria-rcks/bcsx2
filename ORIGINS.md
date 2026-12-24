@@ -40,3 +40,5 @@ PCSX2 2.8.2 was downloaded as a program, to see which processor its Mac build is
 The numbers of the video modes are in ps2sdk's and gsKit's headers. How many lines and fields a second has in each was written from general knowledge of the television standards and of VESA's list of timings. No document was opened for them, and no console has confirmed them.
 
 The formats of CSO and CHD images, of LZMA and FLAC data, and of the file system on memory cards were written from the same general knowledge, and checked against files made by `chdman` 0.264 and cards written by ps2sdk's driver.
+
+To measure them beside bcsx2, these were run, and only their documentation and options were read: PCSX2 2.8.2 with OpenPS2BIOS 0.8, ps2emu 5a67934, Ether e780ef3 and PS2e 289ec3a. Nothing of them is in bcsx2.
