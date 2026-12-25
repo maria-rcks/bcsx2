@@ -38,8 +38,6 @@ const ORDERS: u64 = 0x61000
 /// Four numbers that a worker looks at first (kind, state, first and last row), then the job.
 const ORDER: u64 = 384
 const ORDERS_KEPT: u32 = 8192
-/// CPU workers share a smaller part of the ring to keep the orders in cache.
-const CORE_ORDERS: u32 = 2048
 /// Data of uploads, used in a circle.
 const SPOOL: u64 = ORDERS + 384 * 8192
 const SPOOL_SIZE: u64 = 0x1000000
@@ -145,7 +143,7 @@ pub fn team_work(team: u64, vram: u64, me: u32, hands: u32) needs { std.Unsafe, 
         let ready = team_next(team, done)
         if ready == done { return }
         while done != ready {
-            let at = team + ORDERS + (done & (CORE_ORDERS - 1)).to_u64() * ORDER
+            let at = team + ORDERS + (done & (ORDERS_KEPT - 1)).to_u64() * ORDER
             if peek32(at) == 0 {
                 let from = team + STATES + peek32(at + 4).to_u64() * STATE
                 let known = std.ffi.Ptr.from_raw<Known>(from).read()
@@ -162,11 +160,10 @@ pub fn team_work(team: u64, vram: u64, me: u32, hands: u32) needs { std.Unsafe, 
                 let wait = if owner <= me { me - owner } else { me + hands - owner }
                 if first + wait.to_i32() <= last { g.carry_out(std.ffi.Ptr.from_raw<Order>(at + 16).read()) }
             }
+            poke64(mine + 8, g.count.pixels)
             done += 1
+            show(mine, done)
         }
-        // Release the batch together. Meetings within it use MET and PARTED.
-        poke64(mine + 8, g.count.pixels)
-        show(mine, done)
     }
 }
 
@@ -242,8 +239,6 @@ pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
     if g.card { g.wait_for_card() }
     g.count.pixels = g.pixels()
     g.team = 0
-    // Pending spreads belong to the old team. A newly hired card marks all pages again.
-    g.any_touched = false
     g.card = false
     g.scale = 1
 }
@@ -281,7 +276,8 @@ fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } 
     // After a wait, nothing is noted any more, but this state goes on being used.
     if !g.marked { g.claim() }
     if !g.state_known { g.tell_state() }
-    let at = g.room()
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
     poke32(at, j.kind)
     // Smooth edges reach one row further.
     let more = if j.edges { 1 } else { 0 }
@@ -291,16 +287,13 @@ fn GsPort.order(mut g: GsPort, j: Order, fits: bool) needs { std.Unsafe, Host } 
     g.sent += 1
     if (g.sent & (g.now_shared().orders - 1)) == 0 { g.hand_out() }
 }
-/// Waits for room and returns the address of the next order.
-@inline @overflow(wrap) fn GsPort.room(mut g: GsPort) -> u64 needs { std.Unsafe, Host } {
-    let kept = if g.card { ORDERS_KEPT } else { CORE_ORDERS }
-    if g.sent - g.slowest >= kept - 1 {
-        g.hand_out()
-        let begun = g.tally.clock()
-        while g.sent - g.slowest > kept / 2 { g.look_around() }
-        g.tally.since(T_WAIT_ROOM, begun)
-    }
-    g.team + ORDERS + (g.sent & (kept - 1)).to_u64() * ORDER
+/// Waits until the ring has a free place.
+@inline @overflow(wrap) fn GsPort.room(mut g: GsPort) needs { std.Unsafe, Host } {
+    if g.sent - g.slowest < ORDERS_KEPT - 1 { return }
+    g.hand_out()
+    let begun = g.tally.clock()
+    while g.sent - g.slowest > ORDERS_KEPT / 2 { g.look_around() }
+    g.tally.since(T_WAIT_ROOM, begun)
 }
 /// Brings `slowest` up to date: how many jobs every worker has done.
 @overflow(wrap) fn GsPort.look_around(mut g: GsPort) needs { Host, std.Unsafe } {
@@ -332,7 +325,8 @@ fn GsPort.tell_state(mut g: GsPort) needs { std.Unsafe, Host } {
     let indexed = (g.draw.mode & TEXTURED) != 0 && g.draw.tex.indexed
     std.ffi.MutPtr.from_raw<Known>(to).write(Known { draw: g.draw, how_sampled: g.how_sampled, indexed })
     if indexed { for i in 0u64..256u64 { poke32(to + 1024 + i * 4, g.pal[i]) } }
-    let at = g.room()
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
     poke32(at, 0)
     poke32(at + 4, slot.to_u32())
     g.sent += 1
@@ -378,7 +372,8 @@ pub fn GsPort.catch_up(mut g: GsPort) needs { std.Unsafe, Host } {
 /// From here on, everything before is finished before anything after begins.
 @overflow(wrap)
 fn GsPort.let_meet(mut g: GsPort) needs { std.Unsafe, Host } {
-    poke32(g.room(), MEET)
+    g.room()
+    poke32(g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER, MEET)
     g.sent += 1
     g.forget_marks()
 }
@@ -416,7 +411,8 @@ fn GsPort.send_upload(mut g: GsPort, from: u64, size: u64) -> bool needs { std.U
     let to = g.team + SPOOL + (start & (SPOOL_SIZE - 1))
     let _ = Host.copy(to, from, size)
     g.spool = start + ((size + 63) & ~63u64)
-    let at = g.room()
+    g.room()
+    let at = g.team + ORDERS + (g.sent & (ORDERS_KEPT - 1)).to_u64() * ORDER
     poke32(at, UPLOAD)
     poke64(at + 16, to)
     poke64(at + 24, first)
