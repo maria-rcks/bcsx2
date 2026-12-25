@@ -463,7 +463,9 @@ fn GsPort.divide(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
 
 /// The texel at `x` in the row that begins at `row`, for each kind of format.
 @inline(always) @overflow(wrap) fn texel_at(vram: u64, x_table: u64, kind: u32, row: u32, x: u32, pal: [u32; 256]) -> u32 needs { std.Unsafe } {
-    let i = (row & 0x7fffffff) + peek32(x_table + (row >> 31).to_u64() * 8192 + x.to_u64() * 4)
+    // Only T8 and T4 switch tables by row. Otherwise the two rows of a filter share their x offsets.
+    let other = if kind == 2 || kind == 3 { (row >> 31).to_u64() * 8192 } else { 0 }
+    let i = (row & 0x7fffffff) + peek32(x_table + other + x.to_u64() * 4)
     match kind {
         0 => peek32(vram + (i & 0xfffff).to_u64() * 4)
         1 => peek16(vram + (i & 0x1fffff).to_u64() * 2).to_u32()
@@ -560,25 +562,22 @@ fn GsPort.four(g: GsPort, at: u64, end: u64) needs { std.Unsafe } {
     p = at
     let odd = us(0xff00ff)
     while p < end {
-        let u = vget(p + TEX_U) - vs(0x8000)
-        let v = vget(p + TEX_V) - vs(0x8000)
-        let fu = (u >> vs(12)) & vs(15)
-        let fv = (v >> vs(12)) & vs(15)
-        vput(p + X_LIST, (vs(16) - fu) * (vs(16) - fv))
-        vput(p + Y_LIST, fu * (vs(16) - fv))
-        vput(p + TEX_S, (vs(16) - fu) * fv)
-        vput(p + TEX_T, fu * fv)
-        let wa = uget(p + X_LIST)
-        let wb = uget(p + Y_LIST)
-        let wc = uget(p + TEX_S)
-        let wd = uget(p + TEX_T)
+        let fu = ((uget(p + TEX_U) - us(0x8000)) >> us(12)) & us(15)
+        let fv = ((uget(p + TEX_V) - us(0x8000)) >> us(12)) & us(15)
         let a = uget(p + TEXEL)
         let b = uget(p + TEXEL_B)
         let c = uget(p + TEXEL_C)
         let d = uget(p + TEXEL_D)
-        // Two channels at a time: a weighed sum stays below 65536.
-        let even_ = (a & odd) * wa + (b & odd) * wb + (c & odd) * wc + (d & odd) * wd
-        let rest = ((a >> us(8)) & odd) * wa + ((b >> us(8)) & odd) * wb + ((c >> us(8)) & odd) * wc + ((d >> us(8)) & odd) * wd
+        // Interpolate across, then down, keeping all eight fractional bits until the end.
+        // Each pair fits in one word: a channel reaches at most 255 * 16 * 16.
+        let top = ((a & odd) << us(4)) + ((b & odd) - (a & odd)) * fu
+        let bottom = ((c & odd) << us(4)) + ((d & odd) - (c & odd)) * fu
+        let even_ = (top << us(4)) + (bottom - top) * fv
+        let ga = (a >> us(8)) & odd
+        let gc = (c >> us(8)) & odd
+        let upper = (ga << us(4)) + (((b >> us(8)) & odd) - ga) * fu
+        let lower = (gc << us(4)) + (((d >> us(8)) & odd) - gc) * fu
+        let rest = (upper << us(4)) + (lower - upper) * fv
         uput(p + TEXEL, ((even_ >> us(8)) & odd) | (rest & us(0xff00ff00)))
         p += 32
     }
