@@ -39,7 +39,7 @@ const ORDERS: u64 = 0x61000
 const ORDER: u64 = 384
 const ORDERS_KEPT: u32 = 8192
 /// CPU workers share a smaller part of the ring to keep the orders in cache.
-const CORE_ORDERS: u32 = 1024
+const CORE_ORDERS: u32 = 2048
 /// Data of uploads, used in a circle.
 const SPOOL: u64 = ORDERS + 384 * 8192
 const SPOOL_SIZE: u64 = 0x1000000
@@ -162,10 +162,11 @@ pub fn team_work(team: u64, vram: u64, me: u32, hands: u32) needs { std.Unsafe, 
                 let wait = if owner <= me { me - owner } else { me + hands - owner }
                 if first + wait.to_i32() <= last { g.carry_out(std.ffi.Ptr.from_raw<Order>(at + 16).read()) }
             }
-            poke64(mine + 8, g.count.pixels)
             done += 1
-            show(mine, done)
         }
+        // Release the batch together. Meetings within it use MET and PARTED.
+        poke64(mine + 8, g.count.pixels)
+        show(mine, done)
     }
 }
 
@@ -241,6 +242,8 @@ pub fn GsPort.dismiss(mut g: GsPort) needs { std.Unsafe, Host } {
     if g.card { g.wait_for_card() }
     g.count.pixels = g.pixels()
     g.team = 0
+    // Pending spreads belong to the old team. A newly hired card marks all pages again.
+    g.any_touched = false
     g.card = false
     g.scale = 1
 }
