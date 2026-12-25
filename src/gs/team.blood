@@ -156,7 +156,8 @@ pub fn team_work(team: u64, vram: u64, me: u32, hands: u32) needs { std.Unsafe, 
                 // Most small primitives lie in the strips of one worker. Those of others end here.
                 let first = peek32(at + 8).to_i32() >> 4
                 let last = peek32(at + 12).to_i32() >> 4
-                let wait = (me + hands - first.to_u32() % hands) % hands
+                let owner = first.to_u32() % hands
+                let wait = if owner <= me { me - owner } else { me + hands - owner }
                 if first + wait.to_i32() <= last { g.carry_out(std.ffi.Ptr.from_raw<Order>(at + 16).read()) }
             }
             poke64(mine + 8, g.count.pixels)
