@@ -365,8 +365,7 @@ fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i
         D_OPEN => {
             let x = m.card_open(p, path, a[1] & 0xfff)
             if x.to_i32() < 0 { m.iop_ret(file_error(x)) } else {
-                let size = m.iop.k.services.cards.open[x.to_u64()].entry.length
-                m.iop.k.files[i] = OpenFile { kind: .Card, used: true, first: x, size, mode: a[1], list: [] }
+                m.iop.k.files[i] = OpenFile { kind: .Card, used: true, first: x, mode: a[1], list: [] }
                 m.iop_ret(i.to_u32())
             }
         }
@@ -461,6 +460,53 @@ test "a failed open leaves the save on the card" {
         let .Some((save, _)) = m.card_whole(0, "/save") else { assert false; return }
         assert save.len() == 4 && u32_at(save, 0) == 88
         assert empty == 0 && seen == 4 && peek32(mem.ram + 4) == 88
+
+        // Both descriptors must see the new end when appending in turn.
+        for _i in 0..4 { m.iop.k.files.push(OpenFile { list: [] }) }
+        for fd in [2u32, 3u32] {
+            m.card_io(D_OPEN, 0, "/save", [0, 3, 0, 0], fd.to_u64(), true)
+            assert m.iop.cpu.r[2] == fd
+            m.io_by_number(D_LSEEK, [fd, 0, 2, 0], true)
+            assert m.iop.cpu.r[2] == 4
+        }
+        poke32(mem.ram, 99)
+        m.io_by_number(D_WRITE, [3, 0, 4, 0], true)
+        assert m.iop.cpu.r[2] == 4
+        m.io_by_number(D_LSEEK, [2, 0, 2, 0], true)
+        assert m.iop.cpu.r[2] == 8
+        poke32(mem.ram, 111)
+        m.io_by_number(D_WRITE, [2, 0, 4, 0], true)
+        assert m.iop.cpu.r[2] == 4
+        for fd in [2u32, 3u32] { m.io_by_number(D_CLOSE, [fd, 0, 0, 0], true) }
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        let .Some((appended, _)) = m.card_whole(0, "/save") else { assert false; return }
+        assert appended.len() == 12
+        assert u32_at(appended, 0) == 88 && u32_at(appended, 4) == 99 && u32_at(appended, 8) == 111
+
+        // Truncating through another handle also moves the end back to zero.
+        m.card_io(D_OPEN, 0, "/save", [0, 3, 0, 0], 2, true)
+        assert m.iop.cpu.r[2] == 2
+        let truncated = m.card_open(0, "/save", 0x203)
+        assert truncated < 3
+        m.io_by_number(D_LSEEK, [2, 0, 2, 0], true)
+        assert m.iop.cpu.r[2] == 0
+        poke32(mem.ram, 222)
+        m.io_by_number(D_WRITE, [2, 0, 4, 0], true)
+        assert m.iop.cpu.r[2] == 4
+        m.card_close(truncated)
+        m.io_by_number(D_CLOSE, [2, 0, 0, 0], true)
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        let .Some((replaced, _)) = m.card_whole(0, "/save") else { assert false; return }
+        assert replaced.len() == 4 && u32_at(replaced, 0) == 222
+
+        // A directory descriptor has no card file handle.
+        m.card_io(D_DOPEN, 0, "/folder", [0, 0, 0, 0], 2, true)
+        assert m.iop.cpu.r[2] == 2
+        m.io_by_number(D_LSEEK, [2, 0, 2, 0], true)
+        assert m.iop.cpu.r[2] == err(9)
+        m.io_by_number(D_DCLOSE, [2, 0, 0, 0], true)
         assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
     } }
 }

@@ -411,7 +411,18 @@ fn Machine.io_by_number(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { 
         return m.iop_ret(if long == 0 { 1 } else { long.to_u32() })
     }
     if op == D_LSEEK {
-        let base = match a[2] { 0 => 0, 1 => m.iop.k.files[i].at, _ => m.iop.k.files[i].size }
+        let base = match a[2] {
+            0 => 0
+            1 => m.iop.k.files[i].at
+            _ => if kind == .Card {
+                // Another handle can extend or truncate the save between seeks.
+                let handle = m.iop.k.files[i].first
+                if !m.card_file(handle) { return m.iop_ret(err(9)) }
+                let j = handle.to_u64()
+                if (m.iop.k.services.cards.open[j].entry.mode & M_EXISTS) == 0 { return m.iop_ret(err(9)) }
+                m.iop.k.services.cards.open[j].entry.length
+            } else { m.iop.k.files[i].size }
+        }
         let to = base + a[1]
         if to.to_i32() < 0 { return m.iop_ret(err(22)) }
         m.iop.k.files[i].at = to
@@ -462,10 +473,6 @@ fn Machine.io_by_number(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { 
             let at = m.iop.k.files[i].at
             let (n, time) = if op == D_READ { m.card_read(handle, at, host, a[2]) } else { m.card_write(handle, at, host, a[2]) }
             if n.to_i32() > 0 { m.iop.k.files[i].at = at + n }
-            // A full card can take part of a write, or none, even after a seek past the end.
-            if op == D_WRITE && m.card_file(handle) {
-                m.iop.k.files[i].size = m.iop.k.services.cards.open[handle.to_u64()].entry.length
-            }
             m.iop_ret(n)
             m.iop_pause(time, Frame { after: .Answer })
         }
