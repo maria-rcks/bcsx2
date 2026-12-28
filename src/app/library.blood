@@ -343,8 +343,8 @@ pub fn Shelf.save(s: Shelf, support: str) -> bool needs { std.sys.Fs } {
         if std.sys.Fs.exists(path)? {
             let _ = std.json.decode<Shelf>(std.sys.Fs.read_text(path)?)?
         }
-        std.sys.Fs.write("$path.new", std.bytes.of_str(std.json.encode(s)))?
-        std.sys.Fs.rename("$path.new", path)?
+        // Fs.write already replaces the file atomically. Leave any older interrupted save intact.
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(s)))?
         true
     } catch { _ => false }
 }
@@ -687,11 +687,15 @@ test "it is written down and read again" {
         assert t.games.len() == 1 && t.games[0].path == "/g/a \"b\".iso" && t.games[0].title == "New name"
         assert t.next == 2 && t.turn == 2 && t.games[0].played == 1
         assert !there("/s/library.json.new")
+        // An interrupted save from an older version may have left a complete library here.
+        let pending = std.sys.Fs.read_text("/s/library.json")?
+        std.sys.Fs.write("/s/library.json.new", std.bytes.of_str(pending))?
         // Imported titles can contain the separators used by the library window.
         let title = "Blue${PART}Sky${ROW}2"
         let _ = s.put("/g/sky.iso", title, About { serial: "", volume: "" })
         assert s.save("/s")
         let again = load_shelf("/s")
+        assert std.sys.Fs.read_text("/s/library.json.new")? == pending
         assert again.games[1].title == title
         let rows = again.rows("/s").split(ROW)
         assert rows.len() == 2 && rows[0].split(PART)[1] == "New name"
