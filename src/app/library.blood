@@ -218,7 +218,9 @@ pub fn Shelf.put(mut s: Shelf, path: str, title: str, about: About) -> u64 needs
         }
     }
     let id = s.next
-    s.next += 1
+    // After wrapping, the next number may belong to another game.
+    while id == 0 || s.place(id) is .Some(_) { id = id.wrapping_add(1) }
+    s.next = std.num.max(1u64, id.wrapping_add(1))
     s.games.push(Game { id, path: path.clone(), title: title.clone(), serial: about.serial.clone(), played: 0 })
     id
 }
@@ -292,22 +294,22 @@ pub fn load_shelf(support: str) -> Shelf needs { std.sys.Fs } {
         }
         return Shelf.new()
     } }
-    // Whatever somebody changed by hand, numbers are never given twice.
-    for g in s.games {
-        if g.id >= s.next { s.next = g.id + 1 }
+    // Reserve every original number before repairing duplicates. A hand-edited
+    // library can already contain the largest number, so allocation can wrap.
+    let seen = Set.new<u64>()
+    for g in mut s.games {
+        if !seen.insert(g.id) { g.id = 0 }
+        if g.id >= s.next { s.next = g.id.wrapping_add(1) }
         if g.played >= s.turn { s.turn = g.played + 1 }
     }
-    if s.next == 0 { s.next = 1 }
     if s.turn == 0 { s.turn = 1 }
-    // Keep the first owner of each number. Zero means no selection.
-    // Allocate above all existing numbers, including those later in the list.
-    let seen = Set.new<u64>()
-    for i in 0..s.games.len() {
-        let id = s.games[i].id
-        if id == 0 || !seen.insert(id) {
-            s.games[i].id = s.next
-            s.next += 1
-        }
+    // Zero means no selection. Leave the next free number ready for an import.
+    while s.next == 0 || seen.contains(s.next) { s.next = s.next.wrapping_add(1) }
+    for g in mut s.games {
+        if g.id != 0 { continue }
+        g.id = s.next
+        s.next = s.next.wrapping_add(1)
+        while s.next == 0 || seen.contains(s.next) { s.next = s.next.wrapping_add(1) }
     }
     s
 }
@@ -684,6 +686,24 @@ test "a library from another version is read, and a broken one is kept" {
         let again = load_shelf("/s")
         assert again.games.len() == 3 && again.with_path("/c") == edited.with_path("/c")
         assert again.next > again.with_path("/c") && again.next > b
+        // A library may already use the last number. New games must still get distinct, nonzero numbers.
+        std.sys.Fs.write("/s/library.json", b"{\"games\":[{\"id\":1,\"path\":\"/a\",\"title\":\"A\"},{\"id\":18446744073709551615,\"path\":\"/b\",\"title\":\"B\"},{\"id\":0,\"path\":\"/c\",\"title\":\"C\"}]}")?
+        let full = load_shelf("/s")
+        assert full.with_path("/a") == 1 && full.with_path("/b") == 0xffffffffffffffffu64
+        assert full.with_path("/c") > 1
+        let d = full.put("/d", "D", About { serial: "", volume: "" })
+        let e = full.put("/e", "E", About { serial: "", volume: "" })
+        assert d != 0 && e != 0 && d != e
+        full.remove(d)
+        assert full.with_path("/d") == 0 && full.games.len() == 4
+        assert full.save("/s")
+        let kept = load_shelf("/s")
+        assert kept.with_path("/a") == 1 && kept.with_path("/b") == 0xffffffffffffffffu64
+        assert kept.with_path("/c") == full.with_path("/c") && kept.with_path("/e") == e
+        std.sys.Fs.write("/s/library.json", b"{\"next\":18446744073709551615,\"games\":[{\"id\":1,\"path\":\"/a\",\"title\":\"A\"}]}")?
+        let last = load_shelf("/s")
+        assert last.put("/b", "B", About { serial: "", volume: "" }) == 0xffffffffffffffffu64
+        assert last.put("/c", "C", About { serial: "", volume: "" }) == 2
         std.sys.Fs.write("/s/library.json", b"{\"games\":[{")?
         // If recovery could not move the file aside, the only copy is still here.
         assert !Shelf.new().save("/s")
