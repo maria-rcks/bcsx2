@@ -306,6 +306,11 @@ pub fn Shelf.save(s: Shelf, support: str) -> bool needs { std.sys.Fs } {
     let path = "$support/library.json"
     try {
         std.sys.Fs.make_dir_all(support)?
+        // Recovery can fail on a volume without hard links. Never replace
+        // the only copy of a library that we still cannot read.
+        if std.sys.Fs.exists(path)? {
+            let _ = std.json.decode<Shelf>(std.sys.Fs.read_text(path)?)?
+        }
         std.sys.Fs.write("$path.new", std.bytes.of_str(std.json.encode(s)))?
         std.sys.Fs.rename("$path.new", path)?
         true
@@ -657,7 +662,12 @@ test "a library from another version is read, and a broken one is kept" {
         std.sys.Fs.write("/s/library.json", b"{\"version\":9,\"new\":[1],\"games\":[{\"id\":7,\"path\":\"/a.iso\",\"title\":\"A\",\"color\":3}]}")?
         let s = load_shelf("/s")
         assert s.games.len() == 1 && s.next == 8 && s.turn == 1
+        assert s.save("/s")
         std.sys.Fs.write("/s/library.json", b"{\"games\":[{")?
+        // If recovery could not move the file aside, the only copy is still here.
+        assert !Shelf.new().save("/s")
+        assert std.sys.Fs.read_text("/s/library.json")? == "{\"games\":[{"
+        assert !there("/s/library.json.new")
         assert load_shelf("/s").games.is_empty()
         assert !there("/s/library.json") && there("/s/library that can't be read.json")
         std.sys.Fs.write("/s/library.json", b"second")?
