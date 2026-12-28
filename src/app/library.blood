@@ -282,7 +282,11 @@ fn cover_of(support: str, g: Game) -> str needs { std.sys.Fs } {
 /// A row for each game: number, name, path, picture, where its own picture goes, and 1 when the file is gone.
 pub fn Shelf.rows(s: Shelf, support: str) -> str needs { std.sys.Fs } {
     let rows: Vec<str> = []
-    for g in s.games { rows.push(std.text.join(["${g.id}", g.title.clone(), g.path.clone(), cover_of(support, g), own_cover(support, g), if there(g.path) { "0" } else { "1" }], PART)) }
+    for g in s.games {
+        // Keep the saved title intact. Only the window treats these characters as separators.
+        let title = g.title.replace(PART, "").replace(ROW, "")
+        rows.push(std.text.join(["${g.id}", title, g.path.clone(), cover_of(support, g), own_cover(support, g), if there(g.path) { "0" } else { "1" }], PART))
+    }
     std.text.join(rows, ROW)
 }
 
@@ -492,7 +496,7 @@ fn Desk.locate(mut d: Desk, id: u64, path: str) needs { std.Unsafe, std.sys.Fs, 
     let .Some(at) = d.shelf.place(id) else { return }
     let whole = std.path.resolve(path) ?? path.clone()
     if ending(whole) == "cue" { whole = cue_file(whole, std.sys.Fs.read_text(whole) ?? "") }
-    let title = d.shelf.games[at].title.clone()
+    let title = d.shelf.games[at].title.replace(PART, "").replace(ROW, "")
     let .Some(about) = look_at(whole) else { return tell_them("This file isn’t a PlayStation 2 disc", "") }
     if about.serial != d.shelf.games[at].serial { return tell_them("This is another game", "The disc isn’t “$title”.") }
     let old = std.path.parent(d.shelf.games[at].path) ?? ""
@@ -516,7 +520,8 @@ fn Desk.start(mut d: Desk, id: u64) needs { std.sys.Fs, Library } {
         d.show(0)
         return Library.gone(id)
     }
-    let text = "$path$PART${d.shelf.games[at].title}"
+    let title = d.shelf.games[at].title.replace(PART, "").replace(ROW, "")
+    let text = "$path$PART$title"
     d.shelf.play(id)
     d.keep()
     Library.play(id, std.bytes.of_str(text), text.len())
@@ -682,6 +687,16 @@ test "it is written down and read again" {
         assert t.games.len() == 1 && t.games[0].path == "/g/a \"b\".iso" && t.games[0].title == "New name"
         assert t.next == 2 && t.turn == 2 && t.games[0].played == 1
         assert !there("/s/library.json.new")
+        // Imported titles can contain the separators used by the library window.
+        let title = "Blue${PART}Sky${ROW}2"
+        let _ = s.put("/g/sky.iso", title, About { serial: "", volume: "" })
+        assert s.save("/s")
+        let again = load_shelf("/s")
+        assert again.games[1].title == title
+        let rows = again.rows("/s").split(ROW)
+        assert rows.len() == 2 && rows[0].split(PART)[1] == "New name"
+        let fields = rows[1].split(PART)
+        assert fields.len() == 6 && fields[0] == "2" && fields[1] == "BlueSky2" && fields[2] == "/g/sky.iso"
     }
 }
 test "a library from another version is read, and a broken one is kept" {
