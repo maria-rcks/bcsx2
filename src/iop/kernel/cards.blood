@@ -234,7 +234,12 @@ fn Machine.serve_cards(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
             }
             state
         }
-        0x79 => if !m.card_formatted(p) { err(2) } else { m.card_delete(p, m.card_names(p, m.iop_text(b + 20, 1023))) }
+        0x79 => if !m.card_formatted(p) { err(2) } else {
+            match m.card_find(p, m.card_names(p, m.iop_text(b + 20, 1023))) {
+                .Some(e) => m.card_delete(p, move e)
+                .None => err(4)
+            }
+        }
         0x7b => {
             let names = m.card_names(p, m.iop_text(b + 20, 1023))
             let was = "/${m.iop.k.services.cards.here[p]}"
@@ -380,8 +385,16 @@ fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i
             m.iop_ret(i.to_u32())
         }
         D_REMOVE | D_RMDIR => {
-            let x = if m.card_formatted(p) { m.card_delete(p, m.card_names(p, path)) } else { err(2) }
-            m.iop_ret(file_error(x))
+            // Unlike the card library's delete, each file operation accepts only one kind of entry.
+            let x = if !m.card_formatted(p) { file_error(err(2)) } else {
+                match m.card_find(p, m.card_names(p, path)) {
+                    .None => file_error(err(4))
+                    .Some(e) if op == D_RMDIR && (e.mode & M_FOLDER) == 0 => err(20)
+                    .Some(e) if op == D_REMOVE && (e.mode & M_FOLDER) != 0 && !e.name.is_empty() => err(21)
+                    .Some(e) => file_error(m.card_delete(p, move e))
+                }
+            }
+            m.iop_ret(x)
         }
         D_MKDIR => {
             let x = m.card_open(p, path, 0x40)
@@ -631,7 +644,9 @@ test "handles to a deleted save can't reach its replacement" {
         let other = m.card_open(1, "/old", 0x202)
         assert other < 3
         let .Some(before) = m.card_find(0, ["old"]) else { assert false; return }
-        assert m.card_delete(0, ["old"]) == 0
+        m.iop_put(0x114, "/old\0")
+        m.serve_cards(0x79, 0x100)
+        assert m.iop.k.services.cards.last == 0
         let (stale_read, _) = m.card_read(reader, 0, mem.ram, 4)
         m.card_close(reader)
 
@@ -653,7 +668,17 @@ test "handles to a deleted save can't reach its replacement" {
         assert m.card_open(0, "/folder", 0x40) == 0
         let nested = m.card_open(0, "/folder/new", 0x202)
         assert nested == old
-        assert m.card_delete(0, ["folder", "new"]) == 0
+        m.card_io(D_RMDIR, 0, "/folder", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == err(90)
+        m.card_io(D_REMOVE, 0, "/folder/new", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == 0
+
+        // A wrong-type request must not free clusters or invalidate the open save.
+        let free = m.card_free(0)
+        m.card_io(D_RMDIR, 0, "/new", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == err(20)
+        m.card_io(D_REMOVE, 0, "/folder", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == err(21)
         let (kept, _) = m.card_read(replacement, 0, mem.ram, 4)
         assert kept == 4 && peek32(mem.ram) == 22
         m.card_close(nested)
@@ -663,6 +688,18 @@ test "handles to a deleted save can't reach its replacement" {
             assert Unmap.unmap(m.iop.sio.cards[p].at, CARD_SIZE) == 0
             assert insert(mut m, dir.join("card-$p.ps2")?, p)
         }
+        assert m.card_free(0) == free
+        assert m.card_find(0, ["folder", "new"]) is .None
+        m.card_io(D_RMDIR, 0, "/folder", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == 0
+        m.card_io(D_RMDIR, 0, "/folder", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == err(2)
+        m.card_io(D_REMOVE, 0, "/", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == err(13)
+        assert m.card_open(0, "/folder", 0x40) == 0
+        m.iop_put(0x114, "/folder\0")
+        m.serve_cards(0x79, 0x100)
+        assert m.iop.k.services.cards.last == 0 && m.card_find(0, ["folder"]) is .None
         let .Some((data, _)) = m.card_whole(0, "/new") else { assert false; return }
         assert data.len() == 4 && u32_at(data, 0) == 22
         assert m.card_whole(0, "/old") is .None

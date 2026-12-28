@@ -309,8 +309,7 @@ fn Machine.card_release(mut m: Machine, p: u64, first: u32) needs { std.Unsafe }
         at = next
     }
 }
-fn Machine.card_delete(mut m: Machine, p: u64, names: [str]) -> u32 needs { std.Unsafe } {
-    let .Some(e) = m.card_find(p, names) else { return err(4) }
+fn Machine.card_delete(mut m: Machine, p: u64, move e: CardEntry) -> u32 needs { std.Unsafe } {
     if e.name.is_empty() { return err(5) }
     if (e.mode & M_FOLDER) != 0 {
         for i in 2u32..e.length { if m.card_entry(p, e.cluster, i) is .Some(x) { if (x.mode & M_EXISTS) != 0 { return err(6) } } }
