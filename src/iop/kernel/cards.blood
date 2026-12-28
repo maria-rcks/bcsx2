@@ -104,7 +104,6 @@ fn Machine.card_write(mut m: Machine, handle: u32, at: u32, host: u64, n: u32) -
     let e = m.iop.k.services.cards.open[i].entry.clone()
     if (e.mode & M_EXISTS) == 0 { return (err(5), 0) }
     let got = m.card_copy_in(m.iop.k.services.cards.open[i].port, mut e, at, host, n)
-    m.iop.k.services.cards.open[i].entry = move e
     (got, std.mem.replace(mut m.iop.k.services.cards.cost, 0))
 }
 /// A whole file, for the loader.
@@ -439,6 +438,29 @@ test "a failed open leaves the save on the card" {
         assert m.card_open(0, "/save", 0x202) == 0
         assert m.card_free(0) == free + 1
         m.card_close(0)
+
+        // Reopening a save can give its old cluster to a different file.
+        let original = m.card_open(0, "/save", 3)
+        let (first, _) = m.card_write(original, 0, mem.ram, 4)
+        assert first == 4
+        let reopened = m.card_open(0, "/save", 0x203)
+        let other = m.card_open(0, "/one", 3)
+        poke32(mem.ram, 77)
+        let (separate, _) = m.card_write(other, 0, mem.ram, 4)
+        assert separate == 4
+        let (empty, _) = m.card_read(original, 0, mem.ram, 4)
+        poke32(mem.ram, 88)
+        let (updated, _) = m.card_write(original, 0, mem.ram, 4)
+        assert updated == 4
+        let (seen, _) = m.card_read(reopened, 0, mem.ram + 4, 4)
+        for i in 0u32..3u32 { m.card_close(i) }
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        let .Some((one, _)) = m.card_whole(0, "/one") else { assert false; return }
+        assert one.len() == 4 && u32_at(one, 0) == 77
+        let .Some((save, _)) = m.card_whole(0, "/save") else { assert false; return }
+        assert save.len() == 4 && u32_at(save, 0) == 88
+        assert empty == 0 && seen == 4 && peek32(mem.ram + 4) == 88
         assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
     } }
 }

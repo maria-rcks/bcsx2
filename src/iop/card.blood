@@ -199,6 +199,14 @@ fn Machine.card_put_entry(mut m: Machine, p: u64, e: CardEntry, up: u32) -> bool
     }
     for i in 0u64..31u64 { if i < e.name.len() { d[at + 64 + i] = e.name.byte(i) } }
     m.card_put_cluster(p, c + base, d)
+    // Truncation can give the old cluster to another save. Keep live handles
+    // in sync without reviving a deleted file that occupied the same slot.
+    for file in mut m.iop.k.services.cards.open {
+        if file.used && file.port == p && (file.entry.mode & M_EXISTS) != 0 &&
+            file.entry.folder == e.folder && file.entry.index == e.index {
+            file.entry = e.clone()
+        }
+    }
     true
 }
 
