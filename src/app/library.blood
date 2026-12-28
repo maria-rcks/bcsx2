@@ -299,6 +299,16 @@ pub fn load_shelf(support: str) -> Shelf needs { std.sys.Fs } {
     }
     if s.next == 0 { s.next = 1 }
     if s.turn == 0 { s.turn = 1 }
+    // Keep the first owner of each number. Zero means no selection.
+    // Allocate above all existing numbers, including those later in the list.
+    let seen = Set.new<u64>()
+    for i in 0..s.games.len() {
+        let id = s.games[i].id
+        if id == 0 || !seen.insert(id) {
+            s.games[i].id = s.next
+            s.next += 1
+        }
+    }
     s
 }
 /// Writes it beside the old one first, so that there is always a whole one.
@@ -663,6 +673,17 @@ test "a library from another version is read, and a broken one is kept" {
         let s = load_shelf("/s")
         assert s.games.len() == 1 && s.next == 8 && s.turn == 1
         assert s.save("/s")
+        // An edited library can give two rows the same number, or use the no-selection value.
+        std.sys.Fs.write("/s/library.json", b"{\"games\":[{\"id\":7,\"path\":\"/a\",\"title\":\"A\"},{\"id\":7,\"path\":\"/b\",\"title\":\"B\"},{\"id\":0,\"path\":\"/c\",\"title\":\"C\"},{\"id\":8,\"path\":\"/d\",\"title\":\"D\"}]}")?
+        let edited = load_shelf("/s")
+        let b = edited.with_path("/b")
+        edited.remove(b)
+        assert edited.with_path("/a") == 7 && edited.with_path("/b") == 0
+        assert edited.with_path("/c") != 0 && edited.with_path("/d") == 8
+        assert edited.save("/s")
+        let again = load_shelf("/s")
+        assert again.games.len() == 3 && again.with_path("/c") == edited.with_path("/c")
+        assert again.next > again.with_path("/c") && again.next > b
         std.sys.Fs.write("/s/library.json", b"{\"games\":[{")?
         // If recovery could not move the file aside, the only copy is still here.
         assert !Shelf.new().save("/s")
