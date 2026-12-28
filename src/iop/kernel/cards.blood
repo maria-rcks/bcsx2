@@ -344,6 +344,8 @@ fn Machine.card_serve_change(mut m: Machine, p: u64, w: [u32; 8], b: u32) -> u32
     if (w[2] & 4) != 0 { e.mode = (e.mode & 0x8030) | (peek32(from + 20) & 0x7fcf) }
     if (w[2] & 0x10) != 0 {
         let name = m.mem.text((w[4] & 0x1ffffff) + 32, 31)
+        // A rename must leave one component that card_names can look up again.
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") { return err(4) }
         let .Some(folder) = m.card_find(p, names[..names.len() - 1]) else { return err(4) }
         if m.card_in(p, folder, name) is .Some(_) { return err(4) }
         e.name = move name
@@ -507,6 +509,37 @@ test "a failed open leaves the save on the card" {
         m.io_by_number(D_LSEEK, [2, 0, 2, 0], true)
         assert m.iop.cpu.r[2] == err(9)
         m.io_by_number(D_DCLOSE, [2, 0, 0, 0], true)
+
+        // An invalid or occupied name must also reject the accompanying mode and time changes.
+        let .Some(before) = m.card_find(0, ["save"]) else { assert false; return }
+        m.iop_put(20, "/save\0")
+        let _ = Host.fill(mem.ram + 64, 0x55, 32)
+        for name in ["", ".", "..", "folder/lost", "one"] {
+            let _ = Host.copy_in(mem.ram + 96, "$name\0", name.len() + 1)
+            assert m.card_serve_change(0, [0, 0, 0x17, 0, 64, 0, 0, 0], 0) == err(4)
+        }
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        let .Some(after) = m.card_find(0, ["save"]) else { assert false; return }
+        assert after.mode == before.mode && after.cluster == before.cluster && after.length == before.length
+        for i in 0..8 { assert after.created[i] == before.created[i] && after.modified[i] == before.modified[i] }
+
+        // A leading dot is valid. Writing through an open handle must keep the new name.
+        let held = m.card_open(0, "/save", 3)
+        assert held < 3
+        let _ = Host.copy_in(mem.ram + 96, ".new\0", 5)
+        assert m.card_serve_change(0, [0, 0, 0x10, 0, 64, 0, 0, 0], 0) == 0
+        poke32(mem.ram, 333)
+        let (added, _) = m.card_write(held, 4, mem.ram, 4)
+        assert added == 4
+        m.card_close(held)
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        assert m.card_whole(0, "/save") is .None
+        let .Some((renamed, _)) = m.card_whole(0, "/.new") else { assert false; return }
+        assert renamed.len() == 8 && u32_at(renamed, 0) == 222 && u32_at(renamed, 4) == 333
+        let .Some((untouched, _)) = m.card_whole(0, "/one") else { assert false; return }
+        assert untouched.len() == 4 && u32_at(untouched, 0) == 77
         assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
     } }
 }
