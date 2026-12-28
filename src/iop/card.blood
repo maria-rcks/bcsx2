@@ -225,13 +225,19 @@ fn Machine.card_in(mut m: Machine, p: u64, folder: CardEntry, name: str) -> Opti
     .None
 }
 /// All names of a path, with where the program stands in front unless it begins with a slash.
-fn Machine.card_names(m: Machine, p: u64, path: str) -> Option<Vec<str>> {
+fn Machine.card_names(mut m: Machine, p: u64, path: str) -> Option<Vec<str>> needs { std.Unsafe } {
     if m.iop.k.services.cards.detached[p] && !path.starts_with("/") { return .None }
     let out: Vec<str> = []
     let whole = if path.starts_with("/") { path.clone() } else { "${m.iop.k.services.cards.here[p]}/$path" }
     for part in whole.split("/") {
         if part.is_empty() || part == "." { continue }
-        if part == ".." { let _ = out.pop() ?? "" } else { out.push(part.clone()) }
+        if part == ".." {
+            if out.is_empty() { continue }
+            // Check the folder before ".." removes it from the path.
+            let .Some(folder) = m.card_find(p, out) else { return .None }
+            if (folder.mode & M_FOLDER) == 0 { return .None }
+            let _ = out.pop() ?? ""
+        } else { out.push(part.clone()) }
     }
     .Some(move out)
 }

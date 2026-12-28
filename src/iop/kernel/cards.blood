@@ -423,9 +423,9 @@ fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i
             m.iop_ret(0)
         }
         D_GETSTAT => {
+            if !m.card_formatted(p) { return m.iop_ret(err(2)) }
             let .Some(names) = m.card_names(p, path) else { return m.iop_ret(err(2)) }
-            let found: Option<CardEntry> = if m.card_formatted(p) { m.card_find(p, names) } else { .None }
-            let .Some(e) = found else { return m.iop_ret(err(2)) }
+            let .Some(e) = m.card_find(p, names) else { return m.iop_ret(err(2)) }
             m.stat_write(a[1], ee, (e.mode & M_FOLDER) != 0, e.length, e.modified)
             m.iop_ret(0)
         }
@@ -487,6 +487,15 @@ test "a failed open leaves the save on the card" {
         assert updated == 4
         let (seen, _) = m.card_read(reopened, 0, mem.ram + 4, 4)
         for i in 0u32..3u32 { m.card_close(i) }
+
+        // A file or missing folder before ".." must not disappear from a destructive path.
+        assert m.card_open(0, "/two/../one", 0x203) == err(4)
+        m.card_io(D_REMOVE, 0, "/missing/../save", [0; 4], 0, true)
+        assert m.iop.cpu.r[2] == err(2)
+        assert m.card_open(0, "/folder/missing/../../one", 0x203) == err(4)
+        let valid = m.card_open(0, "/folder/../save", 1)
+        assert valid < 3
+        m.card_close(valid)
         assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
         assert insert(mut m, path, 0)
         let .Some((one, _)) = m.card_whole(0, "/one") else { assert false; return }
@@ -832,6 +841,7 @@ test "handles to a deleted save can't reach its replacement" {
             m.serve_cards(0x7b, 0x100)
             assert m.iop.k.services.cards.last == err(4)
             assert m.card_open(p, "save", 0x203) == err(4)
+            assert m.card_open(p, "../slot/save", 0x203) == err(4)
             m.card_io(D_REMOVE, p.to_u32(), "./save", [0; 4], 0, true)
             assert m.iop.cpu.r[2] == err(2)
             let (intact, _) = m.card_read(target, 0, mem.ram + 4, 4)
