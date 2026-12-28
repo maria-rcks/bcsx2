@@ -8,6 +8,8 @@ pub struct CardLibrary {
     new: bool = false
     /// Where the program stands on each card, and whether it knows the card that is in.
     here: [str; 3] = ["", "", ""]
+    /// The current folder was removed. Only an absolute path can select a new one.
+    detached: [bool; 3] = [false; 3]
     known: [bool; 3] = [false; 3]
     open: Vec<CardFile>
     /// Cycles that the work so far takes on a real card.
@@ -45,7 +47,7 @@ fn Machine.card_state(mut m: Machine, p: u64) -> u32 needs { std.Unsafe } {
 @overflow(wrap)
 fn Machine.card_open(mut m: Machine, p: u64, path: str, mode: u32) -> u32 needs { std.Unsafe } {
     if !m.card_formatted(p) { return err(2) }
-    let names = m.card_names(p, path)
+    let .Some(names) = m.card_names(p, path) else { return err(4) }
     let found = m.card_find(p, names)
     let parent: Option<CardEntry> = .None
     if found is .Some(e) {
@@ -110,7 +112,8 @@ fn Machine.card_write(mut m: Machine, handle: u32, at: u32, host: u64, n: u32) -
 fn Machine.card_whole(mut m: Machine, unit: u32, path: str) -> Option<(Vec<u8>, u64)> needs { std.Unsafe } {
     let p = (unit & 1).to_u64()
     if !m.card_formatted(p) { return .None }
-    let .Some(e) = m.card_find(p, m.card_names(p, path)) else { return .None }
+    let .Some(names) = m.card_names(p, path) else { return .None }
+    let .Some(e) = m.card_find(p, names) else { return .None }
     if (e.mode & M_FILE) == 0 || e.length > 0x800000 { return .None }
     let out: Vec<u8> = []
     let base = m.card_fact(p, 52)
@@ -143,7 +146,8 @@ fn Machine.card_listing(mut m: Machine, p: u64, path: str) -> u32 needs { std.Un
     let slash = 0u64
     for i in 0..path.len() { if path.byte(i) == '/' { slash = i + 1 } }
     let pattern = path[slash..].clone()
-    let .Some(folder) = m.card_find(p, m.card_names(p, path[..slash].clone())) else { return err(4) }
+    let .Some(names) = m.card_names(p, path[..slash].clone()) else { return err(4) }
+    let .Some(folder) = m.card_find(p, names) else { return err(4) }
     if (folder.mode & M_FOLDER) == 0 { return err(4) }
     // The first folder doesn't show itself.
     for i in (if folder.name.is_empty() { 2u32 } else { 0u32 })..folder.length {
@@ -235,28 +239,33 @@ fn Machine.serve_cards(mut m: Machine, number: u32, b: u32) needs { std.Unsafe, 
             state
         }
         0x79 => if !m.card_formatted(p) { err(2) } else {
-            match m.card_find(p, m.card_names(p, m.iop_text(b + 20, 1023))) {
-                .Some(e) => m.card_delete(p, move e)
+            let .Some(names) = m.card_names(p, m.iop_text(b + 20, 1023)) else { return m.card_reply(err(4)) }
+            match m.card_find(p, names) {
+                .Some(e) => m.card_delete(p, names, move e)
                 .None => err(4)
             }
         }
         0x7b => {
-            let names = m.card_names(p, m.iop_text(b + 20, 1023))
-            let was = "/${m.iop.k.services.cards.here[p]}"
+            let .Some(names) = m.card_names(p, m.iop_text(b + 20, 1023)) else { return m.card_reply(err(4)) }
+            let was = if m.iop.k.services.cards.detached[p] { "" } else { "/${m.iop.k.services.cards.here[p]}" }
             let to = m.room(w[4], 1024, true)
             if to != 0 { for i in 0u64..1024u64 { poke8(to + i, if i < was.len() { was.byte(i) } else { 0 }) } }
             let found = m.card_find(p, names)
             if found is .Some(e) {
                 if (e.mode & M_FOLDER) != 0 {
                     m.iop.k.services.cards.here[p] = std.text.join(names, "/")
+                    m.iop.k.services.cards.detached[p] = false
                     0
                 } else { err(4) }
             } else { err(4) }
         }
         0x7c => m.card_serve_change(p, w, b)
-        0x112 => match m.card_find(p, m.card_names(p, m.iop_text(b + 20, 1023))) {
-            .Some(e) => e.length & 1
-            .None => err(4)
+        0x112 => {
+            let .Some(names) = m.card_names(p, m.iop_text(b + 20, 1023)) else { return m.card_reply(err(4)) }
+            match m.card_find(p, names) {
+                .Some(e) => e.length & 1
+                .None => err(4)
+            }
         }
         0x114 => 0
         0x7d | 0x7e | 0x7f => {
@@ -338,7 +347,7 @@ fn Machine.card_serve_listing(mut m: Machine, p: u64, w: [u32; 8], b: u32) -> u3
 /// New times, a new mode or a new name for a file.
 @overflow(wrap)
 fn Machine.card_serve_change(mut m: Machine, p: u64, w: [u32; 8], b: u32) -> u32 needs { std.Unsafe } {
-    let names = m.card_names(p, m.iop_text(b + 20, 1023))
+    let .Some(names) = m.card_names(p, m.iop_text(b + 20, 1023)) else { return err(4) }
     let .Some(e) = m.card_find(p, names) else { return err(4) }
     let from = m.room(w[4], 64, true)
     if from == 0 || e.name.is_empty() { return err(5) }
@@ -358,7 +367,7 @@ fn Machine.card_serve_change(mut m: Machine, p: u64, w: [u32; 8], b: u32) -> u32
     let saved = m.card_put_entry(p, e, 0)
     if saved && (w[2] & 0x10) != 0 && (e.mode & M_FOLDER) != 0 {
         // Follow the current folder or a renamed ancestor, matching whole path components.
-        let here = m.card_names(p, "")
+        let .Some(here) = m.card_names(p, "") else { return 0 }
         if here.len() < names.len() { return 0 }
         for i in 0..names.len() { if here[i] != names[i] { return 0 } }
         here[names.len() - 1] = e.name.clone()
@@ -395,11 +404,12 @@ fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i
         D_REMOVE | D_RMDIR => {
             // Unlike the card library's delete, each file operation accepts only one kind of entry.
             let x = if !m.card_formatted(p) { file_error(err(2)) } else {
-                match m.card_find(p, m.card_names(p, path)) {
+                let .Some(names) = m.card_names(p, path) else { return m.iop_ret(err(2)) }
+                match m.card_find(p, names) {
                     .None => file_error(err(4))
                     .Some(e) if op == D_RMDIR && (e.mode & M_FOLDER) == 0 => err(20)
                     .Some(e) if op == D_REMOVE && (e.mode & M_FOLDER) != 0 && !e.name.is_empty() => err(21)
-                    .Some(e) => file_error(m.card_delete(p, move e))
+                    .Some(e) => file_error(m.card_delete(p, names, move e))
                 }
             }
             m.iop_ret(x)
@@ -413,7 +423,8 @@ fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i
             m.iop_ret(0)
         }
         D_GETSTAT => {
-            let found: Option<CardEntry> = if m.card_formatted(p) { m.card_find(p, m.card_names(p, path)) } else { .None }
+            let .Some(names) = m.card_names(p, path) else { return m.iop_ret(err(2)) }
+            let found: Option<CardEntry> = if m.card_formatted(p) { m.card_find(p, names) } else { .None }
             let .Some(e) = found else { return m.iop_ret(err(2)) }
             m.stat_write(a[1], ee, (e.mode & M_FOLDER) != 0, e.length, e.modified)
             m.iop_ret(0)
@@ -791,6 +802,51 @@ test "handles to a deleted save can't reach its replacement" {
         let _ = Host.copy_in(mem.ram + 96, "latest\0", 7)
         assert m.card_serve_change(0, [0, 0, 0x10, 0, 64, 0, 0, 0], 0x100) == 0
         assert m.iop.k.services.cards.here[0] == "saves/current/latest"
+
+        // Neither way of deleting the current folder may redirect writes to a replacement.
+        for p in 0u64..2u64 {
+            assert m.card_open(p, "/slot", 0x40) == 0
+            m.iop_set_word(0x100, p.to_u32())
+            m.iop_put(0x114, "/slot\0")
+            m.serve_cards(0x7b, 0x100)
+            assert m.iop.k.services.cards.last == 0
+        }
+        for p in 0u64..2u64 {
+            m.iop_set_word(0x100, p.to_u32())
+            if p == 0 {
+                m.iop_put(0x114, ".\0")
+                m.serve_cards(0x79, 0x100)
+                assert m.iop.k.services.cards.last == 0
+            } else {
+                m.card_io(D_RMDIR, 1, "/slot", [0; 4], 0, true)
+                assert m.iop.cpu.r[2] == 0
+            }
+            assert m.iop.k.services.cards.here[1u64 - p] == "slot"
+            assert m.card_listing(1u64 - p, "*") == 0
+            assert m.card_open(p, "/slot", 0x40) == 0
+            let target = m.card_open(p, "/slot/save", 0x203)
+            poke32(mem.ram, 77)
+            let (put, _) = m.card_write(target, 0, mem.ram, 4)
+            assert put == 4
+            m.iop_put(0x114, "/missing\0")
+            m.serve_cards(0x7b, 0x100)
+            assert m.iop.k.services.cards.last == err(4)
+            assert m.card_open(p, "save", 0x203) == err(4)
+            m.card_io(D_REMOVE, p.to_u32(), "./save", [0; 4], 0, true)
+            assert m.iop.cpu.r[2] == err(2)
+            let (intact, _) = m.card_read(target, 0, mem.ram + 4, 4)
+            assert intact == 4 && peek32(mem.ram + 4) == 77
+            m.card_close(target)
+            assert Unmap.unmap(m.iop.sio.cards[p].at, CARD_SIZE) == 0
+            assert insert(mut m, dir.join("card-$p.ps2")?, p)
+            m.iop_put(0x114, "/slot\0")
+            m.serve_cards(0x7b, 0x100)
+            assert m.iop.k.services.cards.last == 0
+            m.card_io(D_RMDIR, p.to_u32(), ".", [0; 4], 0, true)
+            assert m.iop.cpu.r[2] == err(90)
+            let .Some((check, _)) = m.card_whole(p.to_u32(), "save") else { assert false; return }
+            assert check.len() == 4 && u32_at(check, 0) == 77
+        }
         for p in 0u64..2u64 { assert Unmap.unmap(m.iop.sio.cards[p].at, CARD_SIZE) == 0 }
     } }
 }

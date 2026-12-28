@@ -225,14 +225,15 @@ fn Machine.card_in(mut m: Machine, p: u64, folder: CardEntry, name: str) -> Opti
     .None
 }
 /// All names of a path, with where the program stands in front unless it begins with a slash.
-fn Machine.card_names(m: Machine, p: u64, path: str) -> Vec<str> {
+fn Machine.card_names(m: Machine, p: u64, path: str) -> Option<Vec<str>> {
+    if m.iop.k.services.cards.detached[p] && !path.starts_with("/") { return .None }
     let out: Vec<str> = []
     let whole = if path.starts_with("/") { path.clone() } else { "${m.iop.k.services.cards.here[p]}/$path" }
     for part in whole.split("/") {
         if part.is_empty() || part == "." { continue }
         if part == ".." { let _ = out.pop() ?? "" } else { out.push(part.clone()) }
     }
-    out
+    .Some(move out)
 }
 fn Machine.card_find(mut m: Machine, p: u64, names: [str]) -> Option<CardEntry> needs { std.Unsafe } {
     let here = m.card_root(p)
@@ -309,7 +310,7 @@ fn Machine.card_release(mut m: Machine, p: u64, first: u32) needs { std.Unsafe }
         at = next
     }
 }
-fn Machine.card_delete(mut m: Machine, p: u64, move e: CardEntry) -> u32 needs { std.Unsafe } {
+fn Machine.card_delete(mut m: Machine, p: u64, names: Vec<str>, move e: CardEntry) -> u32 needs { std.Unsafe } {
     if e.name.is_empty() { return err(5) }
     if (e.mode & M_FOLDER) != 0 {
         for i in 2u32..e.length { if m.card_entry(p, e.cluster, i) is .Some(x) { if (x.mode & M_EXISTS) != 0 { return err(6) } } }
@@ -323,7 +324,11 @@ fn Machine.card_delete(mut m: Machine, p: u64, move e: CardEntry) -> u32 needs {
     }
     m.card_release(p, e.cluster)
     e.mode &= ~M_EXISTS
-    let _ = m.card_put_entry(p, e, 0)
+    let saved = m.card_put_entry(p, e, 0)
+    if saved && (e.mode & M_FOLDER) != 0 && std.text.join(names, "/") == m.iop.k.services.cards.here[p] {
+        // Recreating the same path must not make the new folder the current one.
+        m.iop.k.services.cards.detached[p] = true
+    }
     0
 }
 
@@ -373,6 +378,7 @@ fn Machine.card_format(mut m: Machine, p: u64) needs { std.Unsafe } {
     let above = CardEntry { mode: 0xa426, length: 0, created: time, modified: time, name: "..", folder: 0, index: 1 }
     let _ = m.card_put_entry(p, above, 0)
     m.iop.k.services.cards.here[p] = ""
+    m.iop.k.services.cards.detached[p] = false
 }
 
 // ---- Content of files
