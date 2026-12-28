@@ -47,21 +47,32 @@ fn Machine.card_open(mut m: Machine, p: u64, path: str, mode: u32) -> u32 needs 
     if !m.card_formatted(p) { return err(2) }
     let names = m.card_names(p, path)
     let found = m.card_find(p, names)
-    if (mode & 0x240) != 0 {
-        if names.is_empty() { return err(4) }
-        let last = names[names.len() - 1].clone()
+    let parent: Option<CardEntry> = .None
+    if found is .Some(e) {
+        if (e.mode & M_FILE) == 0 || (mode & 0x40) != 0 { return err(4) }
+    } else {
+        if (mode & 0x240) == 0 || names.is_empty() { return err(4) }
         let .Some(folder) = m.card_find(p, names[..names.len() - 1]) else { return err(4) }
-        if (mode & 0x40) != 0 {
-            if found is .Some(_) { return err(4) }
-            return m.card_make(p, folder, last, 0x8427)
+        if (folder.mode & M_FOLDER) == 0 { return err(4) }
+        if (mode & 0x40) != 0 { return m.card_make(p, folder, names[names.len() - 1], 0x8427) }
+        parent = .Some(move folder)
+    }
+    // A folder needs no handle. For a file, find a handle before making or emptying it.
+    let place = m.iop.k.services.cards.open.len()
+    for i in 0..m.iop.k.services.cards.open.len() {
+        if !m.iop.k.services.cards.open[i].used {
+            place = i
+            break
         }
-        if found is .None {
-            let x = m.card_make(p, folder, last, 0x8417)
+    }
+    if place >= 3 { return err(7) }
+    if (mode & 0x200) != 0 {
+        if parent is .Some(folder) {
+            let x = m.card_make(p, folder, names[names.len() - 1], 0x8417)
             if x != 0 { return x }
             found = m.card_find(p, names)
         } else if found is .Some(old) {
             // Making a file that is there already empties it.
-            if (old.mode & M_FILE) == 0 { return err(4) }
             m.card_release(p, old.cluster)
             let empty = old
             empty.cluster = LAST
@@ -72,15 +83,6 @@ fn Machine.card_open(mut m: Machine, p: u64, path: str, mode: u32) -> u32 needs 
         }
     }
     let .Some(e) = found else { return err(4) }
-    if (e.mode & M_FILE) == 0 { return err(4) }
-    let place = m.iop.k.services.cards.open.len()
-    for i in 0..m.iop.k.services.cards.open.len() {
-        if !m.iop.k.services.cards.open[i].used {
-            place = i
-            break
-        }
-    }
-    if place >= 3 { return err(7) }
     let f = CardFile { used: true, port: p, at: 0, mode, entry: move e }
     if place == m.iop.k.services.cards.open.len() { m.iop.k.services.cards.open.push(move f) } else { m.iop.k.services.cards.open[place] = move f }
     place.to_u32()
@@ -397,4 +399,44 @@ fn Machine.card_io(mut m: Machine, op: u32, unit: u32, path: str, a: [u32; 4], i
     }
     let time = std.mem.replace(mut m.iop.k.services.cards.cost, 0)
     m.iop_pause(time, Frame { after: .Answer })
+}
+
+test "a failed open leaves the save on the card" {
+    provide { std.Unsafe } { provide { Host, HostFile, HostLinux, HostMac, Unmap, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bcsx2-card")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("card.ps2")?
+        std.sys.Fs.write(path, Vec.filled(CARD_SIZE, 0xffu8))?
+        let why = ""
+        let .Some(mem) = Mem.open(mut why) else { assert false; return }
+        let m = Machine.new(mem)
+        assert insert(mut m, path, 0)
+        m.card_format(0)
+        let file = m.card_open(0, "/save", 0x202)
+        assert file == 0
+        poke32(mem.ram, 0x12345678)
+        let (wrote, _) = m.card_write(file, 0, mem.ram, 4)
+        assert wrote == 4
+        m.card_close(file)
+
+        assert m.card_open(0, "/save/sub", 0x202) == err(4)
+        assert m.card_open(0, "/save/folder", 0x40) == err(4)
+
+        for name in ["/one", "/two", "/three"] { assert m.card_open(0, name, 0x202) < 3 }
+        assert m.card_open(0, "/folder", 0x40) == 0
+        let free = m.card_free(0)
+        assert m.card_open(0, "/save", 0x202) == err(7)
+        assert m.card_open(0, "/missing", 0x202) == err(7)
+        for i in 0u32..3u32 { m.card_close(i) }
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        let .Some((data, _)) = m.card_whole(0, "/save") else { assert false; return }
+        assert data.len() == 4 && u32_at(data, 0) == 0x12345678
+        assert m.card_free(0) == free
+        assert m.card_open(0, "/missing", 1) == err(4)
+        assert m.card_open(0, "/save", 0x202) == 0
+        assert m.card_free(0) == free + 1
+        m.card_close(0)
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+    } }
 }
