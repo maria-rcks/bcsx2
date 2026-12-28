@@ -242,6 +242,21 @@ pub fn Shelf.sort(mut s: Shelf) {
 }
 fn Shelf.play(mut s: Shelf, id: u64) {
     let .Some(at) = s.place(id) else { return }
+    if s.turn == std.u64.MAX {
+        // Only relative play order matters. Renumber without moving rows or breaking ties.
+        let history: Vec<(u64, u64)> = []
+        for i in 0..s.games.len() {
+            if s.games[i].played != 0 { history.push((s.games[i].played, i)) }
+        }
+        history.sort_by { a, b => a.0.cmp(b.0) }
+        let previous = 0u64
+        s.turn = 0
+        for (played, i) in history {
+            if played != previous { s.turn += 1; previous = played }
+            s.games[i].played = s.turn
+        }
+        s.turn += 1
+    }
     s.games[at].played = s.turn
     s.turn += 1
 }
@@ -300,7 +315,8 @@ pub fn load_shelf(support: str) -> Shelf needs { std.sys.Fs } {
     for g in mut s.games {
         if !seen.insert(g.id) { g.id = 0 }
         if g.id >= s.next { s.next = g.id.wrapping_add(1) }
-        if g.played >= s.turn { s.turn = g.played + 1 }
+        if g.played == std.u64.MAX { s.turn = std.u64.MAX }
+        else if g.played >= s.turn { s.turn = g.played + 1 }
     }
     if s.turn == 0 { s.turn = 1 }
     // Zero means no selection. Leave the next free number ready for an import.
@@ -704,6 +720,21 @@ test "a library from another version is read, and a broken one is kept" {
         let last = load_shelf("/s")
         assert last.put("/b", "B", About { serial: "", volume: "" }) == 0xffffffffffffffffu64
         assert last.put("/c", "C", About { serial: "", volume: "" }) == 2
+        // Running out of play numbers must preserve ties, recency and never-played games.
+        std.sys.Fs.write("/s/library.json", b"{\"games\":[{\"id\":1,\"path\":\"/a\",\"title\":\"A\",\"played\":18446744073709551615},{\"id\":2,\"path\":\"/b\",\"title\":\"B\",\"played\":5},{\"id\":3,\"path\":\"/c\",\"title\":\"C\",\"played\":5},{\"id\":4,\"path\":\"/d\",\"title\":\"D\"}]}")?
+        let history = load_shelf("/s")
+        assert history.turn == std.u64.MAX
+        history.play(1)
+        assert history.games[0].played > history.games[1].played && history.games[1].played > 0
+        assert history.games[1].played == history.games[2].played && history.games[3].played == 0
+        history.play(3)
+        history.play(2)
+        assert history.save("/s")
+        let recent = load_shelf("/s")
+        recent.sort()
+        assert recent.games[0].id == 2 && recent.games[1].id == 3
+        assert recent.games[2].id == 1 && recent.games[3].played == 0
+        assert recent.turn > recent.games[0].played
         std.sys.Fs.write("/s/library.json", b"{\"games\":[{")?
         // If recovery could not move the file aside, the only copy is still here.
         assert !Shelf.new().save("/s")
