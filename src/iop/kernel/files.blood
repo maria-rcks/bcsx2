@@ -462,7 +462,10 @@ fn Machine.io_by_number(mut m: Machine, op: u32, a: [u32; 4], ee: bool) needs { 
             let at = m.iop.k.files[i].at
             let (n, time) = if op == D_READ { m.card_read(handle, at, host, a[2]) } else { m.card_write(handle, at, host, a[2]) }
             if n.to_i32() > 0 { m.iop.k.files[i].at = at + n }
-            if m.iop.k.files[i].at > m.iop.k.files[i].size { m.iop.k.files[i].size = m.iop.k.files[i].at }
+            // A full card can take part of a write, or none, even after a seek past the end.
+            if op == D_WRITE && m.card_file(handle) {
+                m.iop.k.files[i].size = m.iop.k.services.cards.open[handle.to_u64()].entry.length
+            }
             m.iop_ret(n)
             m.iop_pause(time, Frame { after: .Answer })
         }

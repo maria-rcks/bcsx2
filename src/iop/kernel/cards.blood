@@ -440,3 +440,67 @@ test "a failed open leaves the save on the card" {
         assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
     } }
 }
+
+test "a full card keeps only what was written" {
+    provide { std.Unsafe } { provide { Host, HostFile, HostLinux, HostMac, Unmap, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bcsx2-full")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("card.ps2")?
+        std.sys.Fs.write(path, Vec.filled(CARD_SIZE, 0xffu8))?
+        let why = ""
+        let .Some(mem) = Mem.open(mut why) else { assert false; return }
+        let m = Machine.new(mem)
+        for _i in 0..3 { m.iop.k.files.push(OpenFile { list: [] }) }
+        assert insert(mut m, path, 0)
+        // Format just 64 pages: two clusters for the root, three for the save and one free.
+        m.iop.sio.cards[0].pages = 64
+        m.card_format(0)
+        let file = m.card_open(0, "/save", 0x202)
+        assert file == 0
+        let _ = Host.fill(mem.ram, 0x41, 3072)
+        let (wrote, _) = m.card_write(file, 0, mem.ram, 3072)
+        assert wrote == 3072
+        m.card_close(file)
+        assert m.card_free(0) == 1
+
+        // The first byte would need two more clusters.
+        m.card_io(D_OPEN, 0, "/save", [0, 2, 0, 0], 2, true)
+        assert m.iop.cpu.r[2] == 2
+        m.io_by_number(D_LSEEK, [2, 4096, 0, 0], true)
+        m.io_by_number(D_WRITE, [2, 0, 1, 0], true)
+        assert m.iop.cpu.r[2] == err(3)
+        m.io_by_number(D_LSEEK, [2, 0, 2, 0], true)
+        let end = m.iop.cpu.r[2]
+        m.io_by_number(D_CLOSE, [2, 0, 0, 0], true)
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        let .Some((data, _)) = m.card_whole(0, "/save") else { assert false; return }
+        assert (end, data.len(), m.card_free(0)) == (3072u32, 3072u64, 1u32)
+        for b in data { assert b == 0x41 }
+
+        let empty = m.card_open(0, "/empty", 0x202)
+        let (failed, _) = m.card_write(empty, 1024, mem.ram, 1)
+        assert failed == err(3)
+        m.card_close(empty)
+        assert m.card_free(0) == 1
+
+        // An append can fill the last cluster before the next byte fails.
+        let _ = Host.fill(mem.ram, 0x42, 1025)
+        m.card_io(D_OPEN, 0, "/save", [0, 2, 0, 0], 2, true)
+        m.io_by_number(D_LSEEK, [2, 0, 2, 0], true)
+        m.io_by_number(D_WRITE, [2, 0, 1025, 0], true)
+        assert m.iop.cpu.r[2] == err(3)
+        m.io_by_number(D_LSEEK, [2, 0, 2, 0], true)
+        assert m.iop.cpu.r[2] == 4096
+        m.io_by_number(D_CLOSE, [2, 0, 0, 0], true)
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, path, 0)
+        assert m.card_free(0) == 0
+        let .Some((blank, _)) = m.card_whole(0, "/empty") else { assert false; return }
+        assert blank.is_empty()
+        let .Some((saved, _)) = m.card_whole(0, "/save") else { assert false; return }
+        assert saved.len() == 4096
+        for i in 0..saved.len() { assert saved[i] == (if i < 3072 { 0x41 } else { 0x42 }) }
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+    } }
+}

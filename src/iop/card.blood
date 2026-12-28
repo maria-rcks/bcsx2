@@ -138,13 +138,18 @@ pub fn Machine.card_free(m: Machine, p: u64) -> u32 needs { std.Unsafe } {
 /// The cluster `n` places behind `first` in its file. With `grow` the file gets longer where it ends.
 fn Machine.card_walk(mut m: Machine, p: u64, first: u32, n: u32, grow: bool) -> Option<u32> needs { std.Unsafe } {
     let at = first
-    for _i in 0u32..n {
+    for i in 0u32..n {
         let next = m.card_next(p, at)
         if next == LAST || (next >> 31) == 0 {
             if !grow { return .None }
-            let .Some(new) = m.card_new_cluster(p) else { return .None }
-            m.card_link(p, at, new | 0x80000000)
-            next = new | 0x80000000
+            // After a seek, don't extend the chain unless we can reach the first byte.
+            if n - i > 1 && n - i > m.card_free(p) { return .None }
+            for _step in i..n {
+                let .Some(new) = m.card_new_cluster(p) else { return .None }
+                m.card_link(p, at, new | 0x80000000)
+                at = new
+            }
+            return .Some(at)
         }
         at = next & 0x7fffffff
     }
@@ -378,13 +383,19 @@ fn Machine.card_copy_out(mut m: Machine, p: u64, e: CardEntry, at: u32, host: u6
 @overflow(wrap)
 fn Machine.card_copy_in(mut m: Machine, p: u64, mut e: CardEntry, at: u32, host: u64, n: u32) -> u32 needs { std.Unsafe } {
     if n == 0 { return 0 }
-    if e.cluster == LAST {
+    let first = e.cluster
+    if first == LAST {
         let .Some(new) = m.card_new_cluster(p) else { return err(3) }
-        e.cluster = new
+        first = new
     }
     let base = m.card_fact(p, 52)
     let done: u32 = 0
-    let c = m.card_walk(p, e.cluster, at / 1024, true)
+    let c = m.card_walk(p, first, at / 1024, true)
+    if c is .None {
+        if e.cluster == LAST { m.card_link(p, first, FREE) }
+        return err(3)
+    }
+    e.cluster = first
     while done < n {
         let .Some(here) = c else { break }
         let d = m.card_cluster(p, here + base)
