@@ -307,6 +307,13 @@ fn Machine.card_delete(mut m: Machine, p: u64, names: [str]) -> u32 needs { std.
     if (e.mode & M_FOLDER) != 0 {
         for i in 2u32..e.length { if m.card_entry(p, e.cluster, i) is .Some(x) { if (x.mode & M_EXISTS) != 0 { return err(6) } } }
     }
+    // Keep each handle's number until close, but don't let it use the freed space.
+    for i in 0..m.iop.k.services.cards.open.len() {
+        if !m.iop.k.services.cards.open[i].used || m.iop.k.services.cards.open[i].port != p { continue }
+        if m.iop.k.services.cards.open[i].entry.folder == e.folder && m.iop.k.services.cards.open[i].entry.index == e.index {
+            m.iop.k.services.cards.open[i].entry.mode &= ~M_EXISTS
+        }
+    }
     m.card_release(p, e.cluster)
     e.mode &= ~M_EXISTS
     let _ = m.card_put_entry(p, e, 0)

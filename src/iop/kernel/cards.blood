@@ -94,6 +94,7 @@ fn Machine.card_read(mut m: Machine, handle: u32, at: u32, host: u64, n: u32) ->
     if !m.card_file(handle) { return (err(5), 0) }
     let i = handle.to_u64()
     let e = m.iop.k.services.cards.open[i].entry.clone()
+    if (e.mode & M_EXISTS) == 0 { return (err(5), 0) }
     let got = m.card_copy_out(m.iop.k.services.cards.open[i].port, e, at, host, n)
     (got, std.mem.replace(mut m.iop.k.services.cards.cost, 0))
 }
@@ -101,6 +102,7 @@ fn Machine.card_write(mut m: Machine, handle: u32, at: u32, host: u64, n: u32) -
     if !m.card_file(handle) { return (err(5), 0) }
     let i = handle.to_u64()
     let e = m.iop.k.services.cards.open[i].entry.clone()
+    if (e.mode & M_EXISTS) == 0 { return (err(5), 0) }
     let got = m.card_copy_in(m.iop.k.services.cards.open[i].port, mut e, at, host, n)
     m.iop.k.services.cards.open[i].entry = move e
     (got, std.mem.replace(mut m.iop.k.services.cards.cost, 0))
@@ -502,5 +504,70 @@ test "a full card keeps only what was written" {
         assert saved.len() == 4096
         for i in 0..saved.len() { assert saved[i] == (if i < 3072 { 0x41 } else { 0x42 }) }
         assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+    } }
+}
+
+test "handles to a deleted save can't reach its replacement" {
+    provide { std.Unsafe } { provide { Host, HostFile, HostLinux, HostMac, Unmap, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bcsx2-delete")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let why = ""
+        let .Some(mem) = Mem.open(mut why) else { assert false; return }
+        let m = Machine.new(mem)
+        for p in 0u64..2u64 {
+            let path = dir.join("card-$p.ps2")?
+            std.sys.Fs.write(path, Vec.filled(CARD_SIZE, 0xffu8))?
+            assert insert(mut m, path, p)
+            m.card_format(p)
+        }
+        let old = m.card_open(0, "/old", 0x202)
+        poke32(mem.ram, 11)
+        let (wrote, _) = m.card_write(old, 0, mem.ram, 4)
+        assert wrote == 4
+        let reader = m.card_open(0, "/old", 1)
+        let (read, _) = m.card_read(reader, 0, mem.ram + 4, 4)
+        assert read == 4 && peek32(mem.ram + 4) == 11
+        let other = m.card_open(1, "/old", 0x202)
+        assert other < 3
+        let .Some(before) = m.card_find(0, ["old"]) else { assert false; return }
+        assert m.card_delete(0, ["old"]) == 0
+        let (stale_read, _) = m.card_read(reader, 0, mem.ram, 4)
+        m.card_close(reader)
+
+        let replacement = m.card_open(0, "/new", 0x203)
+        assert replacement == reader
+        poke32(mem.ram, 22)
+        let (saved, _) = m.card_write(replacement, 0, mem.ram, 4)
+        assert saved == 4
+        let .Some(after) = m.card_find(0, ["new"]) else { assert false; return }
+        assert after.index == before.index && after.cluster == before.cluster
+        poke32(mem.ram, 33)
+        let (stale_write, _) = m.card_write(old, 0, mem.ram, 4)
+        let (second, _) = m.card_write(other, 0, mem.ram, 4)
+        assert second == 4
+        m.card_close(old)
+        m.card_close(other)
+
+        // The same slot in another folder belongs to a different file.
+        assert m.card_open(0, "/folder", 0x40) == 0
+        let nested = m.card_open(0, "/folder/new", 0x202)
+        assert nested == old
+        assert m.card_delete(0, ["folder", "new"]) == 0
+        let (kept, _) = m.card_read(replacement, 0, mem.ram, 4)
+        assert kept == 4 && peek32(mem.ram) == 22
+        m.card_close(nested)
+        m.card_close(replacement)
+
+        for p in 0u64..2u64 {
+            assert Unmap.unmap(m.iop.sio.cards[p].at, CARD_SIZE) == 0
+            assert insert(mut m, dir.join("card-$p.ps2")?, p)
+        }
+        let .Some((data, _)) = m.card_whole(0, "/new") else { assert false; return }
+        assert data.len() == 4 && u32_at(data, 0) == 22
+        assert m.card_whole(0, "/old") is .None
+        let .Some((independent, _)) = m.card_whole(1, "/old") else { assert false; return }
+        assert independent.len() == 4 && u32_at(independent, 0) == 33
+        assert stale_read == err(5) && stale_write == err(5)
+        for p in 0u64..2u64 { assert Unmap.unmap(m.iop.sio.cards[p].at, CARD_SIZE) == 0 }
     } }
 }
