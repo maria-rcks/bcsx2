@@ -355,7 +355,15 @@ fn Machine.card_serve_change(mut m: Machine, p: u64, w: [u32; 8], b: u32) -> u32
         if m.card_in(p, folder, name) is .Some(_) { return err(4) }
         e.name = move name
     }
-    let _ = m.card_put_entry(p, e, 0)
+    let saved = m.card_put_entry(p, e, 0)
+    if saved && (w[2] & 0x10) != 0 && (e.mode & M_FOLDER) != 0 {
+        // Follow the current folder or a renamed ancestor, matching whole path components.
+        let here = m.card_names(p, "")
+        if here.len() < names.len() { return 0 }
+        for i in 0..names.len() { if here[i] != names[i] { return 0 } }
+        here[names.len() - 1] = e.name.clone()
+        m.iop.k.services.cards.here[p] = std.text.join(here, "/")
+    }
     0
 }
 
@@ -730,6 +738,59 @@ test "handles to a deleted save can't reach its replacement" {
         assert saved_again.len() == 4 && u32_at(saved_again, 0) == 44
         assert m.card_whole(0, "/new") is .None
         assert old_read == err(5) && old_write == err(5)
+
+        // Both ports start in the same nested folder. Only port 0 renames its ancestor.
+        for p in 0u64..2u64 {
+            for folder in ["/saves", "/saves/slot", "/saves/slot/data"] {
+                assert m.card_open(p, folder, 0x40) == 0
+            }
+            m.iop_set_word(0x100, p.to_u32())
+            m.iop_put(0x114, "/saves/slot/data\0")
+            m.serve_cards(0x7b, 0x100)
+            assert m.iop.k.services.cards.last == 0
+        }
+        let original = m.card_open(0, "file", 0x203)
+        assert original < 3
+        // A sibling with a shared prefix and a failed rename leave the current folder alone.
+        assert m.card_open(0, "/saves/sl", 0x40) == 0
+        m.iop_put(0x114, "/saves/sl\0")
+        let _ = Host.copy_in(mem.ram + 96, "spare\0", 6)
+        assert m.card_serve_change(0, [0, 0, 0x10, 0, 64, 0, 0, 0], 0x100) == 0
+        assert m.iop.k.services.cards.here[0] == "saves/slot/data"
+        m.iop_put(0x114, "..\0")
+        assert m.card_serve_change(0, [0, 0, 0x10, 0, 64, 0, 0, 0], 0x100) == err(4)
+        assert m.iop.k.services.cards.here[0] == "saves/slot/data"
+        let _ = Host.copy_in(mem.ram + 96, "current\0", 8)
+        assert m.card_serve_change(0, [0, 0, 0x10, 0, 64, 0, 0, 0], 0x100) == 0
+        assert m.iop.k.services.cards.here[1] == "saves/slot/data"
+        poke32(mem.ram, 11)
+        let (first, _) = m.card_write(original, 0, mem.ram, 4)
+        assert first == 4
+        m.card_close(original)
+
+        // Reusing the old path must not redirect a relative write into another save.
+        assert m.card_open(0, "/saves/slot", 0x40) == 0
+        assert m.card_open(0, "/saves/slot/data", 0x40) == 0
+        let reused = m.card_open(0, "/saves/slot/data/file", 0x203)
+        poke32(mem.ram, 22)
+        let (seeded, _) = m.card_write(reused, 0, mem.ram, 4)
+        assert seeded == 4
+        m.card_close(reused)
+        let relative = m.card_open(0, "file", 3)
+        poke32(mem.ram, 33)
+        let (appended, _) = m.card_write(relative, 4, mem.ram, 4)
+        assert appended == 4
+        m.card_close(relative)
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, dir.join("card-0.ps2")?, 0)
+        let .Some((moved, _)) = m.card_whole(0, "/saves/current/data/file") else { assert false; return }
+        let .Some((separate, _)) = m.card_whole(0, "/saves/slot/data/file") else { assert false; return }
+        assert separate.len() == 4 && u32_at(separate, 0) == 22
+        assert moved.len() == 8 && u32_at(moved, 0) == 11 && u32_at(moved, 4) == 33
+        m.iop_put(0x114, ".\0")
+        let _ = Host.copy_in(mem.ram + 96, "latest\0", 7)
+        assert m.card_serve_change(0, [0, 0, 0x10, 0, 64, 0, 0, 0], 0x100) == 0
+        assert m.iop.k.services.cards.here[0] == "saves/current/latest"
         for p in 0u64..2u64 { assert Unmap.unmap(m.iop.sio.cards[p].at, CARD_SIZE) == 0 }
     } }
 }
