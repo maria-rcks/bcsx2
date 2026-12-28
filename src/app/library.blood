@@ -276,7 +276,20 @@ pub fn load_shelf(support: str) -> Shelf needs { std.sys.Fs } {
     let path = "$support/library.json"
     if !there(path) { return Shelf.new() }
     let s = try { std.json.decode<Shelf>(std.sys.Fs.read_text(path)?)? } catch { _ => {
-        std.sys.Fs.rename(path, "$support/library that can't be read.json") ?? ()
+        // A second broken library must not replace the first recovery copy.
+        // Linking claims a free name without overwriting an existing file.
+        let base = "$support/library that can't be read"
+        let number: u64 = 1
+        loop {
+            let backup = if number == 1 { "$base.json" } else { "$base $number.json" }
+            match (try std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(backup))) {
+                .Ok(_) => { std.sys.Fs.remove(path) ?? (); break }
+                .Err(e) => {
+                    if !(e.kind is .Exists) { break }
+                    number += 1
+                }
+            }
+        }
         return Shelf.new()
     } }
     // Whatever somebody changed by hand, numbers are never given twice.
@@ -647,6 +660,12 @@ test "a library from another version is read, and a broken one is kept" {
         std.sys.Fs.write("/s/library.json", b"{\"games\":[{")?
         assert load_shelf("/s").games.is_empty()
         assert !there("/s/library.json") && there("/s/library that can't be read.json")
+        std.sys.Fs.write("/s/library.json", b"second")?
+        assert load_shelf("/s").games.is_empty()
+        assert !there("/s/library.json")
+        assert std.sys.Fs.read_text("/s/library that can't be read.json")? == "{\"games\":[{"
+        assert std.sys.Fs.read_text("/s/library that can't be read 2.json")? == "second"
+        assert s.save("/s") && load_shelf("/s").games.len() == 1
         assert load_shelf("/nowhere").games.is_empty()
     }
 }
