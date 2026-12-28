@@ -568,6 +568,30 @@ test "handles to a deleted save can't reach its replacement" {
         let .Some((independent, _)) = m.card_whole(1, "/old") else { assert false; return }
         assert independent.len() == 4 && u32_at(independent, 0) == 33
         assert stale_read == err(5) && stale_write == err(5)
+
+        // Formatting also frees every slot, even if a save is still open.
+        let held = m.card_open(0, "/new", 3)
+        let live = m.card_open(1, "/old", 1)
+        m.card_format(0)
+        let fresh = m.card_open(0, "/fresh", 0x202)
+        assert fresh < 3 && fresh != held
+        poke32(mem.ram, 44)
+        let (written, _) = m.card_write(fresh, 0, mem.ram, 4)
+        assert written == 4
+        let (old_read, _) = m.card_read(held, 0, mem.ram, 4)
+        poke32(mem.ram, 55)
+        let (old_write, _) = m.card_write(held, 0, mem.ram, 4)
+        let (still_live, _) = m.card_read(live, 0, mem.ram, 4)
+        assert still_live == 4 && peek32(mem.ram) == 33
+        m.card_close(held)
+        m.card_close(live)
+        m.card_close(fresh)
+        assert Unmap.unmap(m.iop.sio.cards[0].at, CARD_SIZE) == 0
+        assert insert(mut m, dir.join("card-0.ps2")?, 0)
+        let .Some((saved_again, _)) = m.card_whole(0, "/fresh") else { assert false; return }
+        assert saved_again.len() == 4 && u32_at(saved_again, 0) == 44
+        assert m.card_whole(0, "/new") is .None
+        assert old_read == err(5) && old_write == err(5)
         for p in 0u64..2u64 { assert Unmap.unmap(m.iop.sio.cards[p].at, CARD_SIZE) == 0 }
     } }
 }

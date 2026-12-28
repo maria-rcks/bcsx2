@@ -323,6 +323,10 @@ fn Machine.card_delete(mut m: Machine, p: u64, names: [str]) -> u32 needs { std.
 /// Makes an empty file system: first page, table in two levels, and the first folder.
 @overflow(wrap)
 fn Machine.card_format(mut m: Machine, p: u64) needs { std.Unsafe } {
+    // Keep handle numbers reserved until close, but never reuse pre-format entries.
+    for file in mut m.iop.k.services.cards.open {
+        if file.used && file.port == p { file.entry.mode &= ~M_EXISTS }
+    }
     let clusters = m.iop.sio.cards[p].pages / 2
     let tables = (clusters + 255) / 256
     let lists = (tables + 255) / 256
