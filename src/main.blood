@@ -182,17 +182,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         scope {
             // The system wants the first thread for the window, so the console gets another one.
             let console = fork { console_beside(o) }
-            provide { std.mem.Arena } {
-                let start = try { std.ffi.CStr.from_str(first)? } catch { _ => c"" }
-                if o.mute { Window.mute() }
-                if o.metal { Window.set_card(1) }
-                if !o.title.is_empty() || o.from_library { Window.dress(std.ffi.CStr.from_str(o.title) ?? c"", if o.from_library { 1 } else { 0 }) }
-                Window.run(start, if o.background { 1 } else { 0 })
-            }
+            show_window(o, first)
             code = console.join_ok()
         }
         if o.from_library && code == 0 && Window.quitting() != 0 { 70 } else { code }
     } }
+}
+
+// Blood 0.0.28 can't build a `provide` that opens beside a running `fork`, so this and `show_library` stand alone.
+fn show_window(o: Options, first: str) needs { Window } {
+    provide { std.mem.Arena } {
+        let start = try { std.ffi.CStr.from_str(first)? } catch { _ => c"" }
+        if o.mute { Window.mute() }
+        if o.metal { Window.set_card(1) }
+        if !o.title.is_empty() || o.from_library { Window.dress(std.ffi.CStr.from_str(o.title) ?? c"", if o.from_library { 1 } else { 0 }) }
+        Window.run(start, if o.background { 1 } else { 0 })
+    }
 }
 
 /// Where a Mac keeps what belongs to a program. Empty without a home.
@@ -243,12 +248,16 @@ fn library(args: Vec<str>) -> u8 needs { std.Unsafe, std.sys.Fs, std.sys.Env, Ho
     scope {
         // The system wants the first thread for the window.
         let work = fork { library_work(support, first) }
-        provide { std.mem.Arena } {
-            Library.run(std.ffi.CStr.from_str(support) ?? c"", std.ffi.CStr.from_str(picture) ?? c"", look, size[0], size[1], trial)
-        }
+        show_library(support, picture, look, size, trial)
         work.join_ok()
     }
     0
+}
+
+fn show_library(support: str, picture: str, look: i32, size: [i32; 2], trial: i32) needs { Library } {
+    provide { std.mem.Arena } {
+        Library.run(std.ffi.CStr.from_str(support) ?? c"", std.ffi.CStr.from_str(picture) ?? c"", look, size[0], size[1], trial)
+    }
 }
 
 fn console_beside(o: Options) -> u8 needs { std.Unsafe, std.sys.Stdio, std.sys.Fs, Host, HostLinux, HostMac, HostFile, Code, Signals, CacheLinux, CacheMac, CoresMac, Window, Metal, std.tasks.Tasks } {
