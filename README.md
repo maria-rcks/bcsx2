@@ -21,7 +21,7 @@ Time for one picture of small test programs on an M2 Mac, not of games. At norma
 ## Build
 
 ```sh
-blood build --lto full -o bcsx2     # on Linux, with Blood 0.0.28, clang and lld
+blood build --lto full -o bcsx2     # on Linux, with Blood 0.0.30, clang and lld
 ./bcsx2 --window --disc game.iso
 ```
 

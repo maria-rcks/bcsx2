@@ -189,7 +189,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     } }
 }
 
-// Blood 0.0.28 can't build a `provide` that opens beside a running `fork`, so this and `show_library` stand alone.
+// Blood 0.0.28 couldn't build a `provide` that opens beside a running `fork`, so this and `show_library` stand alone.
 fn show_window(o: Options, first: str) needs { Window } {
     provide { std.mem.Arena } {
         let start = try { std.ffi.CStr.from_str(first)? } catch { _ => c"" }
