@@ -23,7 +23,9 @@ const P_FIELDS: u64 = 776
 const P_STATE: u64 = 896
 const P_COUNTED: u64 = 1024
 const P_DATA: u64 = 0x1000
-const P_SIZE: u64 = 0x2000000
+/// A DMA transfer has at most 65535 quadwords. With its 16-byte header that is 1 MiB.
+/// Keep twice that so even the largest packet fits with the gap skipped at wraparound.
+const P_SIZE: u64 = 0x200000
 
 // What stands in the stream: 16 bytes with the kind and three numbers, and the data behind it.
 const F_SKIP: u32 = 0
